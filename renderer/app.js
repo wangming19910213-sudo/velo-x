@@ -344,8 +344,10 @@ const markAllReadBtn = document.getElementById('markAllReadBtn');
 
 const navCommanderBtn = document.getElementById('navCommanderBtn');
 const navLeaderBtn = document.getElementById('navLeaderBtn');
+const navStudioBtn = document.getElementById('navStudioBtn');
 const viewCommander = document.getElementById('viewCommander');
 const viewLeader = document.getElementById('viewLeader');
+const viewStudio = document.getElementById('viewStudio');
 
 const groupListEl = document.getElementById('groupList');
 const newGroupInputEl = document.getElementById('newGroupInput');
@@ -1802,21 +1804,26 @@ function switchView(view) {
   currentView = view;
   viewCommander.classList.toggle('hidden', view !== 'commander');
   viewLeader.classList.toggle('hidden', view !== 'leader');
+  if (viewStudio) viewStudio.classList.toggle('hidden', view !== 'studio');
   navCommanderBtn.classList.toggle('active', view === 'commander');
   navLeaderBtn.classList.toggle('active', view === 'leader');
+  if (navStudioBtn) navStudioBtn.classList.toggle('active', view === 'studio');
 
   if (view === 'leader') {
     if (webviewMap.has(state.leader.id)) mountLeaderWebview();
     else renderLeaderPlaceholder();
     renderLeaderPanel();
+  } else if (view === 'studio') {
+    if (typeof renderStudioMemberChips === 'function') renderStudioMemberChips();
   } else {
     renderCmdPresetPills();
-  renderCommanderFeed();
+    renderCommanderFeed();
   }
 }
 
 navCommanderBtn.addEventListener('click', () => switchView('commander'));
 navLeaderBtn.addEventListener('click', () => switchView('leader'));
+if (navStudioBtn) navStudioBtn.addEventListener('click', () => switchView('studio'));
 
 /* ================= 页面内抓消息 & 直接发消息 ================= */
 function scrapeMuseLatestMessageInPage() {
@@ -1945,10 +1952,19 @@ function scrapeMuseLatestMessageInPage() {
         lower === '+ 消息' ||
         lower === '消息' ||
         lower.includes('打开添加文件菜单') ||
-        lower.includes('打开浏览器') ||
-        lower.includes('任务已完成') ||
-        lower.includes('打开预览') ||
-        lower.includes('浏览器 已完成') ||
+        (s.length <= 32 && (
+          lower.includes('打开浏览器') ||
+          lower.includes('任务已完成') ||
+          lower.includes('任务失败') ||
+          lower.includes('已停止') ||
+          lower.includes('打开预览') ||
+          lower.includes('浏览器 已完成') ||
+          lower.includes('汇报任务进度和卡点') ||
+          lower.includes('检查表格新任务并领取') ||
+          lower.includes('从表格提取资料登录') ||
+          lower.includes('explain login and ask for card') ||
+          lower.includes('登录 chatgpt 账户并等待您的登录信息')
+        )) ||
         lower === '添加文件' ||
         lower === '浏览器'
       );
@@ -2397,7 +2413,23 @@ async function captureLatestForAccount(account, silent = true) {
       const realLatestTime = extracted.messageTime || (newestRecent && newestRecent.time !== '--:--' ? newestRecent.time : '');
 
       if (changed) {
-        if (!isInitial && !isOwnEcho && (!activeAccount || activeAccount.id !== account.id)) {
+        const msgForCheck = String(extracted.fullMessage || extracted.message || '').trim();
+        const isUserOwnMsg =
+          isOwnEcho ||
+          msgForCheck.startsWith('我：') ||
+          msgForCheck.startsWith('你：') ||
+          (entry.sendingUntil && Date.now() < entry.sendingUntil);
+        const isLeaderHandled =
+          waitingLeaderMemberIds.has(account.id) ||
+          msgForCheck.includes('[报告组长]') ||
+          /已报给组长|等组长裁定|等组长复验|组长已收|组长结案/.test(msgForCheck);
+        const isExplicitNoAction =
+          /不用填|不用管|作废|我自己从表格|已关掉|不用再填|没什么需要你处理/.test(msgForCheck);
+        const needsManualAction =
+          !isExplicitNoAction &&
+          /异常活动|验证身份|短信验证|输入手机号|手机扫码|g\.co\/verify|常用设备上登录|接管这个浏览器|登录卡|填一下密码|填密码|等你填|换回.*@|没有写权限|点一下批准|点一次确认卡|等你点头|等你定|你定一下|要你定夺|需要你裁定|回一句["“]继续["”]|安全检查标记|403|404/.test(msgForCheck);
+
+        if (!isInitial && !isUserOwnMsg && !isLeaderHandled && needsManualAction && (!activeAccount || activeAccount.id !== account.id)) {
           account.hasUnread = true;
         }
         account.latestMessage = extracted.message;
@@ -2551,9 +2583,15 @@ async function sendDirectReplyToAccount(account, text, inputEl = null, btnEl = n
         );
       });
 
+    const idleMs = Date.now() - (entry.lastUsed || 0);
     if (!entry.ready) {
       if (!silentToast) showToast(`⚡ 按需唤醒 ${account.name} 中，请稍候...`);
-      await waitWebviewReady(entry.el, 8000, 2200);
+      await waitWebviewReady(entry.el, 8000, 2600);
+    } else if (idleMs > 10 * 60 * 1000) {
+      // 超过 10 分钟未交互，先静默刷新保活 WebSocket，防止卡在「仍在发送中」
+      entry.ready = false;
+      try { entry.el.reload(); } catch (_) {}
+      await waitWebviewReady(entry.el, 10000, 3500);
     }
 
     const code = `(${sendReplyInMusePage.toString()})(${JSON.stringify(trimmed)})`;
@@ -2567,7 +2605,7 @@ async function sendDirectReplyToAccount(account, text, inputEl = null, btnEl = n
       try {
         entry.el.reload();
       } catch (_) {}
-      await waitWebviewReady(entry.el, 9000, 2600);
+      await waitWebviewReady(entry.el, 12000, 5200);
 
       // 刷新后先检查刚发的消息是否其实已经落库（避免重复发 2 条）
       const checkAfterReload = await entry.el.executeJavaScript(
@@ -2770,11 +2808,7 @@ async function dispatchToTargets(targets, text, logEl = null) {
     if (i > 0) {
       await new Promise((r) => setTimeout(r, staggerMs));
     }
-    let res = await sendDirectReplyToAccount(acc, trimmed, null, null, true);
-    if (!res.ok && !res.needLogin) {
-      await new Promise((r) => setTimeout(r, 1500));
-      res = await sendDirectReplyToAccount(acc, trimmed, null, null, true);
-    }
+    const res = await sendDirectReplyToAccount(acc, trimmed, null, null, true);
     if (res.ok) {
       okCount += 1;
     } else {
@@ -3390,12 +3424,7 @@ function renderGroups() {
       }
     });
 
-    if (group.id !== 'all') {
-      item.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        showContextMenu(e.clientX, e.clientY, { type: 'group', id: group.id });
-      });
-    }
+    /* contextmenu handled by v166 unified sidebar menu */
 
     block.appendChild(item);
 
@@ -3405,6 +3434,9 @@ function renderGroups() {
       membersInGroup.forEach((acc) => {
         const subItem = document.createElement('div');
         subItem.className = 'submember-item';
+        subItem.dataset.accountId = acc.id;
+        subItem.dataset.groupId = group.id;
+        subItem.draggable = true;
         const dotCls = acc.hasUnread
           ? 'unread'
           : acc.status === 'need-login'
@@ -3416,10 +3448,49 @@ function renderGroups() {
           <span class="submember-dot ${dotCls}"></span>
           <span class="submember-name">${escapeHtml(acc.name)}</span>
         `;
-        subItem.title = `点击定位到主界面「${acc.name}」`;
+        subItem.title = `点击定位「${acc.name}」· 拖拽可排序或换组 · 右键管理`;
         subItem.addEventListener('click', (e) => {
           e.stopPropagation();
           locateMemberInCommander(acc);
+        });
+        subItem.addEventListener('dragstart', (e) => {
+          e.stopPropagation();
+          draggingAccountId = acc.id;
+          draggingGroupId = null;
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', acc.id);
+        });
+        subItem.addEventListener('dragover', (e) => {
+          if (!draggingAccountId || draggingAccountId === acc.id) return;
+          e.preventDefault();
+          e.stopPropagation();
+          subItem.classList.add('drag-over-sub');
+        });
+        subItem.addEventListener('dragleave', () => {
+          subItem.classList.remove('drag-over-sub');
+        });
+        subItem.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          subItem.classList.remove('drag-over-sub');
+          if (!draggingAccountId || draggingAccountId === acc.id) return;
+          const fromIdx = state.accounts.findIndex((a) => a.id === draggingAccountId);
+          const toIdx = state.accounts.findIndex((a) => a.id === acc.id);
+          if (fromIdx >= 0 && toIdx >= 0) {
+            const [moved] = state.accounts.splice(fromIdx, 1);
+            moved.groupId = acc.groupId;
+            const newToIdx = state.accounts.findIndex((a) => a.id === acc.id);
+            state.accounts.splice(newToIdx >= 0 ? newToIdx : toIdx, 0, moved);
+            await persist();
+            fullRender();
+            showToast(`已调整「${moved.name}」位置`);
+          }
+          draggingAccountId = null;
+        });
+        subItem.addEventListener('dragend', () => {
+          draggingAccountId = null;
+          document.querySelectorAll('.submember-item.drag-over-sub, .group-item.drop-member-target')
+            .forEach((el) => el.classList.remove('drag-over-sub', 'drop-member-target'));
         });
         subWrap.appendChild(subItem);
       });
@@ -3623,8 +3694,62 @@ function buildLeaderPinRowElement() {
     </div>
   `;
 
+  const leaderReplyBar = document.createElement('div');
+  leaderReplyBar.className = 'row-reply-bar';
+
+  const leaderInput = document.createElement('input');
+  leaderInput.type = 'text';
+  leaderInput.placeholder = `直接回复 ${ldr.name || '总组长 Muse'}...（休眠时发送将自动按需唤醒）`;
+  leaderInput.addEventListener('click', (e) => e.stopPropagation());
+
+  const leaderPresetBtn = document.createElement('button');
+  leaderPresetBtn.type = 'button';
+  leaderPresetBtn.className = 'btn-ghost preset-trigger-btn';
+  leaderPresetBtn.textContent = '⚡ 预设';
+  leaderPresetBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openPresetPopoverForInput(leaderPresetBtn, leaderInput);
+  });
+
+  const leaderVkPresetBtn = document.createElement('button');
+  leaderVkPresetBtn.type = 'button';
+  leaderVkPresetBtn.className = 'btn-ghost preset-trigger-btn';
+  leaderVkPresetBtn.textContent = '🎬 发预设名';
+  leaderVkPresetBtn.title = '选择已同步的 VideoKit 预设名并填入发送给总组长';
+  leaderVkPresetBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (typeof window.openStudioPresetPopoverForAccount === 'function') {
+      window.openStudioPresetPopoverForAccount(leaderVkPresetBtn, leaderInput, ldr);
+    }
+  });
+
+  const leaderSendBtn = document.createElement('button');
+  leaderSendBtn.type = 'button';
+  leaderSendBtn.className = 'btn-primary reply-send-btn';
+  leaderSendBtn.textContent = '发送';
+  leaderSendBtn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const txt = leaderInput.value.trim();
+    if (!txt) return;
+    leaderInput.value = '';
+    await sendDirectReplyToAccount(ldr, txt, leaderInput, leaderSendBtn);
+  });
+
+  leaderInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      leaderSendBtn.click();
+    }
+  });
+
+  leaderReplyBar.appendChild(leaderInput);
+  leaderReplyBar.appendChild(leaderPresetBtn);
+  leaderReplyBar.appendChild(leaderVkPresetBtn);
+  leaderReplyBar.appendChild(leaderSendBtn);
+
   row.appendChild(header);
   row.appendChild(msgBox);
+  row.appendChild(leaderReplyBar);
   row.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     showContextMenu(e.clientX, e.clientY, { type: 'leader', id: ldr.id });
@@ -3910,6 +4035,18 @@ function buildMemberRowElement(acc) {
     openPresetPopoverForInput(presetBtn, replyInput);
   });
 
+  const studioPresetBtn = document.createElement('button');
+  studioPresetBtn.type = 'button';
+  studioPresetBtn.className = 'btn-ghost preset-trigger-btn';
+  studioPresetBtn.textContent = '🎬 发预设名';
+  studioPresetBtn.title = '选择已保存的视觉预设（支持分夹）并填入发送给该组员';
+  studioPresetBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (typeof window.openStudioPresetPopoverForAccount === 'function') {
+      window.openStudioPresetPopoverForAccount(studioPresetBtn, replyInput, acc);
+    }
+  });
+
   const replyBtn = document.createElement('button');
   replyBtn.type = 'button';
   replyBtn.className = 'btn-primary';
@@ -3929,6 +4066,7 @@ function buildMemberRowElement(acc) {
 
   replyBar.appendChild(replyInput);
   replyBar.appendChild(presetBtn);
+  replyBar.appendChild(studioPresetBtn);
   replyBar.appendChild(replyBtn);
 
   row.appendChild(header);
@@ -7544,6 +7682,9 @@ async function refreshVideoKitStatusUI() {
 }
 
 async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
+  if (typeof evaluateStudioJobJsonForAccount === 'function') {
+    evaluateStudioJobJsonForAccount(account, incomingMsg);
+  }
   const cfg = state?.videoKit;
   if (!cfg || !cfg.bridgeEnabled || !incomingMsg) return;
   const tag = (cfg.triggerTag || '[VK渲染]').trim();
@@ -8199,5 +8340,1784 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
         selectAccount(acc.id);
       }
     });
+  }
+})();
+
+
+// ===== v0.15.12 增强：自动补全团队高频自动跟进规则（不覆盖已有自定义规则） =====
+(function mergeTeamFollowUpRulesV12() {
+  const builtinV12 = [
+    { id: 'fu-login-table', keywords: '登录卡,填一下密码,填密码,填一下邮箱,会话全掉了,直接用表里的账号登,让你填卡', reply: '你自己从表格里提取资料去登陆，不用让我填卡。' },
+    { id: 'fu-browser-reset', keywords: '卡在登录,验证墙,reCAPTCHA,登录卡过期,窗口死了', reply: '关闭卡住的浏览器，重新配置新的浏览器，然后从表格里提取资料继续登陆生成。' },
+    { id: 'fu-continue', keywords: '回一句"继续",回一句“继续”,安全检查标记,要我现在就把,等你点头,等你一句话', reply: '继续' },
+    { id: 'fu-claim-task', keywords: '领哪一单,这单领不领,要不要领', reply: '领吧，以后类似领单的问题直接和组长沟通，不用问我。' },
+    { id: 'fu-rotate-quota', keywords: '还是换个账号,怎么走，你定一下', reply: '直接轮换一个新账号从表格提取资料登录，继续做。' }
+  ];
+  setTimeout(async () => {
+    if (!state || !state.followUp) return;
+    state.followUp.rules = state.followUp.rules || [];
+    const existingIds = new Set(state.followUp.rules.map((r) => r.id));
+    let added = false;
+    builtinV12.forEach((rule) => {
+      if (!existingIds.has(rule.id)) {
+        state.followUp.rules.push(rule);
+        added = true;
+      }
+    });
+    if (added) {
+      await persist();
+    }
+  }, 1500);
+})();
+
+
+/* ============================================================================
+ * 🎬 预设与压制中心前端控制器 (Studio v0.15.13)
+ * ============================================================================ */
+let studioPresets = [];
+let studioCurrentPresetId = '';
+let studioSelectedMemberIds = new Set();
+let studioImportCandidates = [];
+const studioCapturedMsgKeys = new Set();
+const studioNotifiedJobIds = new Set();
+
+function makeDefaultStudioPreset(name = '新预设') {
+  return {
+    id: `stp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    formMode: 'video_voice_sub_bgm',
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    motion: 'none',
+    durationMode: 'audio',
+    fixedDuration: 8,
+    subtitle: {
+      font_family: 'Roboto',
+      fontsize: 64,
+      bold: true,
+      color_text: '#ffffff',
+      color_high: '#ffd700',
+      color_outline: '#000000',
+      border_width: 3,
+      color_bg: '#000000',
+      pos_x: 0.5,
+      pos_y: 0.52,
+      karaoke_highlight: true,
+      use_stroke: true,
+      scrolling_mode: false
+    },
+    overlays: []
+  };
+}
+
+function getStudioCurrentPreset() {
+  return studioPresets.find(p => p.id === studioCurrentPresetId) || null;
+}
+
+function syncFormToCurrentPreset() {
+  const p = getStudioCurrentPreset();
+  if (!p) return null;
+  p.name = (document.getElementById('studioPresetNameInput')?.value || '').trim() || p.name;
+  p.formMode = document.getElementById('studioFormModeSelect')?.value || 'video_voice_sub_bgm';
+  p.width = Number(document.getElementById('studioWidthInput')?.value) || 1080;
+  p.height = Number(document.getElementById('studioHeightInput')?.value) || 1920;
+  p.fps = Number(document.getElementById('studioFpsInput')?.value) || 30;
+  p.motion = document.getElementById('studioMotionSelect')?.value || 'none';
+  p.durationMode = document.getElementById('studioDurationModeSelect')?.value || 'audio';
+  p.fixedDuration = Number(document.getElementById('studioFixedDurationInput')?.value) || 8;
+  p.subtitle = {
+    ...(p.subtitle || {}),
+    font_family: (document.getElementById('studioFontFamilyInput')?.value || 'Roboto').trim(),
+    fontsize: Number(document.getElementById('studioFontSizeInput')?.value) || 64,
+    color_text: document.getElementById('studioColorTextInput')?.value || '#ffffff',
+    color_high: document.getElementById('studioColorHighInput')?.value || '#ffd700',
+    color_outline: document.getElementById('studioColorOutlineInput')?.value || '#000000',
+    border_width: Number(document.getElementById('studioBorderWidthInput')?.value) || 0,
+    color_bg: document.getElementById('studioBgColorInput')?.value || '#000000',
+    pos_x: Number(document.getElementById('studioPosXInput')?.value ?? 0.5),
+    pos_y: Number(document.getElementById('studioPosYInput')?.value ?? 0.52),
+    bold: Boolean(document.getElementById('studioBoldChk')?.checked),
+    karaoke_highlight: Boolean(document.getElementById('studioKaraokeChk')?.checked),
+    use_stroke: Boolean(document.getElementById('studioUseStrokeChk')?.checked),
+    scrolling_mode: Boolean(document.getElementById('studioScrollModeChk')?.checked)
+  };
+  return p;
+}
+
+function renderStudioPresetForm() {
+  const sel = document.getElementById('studioPresetSelect');
+  const cnt = document.getElementById('studioPresetCount');
+  const activeFolder = window.__studioActiveFolder || 'all';
+  const filtered = activeFolder === 'all'
+    ? studioPresets
+    : studioPresets.filter(p => (p && (p.folder || 'mine')) === activeFolder);
+  const folderIcon = { videokit: '📦', mine: '⭐', overlay: '✨', combo: '🧩' };
+  if (cnt) {
+    cnt.textContent = activeFolder === 'all'
+      ? `${studioPresets.length} 个预设`
+      : `当前夹子 ${filtered.length} / 共 ${studioPresets.length} 个预设`;
+  }
+  if (sel) {
+    sel.innerHTML = '';
+    if (!filtered.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '（当前夹子暂无预设，可切换夹子或新建/导入）';
+      sel.appendChild(opt);
+    } else {
+      if (!filtered.some(p => p.id === studioCurrentPresetId)) {
+        studioCurrentPresetId = filtered[0].id;
+      }
+      for (const p of filtered) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = `${folderIcon[p.folder || 'mine'] || '⭐'} ${p.name}`;
+        if (p.id === studioCurrentPresetId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+    }
+  }
+  const curFolderSel = document.getElementById('studioPresetFolderSelect');
+  const curPreset = getStudioCurrentPreset();
+  if (curFolderSel && curPreset) curFolderSel.value = curPreset.folder || 'mine';
+  if (typeof window.syncModalStudioPresetSelect === 'function') {
+    window.syncModalStudioPresetSelect();
+  }
+  const p = getStudioCurrentPreset();
+  if (!p) {
+    const ovBox = document.getElementById('studioOverlayList');
+    if (ovBox) ovBox.innerHTML = '<div class="muted-hint">请先新建空白预设，或从工程/预设文件选择导入。</div>';
+    return;
+  }
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+  const sub = p.subtitle || {};
+  setVal('studioPresetNameInput', p.name || '');
+  setVal('studioFormModeSelect', p.formMode || 'video_voice_sub_bgm');
+  setVal('studioWidthInput', p.width || 1080);
+  setVal('studioHeightInput', p.height || 1920);
+  setVal('studioFpsInput', p.fps || 30);
+  setVal('studioMotionSelect', p.motion || 'none');
+  setVal('studioDurationModeSelect', p.durationMode || 'audio');
+  setVal('studioFixedDurationInput', p.fixedDuration || 8);
+  setVal('studioFontFamilyInput', sub.font_family || 'Roboto');
+  setVal('studioFontSizeInput', sub.fontsize || 64);
+  setVal('studioColorTextInput', sub.color_text || '#ffffff');
+  setVal('studioColorHighInput', sub.color_high || '#ffd700');
+  setVal('studioColorOutlineInput', sub.color_outline || '#000000');
+  setVal('studioBorderWidthInput', sub.border_width ?? 3);
+  setVal('studioBgColorInput', sub.color_bg || '#000000');
+  setVal('studioPosXInput', sub.pos_x ?? 0.5);
+  setVal('studioPosYInput', sub.pos_y ?? 0.52);
+  setChk('studioBoldChk', sub.bold !== false);
+  setChk('studioKaraokeChk', sub.karaoke_highlight !== false);
+  setChk('studioUseStrokeChk', sub.use_stroke !== false);
+  setChk('studioScrollModeChk', Boolean(sub.scrolling_mode));
+  renderStudioOverlayList(p);
+}
+
+function renderStudioOverlayList(p) {
+  const box = document.getElementById('studioOverlayList');
+  if (!box) return;
+  const list = Array.isArray(p?.overlays) ? p.overlays : [];
+  if (!list.length) {
+    box.innerHTML = '<div class="muted-hint">当前预设无覆层。</div>';
+    return;
+  }
+  box.innerHTML = '';
+  list.forEach((ov, idx) => {
+    const row = document.createElement('div');
+    row.className = 'studio-ov-item';
+    const typeLabel = ov.type || 'layer';
+    const desc = ov.name || (typeof ov.content === 'string' ? ov.content.split(/[\\/]/).pop().slice(0, 32) : '') || ov.scroll_title || `#${idx + 1}`;
+    const moveHint = ov.anim_dest_enabled ? ` · 位移(${ov.anim_start_x},${ov.anim_start_y})→(${ov.anim_end_x},${ov.anim_end_y})` : '';
+    row.innerHTML = `
+      <label class="studio-check" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+        <input type="checkbox" data-ov-idx="${idx}" ${ov.disabled ? '' : 'checked'} />
+        <span>[${typeLabel}] ${desc}${moveHint}</span>
+      </label>
+    `;
+    const chk = row.querySelector('input');
+    chk.addEventListener('change', () => {
+      ov.disabled = !chk.checked;
+    });
+    box.appendChild(row);
+  });
+}
+
+function renderStudioMemberChips() {
+  const box = document.getElementById('studioMemberChips');
+  if (!box) return;
+  const accounts = Array.isArray(state?.accounts) ? state.accounts : [];
+  if (!accounts.length) {
+    box.innerHTML = '<div class="muted-hint">暂无组员，请先在总指挥中心添加组员。</div>';
+    return;
+  }
+  box.innerHTML = '';
+  for (const acc of accounts) {
+    const chip = document.createElement('span');
+    chip.className = 'studio-member-chip' + (studioSelectedMemberIds.has(acc.id) ? ' selected' : '');
+    chip.textContent = acc.name || acc.id;
+    chip.addEventListener('click', () => {
+      if (studioSelectedMemberIds.has(acc.id)) studioSelectedMemberIds.delete(acc.id);
+      else studioSelectedMemberIds.add(acc.id);
+      renderStudioMemberChips();
+    });
+    box.appendChild(chip);
+  }
+}
+
+function buildStudioSopMessage() {
+  const p = syncFormToCurrentPreset() || makeDefaultStudioPreset('默认基准');
+  const note = (document.getElementById('studioTaskNoteInput')?.value || '').trim();
+  const baseline = {
+    presetName: p.name,
+    formMode: p.formMode,
+    width: p.width,
+    height: p.height,
+    fps: p.fps,
+    motion: p.motion,
+    durationMode: p.durationMode,
+    fixedDuration: p.fixedDuration,
+    subtitle: p.subtitle,
+    overlays: (p.overlays || []).filter(ov => ov && !ov.disabled)
+  };
+  return [
+    `【Velo X 视频压制派单 · 严格按基准生成 JSON】`,
+    note ? `本次任务要求：${note}` : `本次任务要求：请根据当前文案与素材生成对应批量压制 JSON。`,
+    ``,
+    `工作流程要求（SOP）：`,
+    `1. 严格锁定下方基准预设中的文字大小、字体、颜色、描边、运动方式、覆层与时长参数，不得擅自修改视觉风格；`,
+    `2. 素材来源与强防串台规范：每条任务必须以统一任务单号（如 "A-1265"）命名 id，并在 JSON 中明确标注 sourceMode（"muse_generated"=Muse自产图转视频/口播，"local_library"=本地素材库）；videoPath、audioPath、srtPath 必须为同一任务单号的配套文件或下载直链，禁止跨任务混配；bgmPath 写 "__AUTO_BGM__" 则由本地防重曲库自动抽取；`,
+    `3. 不要自己在云端运行 FFmpeg，完成后直接将标准 JSON 包裹在 [VK_JOB_JSON] 和 [/VK_JOB_JSON] 标签之间回复给我，Velo X 将自动入队 1:1 本地压制。`,
+    ``,
+    `锁定基准预设 JSON：`,
+    '```json',
+    JSON.stringify(baseline, null, 2),
+    '```',
+    ``,
+    `返回格式示例（必须严格用 [VK_JOB_JSON] 包裹）：`,
+    `[VK_JOB_JSON]`,
+    `{`,
+    `  "tasks": [`,
+    `    {`,
+    `      "id": "job_001",`,
+    `      "presetName": "${p.name}",
+      "bgPath": "A-101.png（上传到同步的 Google Drive 素材目录后只写文件名）",`,
+    `      "audioPath": "/素材绝对路径/voice01.mp3",`,
+    `      "srtPath": "/素材绝对路径/sub01.srt",`,
+    `      "bgmPath": "__AUTO_BGM__"`,
+    `    }`,
+    `  ]`,
+    `}`,
+    `[/VK_JOB_JSON]`
+  ].join('\n');
+}
+
+function getStudioRuntimePaths() {
+  return {
+    assetRoot: (document.getElementById('studioAssetRootInput')?.value || '').trim(),
+    bgmDir: (document.getElementById('studioBgmDirInput')?.value || '').trim(),
+    outputDir: (document.getElementById('studioOutputDirInput')?.value || '').trim(),
+    autoLoudnessCheck: Boolean(document.getElementById('studioAutoLoudnessChk')?.checked)
+  };
+}
+
+function parseStudioJobPayload(rawText) {
+  const cleaned = String(rawText || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  const parsed = JSON.parse(cleaned);
+  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed.tasks)) return parsed.tasks;
+  return [parsed];
+}
+
+async function enqueueStudioJobsFromRaw(rawJsonText, account = null) {
+  const tasks = parseStudioJobPayload(rawJsonText);
+  const fallbackPreset = syncFormToCurrentPreset();
+  const rt = getStudioRuntimePaths();
+  const searchRoots = [rt.assetRoot, rt.bgmDir].filter(Boolean);
+  const rawTasks = (tasks.length === 1 && tasks[0] && Array.isArray(tasks[0].jobs)) ? tasks[0].jobs : tasks;
+  let count = 0;
+  for (const rawT of rawTasks) {
+    const t = { ...rawT };
+    // Auto-match preset by presetName or presetId if Muse specifies it
+    const targetPresetName = (t.presetName || '').trim();
+    const targetPresetId = (t.presetId || '').trim();
+    const matchedPreset = (targetPresetId && studioPresets.find(x => x && x.id === targetPresetId))
+      || (targetPresetName && studioPresets.find(x => x && x.name === targetPresetName))
+      || fallbackPreset;
+    const p = matchedPreset || fallbackPreset;
+
+    // Schema compatibility fixes
+    if (!t.bgPath && t.videoPath) t.bgPath = t.videoPath;
+    if (t.bgmPath === 'AUTO_BGM') t.bgmPath = '__AUTO_BGM__';
+    if (Array.isArray(t.segments) && t.segments.length > 0 && typeof t.segments[0] === 'string') {
+      const totalDur = Number(t.fixedDuration || p?.fixedDuration || (t.segments.length * 2.8)) || 8;
+      const step = Number((totalDur / t.segments.length).toFixed(2));
+      t.segments = t.segments.map((txt, idx) => ({
+        start: Number((idx * step).toFixed(2)),
+        end: Number(((idx + 1) * step).toFixed(2)),
+        text: String(txt || '').trim()
+      }));
+    }
+
+    const mergedTask = {
+      width: p?.width || 1080,
+      height: p?.height || 1920,
+      fps: p?.fps || 30,
+      motion: p?.motion || 'none',
+      durationMode: p?.durationMode || 'audio',
+      fixedDuration: p?.fixedDuration || 8,
+      subtitle: { ...(p?.subtitle || {}), ...(t.subtitle || {}) },
+      overlays: Array.isArray(t.overlays) ? t.overlays : (p?.overlays || []),
+      ...t
+    };
+    if (p?.formMode === 'poster_audio_overlay' || p?.formMode === 'video_bgm_only') {
+      mergedTask.showSubtitle = false;
+    }
+    if (typeof window.buildV16AutoWatermarkOverlays === 'function' && t.disableWatermark !== true) {
+      const wmOverlays = window.buildV16AutoWatermarkOverlays(mergedTask, p);
+      if (wmOverlays.length > 0) {
+        mergedTask.overlays = [...(Array.isArray(mergedTask.overlays) ? mergedTask.overlays : []), ...wmOverlays];
+      }
+    }
+    await window.deskAPI.studioEnqueueJob({
+      title: mergedTask.id || `任务_${count + 1}`,
+      presetName: p?.name || t.presetName || '',
+      accountId: account?.id || '',
+      accountName: account?.name || '',
+      taskData: mergedTask,
+      outputDir: rt.outputDir,
+      bgmDir: rt.bgmDir,
+      searchRoots,
+      autoLoudnessCheck: rt.autoLoudnessCheck,
+      dateSubfolder: document.getElementById('v165DateSubfolderChk')?.checked ?? true,
+      antiOverwrite: document.getElementById('v165AntiOverwriteChk')?.checked ?? true
+    });
+    count++;
+  }
+  showToast(`✅ 已将 ${count} 条任务加入本地单队列压制`, 3000);
+}
+
+function evaluateStudioJobJsonForAccount(account, incomingMsg) {
+  return; // v0.16.0: 已切换为 Google Drive 投递箱模式，关闭聊天框抓包
+  const autoChk = document.getElementById('studioAutoCaptureChk');
+  if (autoChk && !autoChk.checked) return;
+  if (typeof window.tryCaptureStudioPresetFromMessage === 'function') window.tryCaptureStudioPresetFromMessage(incomingMsg);
+  if (!incomingMsg || !incomingMsg.includes('[VK_JOB_JSON]')) return;
+  const m = incomingMsg.match(/\[VK_JOB_JSON\]([\s\S]*?)\[\/VK_JOB_JSON\]/i);
+  if (!m || !m[1]) return;
+  const key = `stj:${account?.id}:${m[1].slice(0, 180)}`;
+  if (studioCapturedMsgKeys.has(key)) return;
+  studioCapturedMsgKeys.add(key);
+  enqueueStudioJobsFromRaw(m[1], account).catch(err => {
+    showToast(`⚠️ 自动解析 [${account?.name}] 的压制 JSON 失败: ${err.message}`, 4000);
+  });
+}
+
+function renderStudioQueue(queue = []) {
+  const box = document.getElementById('studioQueueList');
+  if (!box) return;
+  if (!queue.length) {
+    box.innerHTML = '<div class="muted-hint">队列空闲中。派单给组员或粘贴 JSON 后将按顺序稳稳压制。</div>';
+    return;
+  }
+  box.innerHTML = '';
+  for (const j of [...queue].reverse()) {
+    const el = document.createElement('div');
+    el.className = 'studio-queue-item';
+    const badge = j.status === 'done' ? '✅ 完成' : j.status === 'running' ? `⏳ 压制中 ${j.progress || 0}%` : j.status === 'error' ? '❌ 失败' : '🕒 排队中';
+    const lufsStr = j.metrics?.checked && j.metrics.lufs !== null ? ` · 响度 ${j.metrics.lufs.toFixed(1)} LUFS${j.metrics.fixed ? '(已自动兜底)' : ''}` : '';
+    el.innerHTML = `
+      <div class="q-head">
+        <strong>${j.title}${j.accountName ? ` · [${j.accountName}]` : ''}</strong>
+        <span>${badge}</span>
+      </div>
+      ${j.outputPath && j.status === 'done' ? `<div class="q-ok">输出：${j.outputPath}${lufsStr}</div>` : ''}
+      ${j.error ? `<div class="q-err">${j.error}</div>` : ''}
+    `;
+    box.appendChild(el);
+
+    if (j.status === 'done' && j.accountId && !studioNotifiedJobIds.has(j.id)) {
+      studioNotifiedJobIds.add(j.id);
+      const acc = (state?.accounts || []).find(a => a.id === j.accountId);
+      if (acc && typeof sendDirectReplyToAccount === 'function') {
+        const msg = `✅ Velo X 本地压制已完成：${j.outputPath}${lufsStr}（预设：${j.presetName || '默认'}），请继续填表交审。`;
+        sendDirectReplyToAccount(acc, msg, null, null, true, true).catch(() => {});
+      }
+    }
+  }
+}
+
+function extractImportCandidates(data) {
+  const candidates = [];
+  if (!data || typeof data !== 'object') return candidates;
+  if (data.format === 'velox-studio-preset' && data.preset) {
+    candidates.push({ label: `[Velo X 预设] ${data.preset.name || '未命名'}`, preset: data.preset });
+    return candidates;
+  }
+  if (Array.isArray(data.tabs)) {
+    const seenNames = new Set();
+    for (const tab of data.tabs) {
+      const tasks = Array.isArray(tab.tasks) ? tab.tasks : [];
+      if (!tasks.length) continue;
+      for (const tk of tasks) {
+        const pname = (tk._overlayPresetName || '').trim();
+        const key = pname ? `preset:${pname}` : `tab:${tab.name || tab.id}`;
+        if (seenNames.has(key)) continue;
+        seenNames.add(key);
+        const rawStyle = tk.subtitleStyle || tk.style || data.style || {};
+        candidates.push({
+          label: pname ? `[工程预设] ${pname}（来自标签：${tab.name || tab.id}）` : `[标签页模板] ${tab.name || tab.id}`,
+          rawTask: tk,
+          rawStyle
+        });
+      }
+    }
+    return candidates;
+  }
+  candidates.push({
+    label: `[JSON 预设] ${data.name || data.id || '导入预设'}`,
+    rawTask: data,
+    rawStyle: data.subtitle || data.style || {}
+  });
+  return candidates;
+}
+
+function cleanPathInRenderer(p) {
+  if (!p || typeof p !== 'string') return p;
+  let s = p.trim();
+  if (/^(?:file|local-media):\/\//i.test(s)) {
+    s = s.replace(/^(?:file|local-media):\/\//i, '');
+    try { s = decodeURIComponent(s); } catch (_) {}
+  }
+  return s;
+}
+
+async function initStudioWorkspace() {
+  if (!window.deskAPI?.studioLoadPresets) return;
+  const res = await window.deskAPI.studioLoadPresets();
+  studioPresets = Array.isArray(res?.presets) ? res.presets : [];
+  if (typeof window.mergeBuiltinVideoKitPresets === 'function') {
+    window.mergeBuiltinVideoKitPresets();
+  }
+  studioCurrentPresetId = studioPresets[0]?.id || '';
+  renderStudioPresetForm();
+  renderStudioMemberChips();
+
+  window.deskAPI.onStudioQueueUpdate?.((payload) => {
+    renderStudioQueue(payload?.queue || []);
+  });
+  const qRes = await window.deskAPI.studioGetQueue?.();
+  if (qRes?.queue) renderStudioQueue(qRes.queue);
+
+  document.getElementById('studioPresetSelect')?.addEventListener('change', (e) => {
+    studioCurrentPresetId = e.target.value;
+    renderStudioPresetForm();
+  });
+
+  document.getElementById('studioNewBlankPresetBtn')?.addEventListener('click', async () => {
+    const p = makeDefaultStudioPreset(`预设_${studioPresets.length + 1}`);
+    studioPresets.push(p);
+    studioCurrentPresetId = p.id;
+    await window.deskAPI.studioSavePresets(studioPresets);
+    renderStudioPresetForm();
+    showToast('✅ 已新建空白预设');
+  });
+
+  document.getElementById('studioSavePresetBtn')?.addEventListener('click', async () => {
+    if (!getStudioCurrentPreset()) {
+      const p = makeDefaultStudioPreset();
+      studioPresets.push(p);
+      studioCurrentPresetId = p.id;
+    }
+    syncFormToCurrentPreset();
+    await window.deskAPI.studioSavePresets(studioPresets);
+    renderStudioPresetForm();
+    showToast('💾 预设已保存');
+  });
+
+  document.getElementById('studioSaveAsPresetBtn')?.addEventListener('click', async () => {
+    const cur = syncFormToCurrentPreset() || makeDefaultStudioPreset();
+    const copy = JSON.parse(JSON.stringify(cur));
+    copy.id = `stp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    copy.name = `${cur.name}_副本`;
+    studioPresets.push(copy);
+    studioCurrentPresetId = copy.id;
+    await window.deskAPI.studioSavePresets(studioPresets);
+    renderStudioPresetForm();
+    showToast(`📑 已另存为：${copy.name}`);
+  });
+
+  document.getElementById('studioExportPresetBtn')?.addEventListener('click', async () => {
+    const cur = syncFormToCurrentPreset();
+    if (!cur) return showToast('请先选择或新建一个预设');
+    const r = await window.deskAPI.studioExportPresetFile({ preset: cur });
+    if (r?.ok) showToast(`📤 已导出预设：${r.filePath}`);
+  });
+
+  document.getElementById('studioDeletePresetBtn')?.addEventListener('click', async () => {
+    if (!studioCurrentPresetId) return;
+    studioPresets = studioPresets.filter(p => p.id !== studioCurrentPresetId);
+    studioCurrentPresetId = studioPresets[0]?.id || '';
+    await window.deskAPI.studioSavePresets(studioPresets);
+    renderStudioPresetForm();
+    showToast('🗑 已删除预设');
+  });
+
+  document.getElementById('studioCleanDisabledOvBtn')?.addEventListener('click', () => {
+    const p = getStudioCurrentPreset();
+    if (!p || !Array.isArray(p.overlays)) return;
+    const before = p.overlays.length;
+    p.overlays = p.overlays.filter(ov => ov && !ov.disabled);
+    renderStudioOverlayList(p);
+    showToast(`🧹 已清理 ${before - p.overlays.length} 个禁用覆层`);
+  });
+
+  const importModal = document.getElementById('studioImportModal');
+  const closeImportModal = () => importModal?.classList.add('hidden');
+  document.getElementById('studioImportCloseBtn')?.addEventListener('click', closeImportModal);
+  document.getElementById('studioImportCancelBtn')?.addEventListener('click', closeImportModal);
+
+  document.getElementById('studioImportBtn')?.addEventListener('click', async () => {
+    const res = await window.deskAPI.studioSelectJsonFile();
+    if (!res?.ok) {
+      if (!res?.canceled) showToast(`❌ 读取失败：${res?.error || '未知错误'}`);
+      return;
+    }
+    studioImportCandidates = extractImportCandidates(res.data);
+    const hint = document.getElementById('studioImportSourceHint');
+    if (hint) hint.textContent = `来源文件：${res.filePath}（共发现 ${studioImportCandidates.length} 个可导入项，请勾选）`;
+    const listEl = document.getElementById('studioImportCandidateList');
+    if (listEl) {
+      listEl.innerHTML = '';
+      studioImportCandidates.forEach((c, idx) => {
+        const div = document.createElement('div');
+        div.style.padding = '5px 6px';
+        div.innerHTML = `<label class="studio-check"><input type="checkbox" class="st-imp-chk" data-idx="${idx}" /> <span>${c.label}</span></label>`;
+        listEl.appendChild(div);
+      });
+    }
+    importModal?.classList.remove('hidden');
+  });
+
+  document.getElementById('studioImportSelectAllBtn')?.addEventListener('click', () => {
+    document.querySelectorAll('.st-imp-chk').forEach(c => { c.checked = true; });
+  });
+  document.getElementById('studioImportSelectNoneBtn')?.addEventListener('click', () => {
+    document.querySelectorAll('.st-imp-chk').forEach(c => { c.checked = false; });
+  });
+
+  document.getElementById('studioImportConfirmBtn')?.addEventListener('click', async () => {
+    const filterDisabled = Boolean(document.getElementById('studioImportFilterDisabledChk')?.checked);
+    const cleanPaths = Boolean(document.getElementById('studioImportCleanPathChk')?.checked);
+    const checked = [...document.querySelectorAll('.st-imp-chk:checked')].map(c => Number(c.dataset.idx));
+    if (!checked.length) return showToast('请至少勾选 1 个要导入的预设');
+    for (const idx of checked) {
+      const c = studioImportCandidates[idx];
+      if (!c) continue;
+      if (c.preset) {
+        const copy = JSON.parse(JSON.stringify(c.preset));
+        copy.id = `stp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        studioPresets.push(copy);
+        studioCurrentPresetId = copy.id;
+      } else {
+        const tk = c.rawTask || {};
+        const st = c.rawStyle || {};
+        let ovs = Array.isArray(tk.overlays) ? JSON.parse(JSON.stringify(tk.overlays)) : [];
+        if (filterDisabled) ovs = ovs.filter(ov => ov && !ov.disabled);
+        if (cleanPaths) {
+          ovs = ovs.map(ov => ((ov.type === 'image' || ov.type === 'video') && ov.content) ? { ...ov, content: cleanPathInRenderer(ov.content) } : ov);
+        }
+        const np = makeDefaultStudioPreset(c.label.replace(/^\[.*?\]\s*/, '').replace(/（.*?）$/, ''));
+        np.width = tk.timeline?.width || tk.width || 1080;
+        np.height = tk.timeline?.height || tk.height || 1920;
+        np.fps = tk.timeline?.fps || tk.fps || 30;
+        np.subtitle = { ...np.subtitle, ...st };
+        np.overlays = ovs;
+        studioPresets.push(np);
+        studioCurrentPresetId = np.id;
+      }
+    }
+    await window.deskAPI.studioSavePresets(studioPresets);
+    renderStudioPresetForm();
+    closeImportModal();
+    showToast(`✅ 已成功导入 ${checked.length} 个预设`);
+  });
+
+  const bindFolderBtn = (btnId, inputId) => {
+    document.getElementById(btnId)?.addEventListener('click', async () => {
+      const res = await window.deskAPI.selectFolder();
+      const folder = typeof res === 'string'
+        ? res
+        : (res && (res.dirPath || res.path || res.folderPath || res.dir || (Array.isArray(res.filePaths) ? res.filePaths[0] : ''))) || '';
+      if (folder) {
+        const el = document.getElementById(inputId);
+        if (el) el.value = folder;
+      }
+    });
+  };
+  bindFolderBtn('studioPickAssetRootBtn', 'studioAssetRootInput');
+  bindFolderBtn('studioPickBgmDirBtn', 'studioBgmDirInput');
+  bindFolderBtn('studioPickOutputDirBtn', 'studioOutputDirInput');
+
+  document.getElementById('studioClearBgmLedgerBtn')?.addEventListener('click', async () => {
+    await window.deskAPI.studioClearBgmLedger();
+    showToast('✅ 已重置背景音乐防重账本');
+  });
+
+  document.getElementById('studioRefreshMembersBtn')?.addEventListener('click', renderStudioMemberChips);
+
+  document.getElementById('studioCopySopBtn')?.addEventListener('click', async () => {
+    const text = buildStudioSopMessage();
+    await navigator.clipboard.writeText(text);
+    showToast('📋 已复制派单指令与锁定预设 JSON');
+  });
+
+  document.getElementById('studioDispatchBtn')?.addEventListener('click', async () => {
+    const targets = (state?.accounts || []).filter(a => studioSelectedMemberIds.has(a.id));
+    if (!targets.length) return showToast('⚠️ 请先在上方勾选至少 1 名目标组员');
+    const text = buildStudioSopMessage();
+    if (typeof dispatchToTargets === 'function') {
+      await dispatchToTargets(targets, text, null);
+      showToast(`🚀 已向 ${targets.length} 名组员派发预设与工作流程`);
+    }
+  });
+
+  document.getElementById('studioPreviewFrameBtn')?.addEventListener('click', async () => {
+    const raw = (document.getElementById('studioJobJsonInput')?.value || '').trim();
+    if (!raw) return showToast('请先在输入框粘贴任务 JSON（含 bgPath 或 videoPath）');
+    try {
+      const tasks = parseStudioJobPayload(raw);
+      const first = tasks[0] || {};
+      const rt = getStudioRuntimePaths();
+      const res = await window.deskAPI.studioPreviewFrame({
+        bgPath: first.bgPath || first.videoPath || '',
+        searchRoots: [rt.assetRoot].filter(Boolean)
+      });
+      if (!res?.ok) return showToast(`⚠️ 抽帧失败：${res?.error || '未知错误'}`);
+      const box = document.getElementById('studioPreviewBox');
+      const img = document.getElementById('studioPreviewImg');
+      if (img) img.src = res.dataUrl;
+      if (box) box.classList.remove('hidden');
+    } catch (e) {
+      showToast(`⚠️ JSON 解析失败：${e.message}`);
+    }
+  });
+
+  document.getElementById('studioEnqueueManualBtn')?.addEventListener('click', async () => {
+    const raw = (document.getElementById('studioJobJsonInput')?.value || '').trim();
+    if (!raw) return showToast('请先粘贴任务 JSON');
+    try {
+      await enqueueStudioJobsFromRaw(raw, null);
+    } catch (e) {
+      showToast(`⚠️ 入队失败：${e.message}`);
+    }
+  });
+
+  document.getElementById('studioClearQueueBtn')?.addEventListener('click', async () => {
+    await window.deskAPI.studioClearQueue();
+  });
+}
+
+setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
+
+
+/* ============================================================================
+ * 🏭 Velo X v0.16.0 极简自动化压制工厂引擎：
+ *    1) 自动扫描 Google Drive「预设库目录」批量识别 VideoKit 原版 .json 预设
+ *    2) 支持预设重命名、一键复制极简派单话术
+ *    3) 总指挥中心卡片「🎬 发预设名」& 放大窗口只发一句话，不再刷屏 JSON
+ *    4) 每 3 秒扫描「任务投递箱」目录，按 presetName 自动匹配 VideoKit 预设压制
+ * ============================================================================ */
+(function initVeloFactoryV0160() {
+  const LS_KEY = 'velox_factory_dirs_v16';
+  let dropboxCount = 0;
+  let polling = false;
+
+  function toCloudRelativePath(localPath, fallbackLabel) {
+    const p = String(localPath || '').trim().replace(/\\/g, '/');
+    if (!p) return fallbackLabel;
+    const m = p.match(/(?:我的云端硬盘|My Drive|Shared drives|共享云端硬盘)\/(.+)$/i);
+    if (m) return m[0];
+    const parts = p.split('/').filter(Boolean);
+    return parts.length >= 2 ? parts.slice(-2).join('/') : (parts[0] || fallbackLabel);
+  }
+
+  function buildShortDispatchText(presetName, account = null) {
+    const assetRel = toCloudRelativePath(document.getElementById('studioAssetRootInput')?.value, '待压制/素材');
+    const bgmRel = toCloudRelativePath(document.getElementById('studioBgmDirInput')?.value, '待压制/素材/音频');
+    const dropRel = toCloudRelativePath(document.getElementById('studioDropboxDirInput')?.value, '待压制/待处理任务');
+
+    const fallbackDriveUrl = (account?.cloud?.driveFolderUrl || '').trim();
+    const assetUrl = (document.getElementById('v16AssetUrlInput')?.value || '').trim() || fallbackDriveUrl;
+    const bgmUrl = (document.getElementById('v16BgmUrlInput')?.value || '').trim();
+    const dropUrl = (document.getElementById('v16DropboxUrlInput')?.value || '').trim() || fallbackDriveUrl;
+
+    const lines = [
+      `本批任务统一使用预设：【${presetName}】`,
+      `1. 素材存放 / 查找位置：「${assetRel}」${assetUrl ? `（云端链接：${assetUrl}）` : ''}`,
+      `   - 新生成的图片/视频/口播请按单号命名后上传到此目录；如需调用现成素材，直接在此目录内选取并填写相对文件名。`,
+      `2. 音频 / BGM 位置：「${bgmRel}」${bgmUrl ? `（云端链接：${bgmUrl}）` : ''}`,
+      `   - 自动防重抽曲请填 "__AUTO_BGM__"；指定音频请填写该目录下的文件名。`,
+      `3. 任务单投递位置：「${dropRel}」${dropUrl ? `（云端链接：${dropUrl}）` : ''}`,
+      `   - 每完成一条，请在此目录生成一个 <单号>.json 文件，格式如下：`,
+      `{ "id": "单号", "presetName": "${presetName}", "lang": "uk", "bgPath": "素材文件名.png", "bgmPath": "__AUTO_BGM__" }`,
+      `（乌语填 "uk"、俄语填 "ru"，系统会自动压入对应双水印；有口播和字幕时再额外填 audioPath 和 segments，没有则不填。）`
+    ];
+    return lines.join('\n');
+  }
+
+  function saveDirs() {
+    try {
+      const data = {
+        presetDir: document.getElementById('v16PresetDirInput')?.value || '',
+        dropboxDir: document.getElementById('studioDropboxDirInput')?.value || '',
+        assetRoot: document.getElementById('studioAssetRootInput')?.value || '',
+        bgmDir: document.getElementById('studioBgmDirInput')?.value || '',
+        outputDir: document.getElementById('studioOutputDirInput')?.value || '',
+        assetUrl: document.getElementById('v16AssetUrlInput')?.value || '',
+        bgmUrl: document.getElementById('v16BgmUrlInput')?.value || '',
+        dropboxUrl: document.getElementById('v16DropboxUrlInput')?.value || '',
+        dropboxEnabled: document.getElementById('studioDropboxEnableChk')?.checked ?? true,
+        loudness: document.getElementById('studioLoudnessChk')?.checked ?? true
+      };
+      localStorage.setItem(LS_KEY, JSON.stringify(data));
+    } catch (_) {}
+  }
+
+  function restoreDirs() {
+    try {
+      const raw = localStorage.getItem(LS_KEY) || localStorage.getItem('velox_studio_dirs_v1');
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      const setV = (id, v) => { const el = document.getElementById(id); if (el && v) el.value = v; };
+      setV('v16PresetDirInput', d.presetDir);
+      setV('studioDropboxDirInput', d.dropboxDir);
+      setV('studioAssetRootInput', d.assetRoot);
+      setV('studioBgmDirInput', d.bgmDir);
+      setV('studioOutputDirInput', d.outputDir);
+      setV('v16AssetUrlInput', d.assetUrl);
+      setV('v16BgmUrlInput', d.bgmUrl);
+      setV('v16DropboxUrlInput', d.dropboxUrl);
+      const chk = document.getElementById('studioDropboxEnableChk');
+      if (chk && typeof d.dropboxEnabled === 'boolean') chk.checked = d.dropboxEnabled;
+      const lChk = document.getElementById('studioLoudnessChk');
+      if (lChk && typeof d.loudness === 'boolean') lChk.checked = d.loudness;
+    } catch (_) {}
+  }
+
+  function extractFolderPath(res) {
+    if (typeof res === 'string') return res;
+    if (!res || typeof res !== 'object') return '';
+    return res.dirPath || res.path || res.folderPath || res.dir || (Array.isArray(res.filePaths) ? res.filePaths[0] : '') || '';
+  }
+
+  async function refreshPresetDir() {
+    const dir = (document.getElementById('v16PresetDirInput')?.value || '').trim();
+    const cntEl = document.getElementById('v16PresetCount');
+    if (!dir || !window.deskAPI?.studioScanPresetDir) {
+      studioPresets = [];
+      renderV16PresetList();
+      syncModalPresetDropdown();
+      return;
+    }
+    const res = await window.deskAPI.studioScanPresetDir({ presetDir: dir });
+    if (res?.ok && Array.isArray(res.presets)) {
+      studioPresets = res.presets;
+      if (cntEl) cntEl.textContent = `${studioPresets.length} 个预设`;
+      renderV16PresetList();
+      syncModalPresetDropdown();
+    }
+  }
+
+  function renderV16PresetList() {
+    const box = document.getElementById('v16PresetList');
+    const cntEl = document.getElementById('v16PresetCount');
+    if (!box) return;
+    const kw = (document.getElementById('v16PresetSearchInput')?.value || '').trim().toLowerCase();
+    const list = kw ? studioPresets.filter(p => (p.name || '').toLowerCase().includes(kw)) : studioPresets;
+    if (cntEl) cntEl.textContent = `${studioPresets.length} 个预设`;
+
+    if (!list.length) {
+      box.innerHTML = `<div class="muted-hint" style="padding:18px;text-align:center;">
+        ${studioPresets.length ? '无匹配的预设名称' : '预设库为空。在 VideoKit 导出 .json 预设并放入「📦 预设库目录」后，点右上角「⟳ 刷新预设库」即可批量识别。'}
+      </div>`;
+      return;
+    }
+
+    box.innerHTML = '';
+    list.forEach(p => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.07);';
+
+      const info = document.createElement('div');
+      info.style.cssText = 'flex:1;min-width:0;';
+      const ovCnt = Array.isArray(p.overlays) ? p.overlays.length : 0;
+      info.innerHTML = `<div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🎬 ${escapeHtml(p.name)}</div>
+        <div style="font-size:11px;opacity:0.65;">${escapeHtml(p.fileName || '')} · ${p.width || 1080}×${p.height || 1920} · 覆层 ${ovCnt} 个</div>`;
+      row.appendChild(info);
+
+      if (!p.isBundle && p.filePath) {
+        const renameBtn = document.createElement('button');
+        renameBtn.type = 'button';
+        renameBtn.className = 'btn-ghost xs-btn';
+        renameBtn.textContent = '重命名';
+        renameBtn.addEventListener('click', async () => {
+          const nextName = prompt('请输入新的预设名称（将同步修改文件名与内部名称）：', p.name);
+          if (!nextName || !nextName.trim() || nextName.trim() === p.name) return;
+          const r = await window.deskAPI.studioRenamePresetFile({ filePath: p.filePath, newName: nextName.trim() });
+          if (r?.ok) {
+            if (typeof showToast === 'function') showToast(`✅ 已重命名为「${r.newName}」`);
+            await refreshPresetDir();
+          } else {
+            if (typeof showToast === 'function') showToast(`⚠️ 重命名失败: ${r?.error || '未知错误'}`);
+          }
+        });
+        row.appendChild(renameBtn);
+      }
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn-secondary xs-btn';
+      copyBtn.textContent = '📋 复制派单话术';
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(buildShortDispatchText(p.name));
+          if (typeof showToast === 'function') showToast(`✅ 已复制【${p.name}】的极简派单话术，直接发给 Muse 即可！`);
+        } catch (_) {}
+      });
+      row.appendChild(copyBtn);
+
+      box.appendChild(row);
+    });
+  }
+
+  function syncModalPresetDropdown() {
+    const sel = document.getElementById('modalStudioPresetSelect');
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">🎬 选择预设名...</option>' + studioPresets.map(p =>
+      `<option value="${escapeHtml(p.name)}">🎬 ${escapeHtml(p.name)}</option>`
+    ).join('');
+    if (prev && studioPresets.some(p => p.name === prev)) sel.value = prev;
+  }
+
+  // 总指挥中心卡片「🎬 发预设名」极简浮层
+  function getOrCreateQuickPresetPopover() {
+    let pop = document.getElementById('studioQuickPresetPopover');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'studioQuickPresetPopover';
+      pop.style.cssText = 'position:fixed;z-index:99999;width:300px;max-height:340px;background:#151928;border:1px solid rgba(129,140,248,0.45);border-radius:12px;box-shadow:0 18px 48px rgba(0,0,0,0.65);display:none;flex-direction:column;overflow:hidden;color:#fff;';
+      document.body.appendChild(pop);
+      document.addEventListener('click', (e) => {
+        if (pop.style.display !== 'none' && !pop.contains(e.target)) pop.style.display = 'none';
+      });
+    }
+    return pop;
+  }
+
+  window.openStudioPresetPopoverForAccount = async function(anchorBtn, inputEl, account) {
+    if (!studioPresets.length) await refreshPresetDir();
+    const pop = getOrCreateQuickPresetPopover();
+    pop.innerHTML = '';
+
+    const head = document.createElement('div');
+    head.style.cssText = 'padding:8px 10px;border-bottom:1px solid rgba(255,255,255,0.1);font-size:12px;font-weight:600;display:flex;justify-content:space-between;background:#1b2033;';
+    head.innerHTML = `<span>🎬 给 ${escapeHtml(account?.name || '组员')} 发预设名</span>`;
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '✕';
+    closeBtn.style.cssText = 'background:none;border:none;color:#94a3b8;cursor:pointer;';
+    closeBtn.onclick = (ev) => { ev.stopPropagation(); pop.style.display = 'none'; };
+    head.appendChild(closeBtn);
+    pop.appendChild(head);
+
+    const listWrap = document.createElement('div');
+    listWrap.style.cssText = 'flex:1;overflow-y:auto;padding:6px;display:flex;flex-direction:column;gap:4px;';
+    if (!studioPresets.length) {
+      listWrap.innerHTML = '<div style="padding:12px;font-size:12px;opacity:0.75;text-align:center;">预设库为空，请先在「压制工厂」绑定 VideoKit 预设库目录。</div>';
+    } else {
+      studioPresets.forEach(p => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = `🎬 ${p.name}`;
+        b.style.cssText = 'text-align:left;padding:7px 10px;border-radius:6px;border:none;background:rgba(255,255,255,0.05);color:#fff;font-size:12px;cursor:pointer;';
+        b.onmouseenter = () => { b.style.background = 'rgba(99,102,241,0.3)'; };
+        b.onmouseleave = () => { b.style.background = 'rgba(255,255,255,0.05)'; };
+        b.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (inputEl) {
+            inputEl.value = buildShortDispatchText(p.name, account);
+            inputEl.focus();
+          }
+          pop.style.display = 'none';
+          if (typeof showToast === 'function') showToast(`🎬 已填入【${p.name}】派单话术`);
+        });
+        listWrap.appendChild(b);
+      });
+    }
+    pop.appendChild(listWrap);
+
+    const rect = anchorBtn.getBoundingClientRect();
+    const popW = 300, popH = 300;
+    const left = Math.max(12, Math.min(rect.left - 160, window.innerWidth - popW - 12));
+    const top = rect.top > popH + 20 ? (rect.top - popH - 8) : Math.min(rect.bottom + 8, window.innerHeight - popH - 12);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${Math.max(12, top)}px`;
+    pop.style.display = 'flex';
+  };
+
+  async function pollDropboxOnce() {
+    if (polling) return;
+    const chk = document.getElementById('studioDropboxEnableChk');
+    const dir = (document.getElementById('studioDropboxDirInput')?.value || '').trim();
+    const statusEl = document.getElementById('studioDropboxStatus');
+    if (!chk?.checked || !dir || !window.deskAPI?.studioPollDropbox) return;
+
+    polling = true;
+    try {
+      const res = await window.deskAPI.studioPollDropbox({ watchDir: dir });
+      if (res?.failed?.length) {
+        if (typeof showToast === 'function') showToast(`⚠️ 投递箱有 ${res.failed.length} 个损坏 JSON 已移入「失败」目录`, 4500);
+      }
+      if (res?.ok && Array.isArray(res.items) && res.items.length > 0) {
+        if (!studioPresets.length) await refreshPresetDir();
+        for (const item of res.items) {
+          try {
+            await enqueueStudioJobsFromRaw(item.content, { id: 'dropbox', name: `投递箱:${item.filename}` });
+            dropboxCount++;
+          } catch (err) {
+            if (typeof showToast === 'function') showToast(`⚠️ 入队 ${item.filename} 失败: ${err.message}`, 4500);
+          }
+        }
+      }
+      if (statusEl) {
+        statusEl.textContent = `🟢 监听中（每 3 秒扫描）· 本次已自动入队 ${dropboxCount} 个文件`;
+      }
+    } finally {
+      polling = false;
+    }
+  }
+
+  function setupV16() {
+    restoreDirs();
+
+    const bindPicker = (btnId, inputId, afterCb) => {
+      document.getElementById(btnId)?.addEventListener('click', async () => {
+        const res = await window.deskAPI.selectFolder();
+        const folder = extractFolderPath(res);
+        if (folder) {
+          const el = document.getElementById(inputId);
+          if (el) el.value = folder;
+          saveDirs();
+          if (afterCb) afterCb();
+        }
+      });
+    };
+
+    bindPicker('v16PickPresetDirBtn', 'v16PresetDirInput', refreshPresetDir);
+    bindPicker('studioPickDropboxDirBtn', 'studioDropboxDirInput', pollDropboxOnce);
+    bindPicker('studioPickAssetRootBtn', 'studioAssetRootInput');
+    bindPicker('studioPickBgmDirBtn', 'studioBgmDirInput');
+    bindPicker('studioPickOutputDirBtn', 'studioOutputDirInput');
+
+    ['v16PresetDirInput', 'studioDropboxDirInput', 'studioAssetRootInput', 'studioBgmDirInput', 'studioOutputDirInput', 'v16AssetUrlInput', 'v16BgmUrlInput', 'v16DropboxUrlInput'].forEach(id => {
+      document.getElementById(id)?.addEventListener('change', saveDirs);
+    });
+    document.getElementById('studioDropboxEnableChk')?.addEventListener('change', saveDirs);
+    document.getElementById('studioLoudnessChk')?.addEventListener('change', saveDirs);
+    document.getElementById('v16PresetSearchInput')?.addEventListener('input', renderV16PresetList);
+    document.getElementById('v16RefreshPresetsBtn')?.addEventListener('click', async () => {
+      await refreshPresetDir();
+      if (typeof showToast === 'function') showToast(`✅ 已刷新预设库，共识别 ${studioPresets.length} 个 VideoKit 预设`);
+    });
+
+    document.getElementById('v16OpenPresetDirBtn')?.addEventListener('click', () => {
+      const d = (document.getElementById('v16PresetDirInput')?.value || '').trim();
+      if (d) window.deskAPI.studioOpenFolder({ dirPath: d });
+    });
+    document.getElementById('v16OpenOutputBtn')?.addEventListener('click', () => {
+      const d = (document.getElementById('studioOutputDirInput')?.value || '').trim();
+      if (d) window.deskAPI.studioOpenFolder({ dirPath: d });
+      else if (typeof showToast === 'function') showToast('请先选择「🎬 成品输出」目录');
+    });
+
+    // 放大查看窗口一键发送极简预设名话术
+    document.getElementById('modalSendStudioPresetBtn')?.addEventListener('click', () => {
+      const sel = document.getElementById('modalStudioPresetSelect');
+      const pname = sel?.value;
+      if (!pname) {
+        if (typeof showToast === 'function') showToast('请先在下拉框中选择一个预设名');
+        return;
+      }
+      const txt = buildShortDispatchText(pname, typeof activeAccount !== 'undefined' ? activeAccount : null);
+      if (typeof activeAccount !== 'undefined' && activeAccount && typeof sendDirectReplyToAccount === 'function') {
+        sendDirectReplyToAccount(activeAccount, txt, quickReplyInputEl, sendQuickReplyBtnEl);
+      }
+    });
+
+    refreshPresetDir();
+    setInterval(pollDropboxOnce, 3000);
+    setInterval(refreshPresetDir, 15000); // Auto-sync new VideoKit presets every 15s
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(setupV16, 900));
+  } else {
+    setTimeout(setupV16, 900);
+  }
+})();
+
+
+/* ============================================================================
+ * 💧 Velo X v0.16.2 多语言双水印自动注入与配置记忆
+ * ============================================================================ */
+(function initV16WatermarkModule() {
+  const WM_KEY = 'velox_v16_watermarks_v1';
+  const IDS = ['v16WmUkTr', 'v16WmUkBl', 'v16WmRuTr', 'v16WmRuBl'];
+
+  function saveWm() {
+    try {
+      const data = { enabled: document.getElementById('v16WatermarkEnableChk')?.checked ?? true };
+      IDS.forEach((id) => { data[id] = document.getElementById(id)?.value || ''; });
+      localStorage.setItem(WM_KEY, JSON.stringify(data));
+    } catch (_) {}
+  }
+
+  function restoreWm() {
+    try {
+      const raw = localStorage.getItem(WM_KEY);
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      const chk = document.getElementById('v16WatermarkEnableChk');
+      if (chk && typeof d.enabled === 'boolean') chk.checked = d.enabled;
+      IDS.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el && typeof d[id] === 'string' && d[id].trim()) el.value = d[id];
+      });
+    } catch (_) {}
+  }
+
+  window.buildV16AutoWatermarkOverlays = function(task, preset) {
+    const chk = document.getElementById('v16WatermarkEnableChk');
+    if (chk && !chk.checked) return [];
+
+    // 1. Detect language: explicit task.lang > Ukrainian-specific letters > default ru
+    let lang = String(task?.lang || task?.language || '').trim().toLowerCase();
+    if (lang === 'ua' || lang === 'ukr' || lang === 'ukrainian') lang = 'uk';
+    if (lang === 'rus' || lang === 'russian') lang = 'ru';
+    if (lang !== 'uk' && lang !== 'ru') {
+      const sampleParts = [
+        task?.title, task?.exportName, task?.text, preset?.name,
+        ...(Array.isArray(task?.segments) ? task.segments.map((s) => (typeof s === 'string' ? s : s?.text || '')) : [])
+      ].filter(Boolean).join(' ');
+      lang = /[іїєґІЇЄҐ]/.test(sampleParts) ? 'uk' : 'ru';
+    }
+
+    const trText = (document.getElementById(lang === 'uk' ? 'v16WmUkTr' : 'v16WmRuTr')?.value || '').trim();
+    const blText = (document.getElementById(lang === 'uk' ? 'v16WmUkBl' : 'v16WmRuBl')?.value || '').trim();
+    const out = [];
+
+    if (trText) {
+      out.push({
+        id: `wm_tr_${lang}`,
+        position: 'top-right',
+        tight_box: true,
+        box_pad: 7,
+        type: 'textcard',
+        x: 560,
+        y: 26,
+        w: 500,
+        h: 56,
+        rotation: 0,
+        opacity: 255,
+        start: 0,
+        end: 9999,
+        card_enabled: true,
+        card_color: '#001061',
+        card_opacity: 55,
+        radius_tl: 8, radius_tr: 8, radius_bl: 8, radius_br: 8,
+        padding_top: 10, padding_bottom: 10, padding_left: 16, padding_right: 16,
+        title_text: '',
+        body_text: trText,
+        footer_text: '',
+        body_font_family: 'Roboto',
+        body_font_weight: 500,
+        body_fontsize: 20,
+        body_color: '#ffffff',
+        body_align: 'right',
+        body_valign: 'center',
+        auto_fit: true,
+        fixed_text: true
+      });
+    }
+
+    if (blText) {
+      out.push({
+        id: `wm_bl_${lang}`,
+        position: 'bottom-left',
+        tight_box: true,
+        box_pad: 7,
+        type: 'textcard',
+        x: 24,
+        y: 1835,
+        w: 1032,
+        h: 64,
+        rotation: 0,
+        opacity: 255,
+        start: 0,
+        end: 9999,
+        card_enabled: true,
+        card_color: '#000a57',
+        card_opacity: 55,
+        radius_tl: 8, radius_tr: 8, radius_bl: 8, radius_br: 8,
+        padding_top: 10, padding_bottom: 10, padding_left: 16, padding_right: 16,
+        title_text: '',
+        body_text: blText,
+        footer_text: '',
+        body_font_family: 'Roboto',
+        body_font_weight: 500,
+        body_fontsize: 20,
+        body_color: '#ffffff',
+        body_align: 'left',
+        body_valign: 'center',
+        auto_fit: true,
+        fixed_text: true
+      });
+    }
+
+    return out;
+  };
+
+  function setup() {
+    restoreWm();
+    document.getElementById('v16WatermarkEnableChk')?.addEventListener('change', saveWm);
+    IDS.forEach((id) => {
+      document.getElementById(id)?.addEventListener('input', saveWm);
+      document.getElementById(id)?.addEventListener('change', saveWm);
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(setup, 950));
+  } else {
+    setTimeout(setup, 950);
+  }
+})();
+
+
+/* ============================================================================
+ * 🚀 Velo X v0.16.6 全面修复与升级模块 (Electron 原生输入弹窗 + 精准选择器)
+ * ============================================================================ */
+(function initV166SuperModule() {
+  const ALERT_CFG_KEY = 'velox_v165_alert_cfg_v1';
+  const RESTING_KEY = 'velox_v165_resting_members_v1';
+  const LEADER_PRESETS_KEY = 'velox_v165_leader_presets_v1';
+  const COMPACT_KEY = 'velox_v165_compact_mode_v1';
+
+  const DEFAULT_KEYWORDS = '等待组长裁定, 需要确认, 报错, 失败, 登录, 验证码, 限流, 卡住, 缺图, 异常, 请确认, 付费, 额度';
+  const DEFAULT_LEADER_PRESETS = [
+    { id: 'lp_1', title: '📊 汇总今日全组进度', text: '{{日期}} 请汇总今天 A/B/C/D 各组最新进度：已完成单数、进行中单号、卡住或返修单号，按优先级列给我。' },
+    { id: 'lp_2', title: '🚨 排查异常与静默组员', text: '请重点核查当前超过 30 分钟无动静或报错的组员，确认卡在哪一步并给出处理建议。' },
+    { id: 'lp_3', title: '📦 下发新一批次任务', text: '{{日期}} 新批次任务已更新到总表，请按各组当前负载均匀拆单派发，并提醒大家按单号上传云端。' },
+    { id: 'lp_4', title: '🔧 汇总返修单与质检', text: '请把今天打回返修的单号和原因整理成清单，优先安排对应组员修完重投压制。' },
+    { id: 'lp_5', title: '🎬 核对压制落地成品', text: '请核对今天投递箱里已压制落地的成品数量是否和表格一致，有无漏压或命名不规范的单号。' },
+    { id: 'lp_6', title: '🌙 今日复盘与明日安排', text: '{{日期}} 请做一份今日收工复盘：总出片数、表现最稳的组员、明天优先推进的批次。' }
+  ];
+
+  // --- In-app Prompt Modal (Electron does NOT support window.prompt) ---
+  function showV166Prompt(title, defaultValue = '', placeholder = '') {
+    return new Promise((resolve) => {
+      const modal = document.getElementById('v166PromptModal');
+      const titleEl = document.getElementById('v166PromptTitle');
+      const inputEl = document.getElementById('v166PromptInput');
+      const okBtn = document.getElementById('v166PromptOkBtn');
+      const cancelBtn = document.getElementById('v166PromptCancelBtn');
+      const closeBtn = document.getElementById('v166PromptCloseBtn');
+      if (!modal || !inputEl) { resolve(null); return; }
+
+      titleEl.textContent = title || '输入内容';
+      inputEl.value = defaultValue || '';
+      inputEl.placeholder = placeholder || '';
+      modal.classList.remove('hidden');
+      setTimeout(() => { inputEl.focus(); inputEl.select(); }, 30);
+
+      const cleanup = (val) => {
+        modal.classList.add('hidden');
+        okBtn.onclick = null;
+        cancelBtn.onclick = null;
+        closeBtn.onclick = null;
+        inputEl.onkeydown = null;
+        resolve(val);
+      };
+      okBtn.onclick = () => cleanup(inputEl.value);
+      cancelBtn.onclick = () => cleanup(null);
+      closeBtn.onclick = () => cleanup(null);
+      inputEl.onkeydown = (e) => {
+        if (e.key === 'Enter') cleanup(inputEl.value);
+        else if (e.key === 'Escape') cleanup(null);
+      };
+    });
+  }
+
+  // --- Dynamic Variables Helper ---
+  window.applyV165TemplateVars = function(text, account = null) {
+    if (!text || typeof text !== 'string') return text;
+    const now = new Date();
+    const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const accName = account?.name || '';
+    let grpName = '';
+    if (account && typeof state !== 'undefined' && Array.isArray(state?.groups)) {
+      const g = state.groups.find((x) => x.id === account.groupId);
+      grpName = g?.name || '';
+    }
+    return text
+      .replace(/\{\{日期\}\}/g, dateStr)
+      .replace(/\{\{组员名\}\}/g, accName)
+      .replace(/\{\{分组名\}\}/g, grpName);
+  };
+
+  // --- Alert Config & Sound ---
+  function loadAlertCfg() {
+    try {
+      const raw = localStorage.getItem(ALERT_CFG_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch (_) {}
+    return { redBoxFilter: true, keywords: DEFAULT_KEYWORDS, soundEnabled: true };
+  }
+  function saveAlertCfg(cfg) {
+    try { localStorage.setItem(ALERT_CFG_KEY, JSON.stringify(cfg)); } catch (_) {}
+  }
+  window.playV165Chime = function(type = 'alert') {
+    const cfg = loadAlertCfg();
+    if (!cfg.soundEnabled) return;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(type === 'done' ? 660 : 880, ctx.currentTime);
+      if (type === 'done') osc.frequency.exponentialRampToValueAtTime(990, ctx.currentTime + 0.18);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.26);
+    } catch (_) {}
+  };
+
+  // --- Resting Members ---
+  function getRestingSet() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(RESTING_KEY) || '[]');
+      return new Set(Array.isArray(arr) ? arr : []);
+    } catch (_) { return new Set(); }
+  }
+  function saveRestingSet(set) {
+    try { localStorage.setItem(RESTING_KEY, JSON.stringify([...set])); } catch (_) {}
+  }
+  function toggleMemberResting(accId) {
+    const s = getRestingSet();
+    if (s.has(accId)) s.delete(accId);
+    else s.add(accId);
+    saveRestingSet(s);
+    if (typeof fullRender === 'function') fullRender();
+    syncDockBadgeAndVisuals();
+  }
+
+  // --- Dock Badge + Resting Filter + Linkify Preview (targets exact .member-row & .row-msg-text) ---
+  let lastBadgeCount = 0;
+  function syncDockBadgeAndVisuals() {
+    const cfg = loadAlertCfg();
+    const resting = getRestingSet();
+    const kwList = String(cfg.keywords || '').split(/[,，\n]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+    let redCount = 0;
+    document.querySelectorAll('.member-row').forEach((row) => {
+      const accId = row.dataset.id || '';
+      const isRest = accId && resting.has(accId);
+      const nameEl = row.querySelector('.member-name');
+      if (nameEl) {
+        let tag = nameEl.parentElement?.querySelector('.v165-resting-tag');
+        if (isRest && !tag) {
+          tag = document.createElement('span');
+          tag.className = 'v165-resting-tag';
+          tag.textContent = '⏸️ 休息中';
+          nameEl.insertAdjacentElement('afterend', tag);
+        } else if (!isRest && tag) {
+          tag.remove();
+        }
+      }
+
+      if (isRest) {
+        row.classList.remove('has-unread');
+      } else if (row.classList.contains('has-unread')) {
+        const previewTxt = (row.querySelector('.row-msg-text')?.textContent || '').toLowerCase();
+        if (cfg.redBoxFilter && kwList.length > 0 && previewTxt) {
+          const hit = kwList.some((k) => previewTxt.includes(k));
+          if (!hit) row.classList.remove('has-unread');
+          else redCount++;
+        } else {
+          redCount++;
+        }
+      }
+
+      // Linkify + Copy button in .row-msg-text
+      const msgEl = row.querySelector('.row-msg-text');
+      if (msgEl && !msgEl.dataset.v166Enhanced) {
+        msgEl.dataset.v166Enhanced = '1';
+        const rawTxt = msgEl.textContent || '';
+        if (rawTxt.trim() && rawTxt.trim() !== '等待加载当天最新消息...') {
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'v165-copy-msg-btn';
+          copyBtn.textContent = '📋 复制';
+          copyBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            navigator.clipboard?.writeText(rawTxt.trim());
+            copyBtn.textContent = '✓ 已复制';
+            setTimeout(() => { copyBtn.textContent = '📋 复制'; }, 1200);
+          });
+          if (/https?:\/\/[^\s]+/i.test(rawTxt)) {
+            const escaped = rawTxt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            msgEl.innerHTML = escaped.replace(/(https?:\/\/[^\s<]+)/gi, '<a class="v165-ext-link" data-url="$1">$1</a>');
+            msgEl.querySelectorAll('.v165-ext-link').forEach((a) => {
+              a.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                window.deskAPI?.shellOpenExternal?.(a.dataset.url);
+              });
+            });
+          }
+          msgEl.prepend(copyBtn);
+        }
+      }
+    });
+
+    // Hide resting members from top idle warning bar
+    document.querySelectorAll('#miniDashboardBar .dash-alert-chip, .idle-alert-chip, .dash-anomaly-chip').forEach((chip) => {
+      const txt = chip.textContent || '';
+      if (typeof state !== 'undefined' && Array.isArray(state?.accounts)) {
+        const matched = state.accounts.find((a) => a && resting.has(a.id) && txt.includes(a.name));
+        if (matched) chip.style.display = 'none';
+      }
+    });
+
+    if (redCount > lastBadgeCount) {
+      window.playV165Chime('alert');
+    }
+    lastBadgeCount = redCount;
+    window.deskAPI?.appSetBadgeCount?.(redCount);
+  }
+
+  // --- Studio Preset '🧪 试压' & Queue '▶️ 播放 / 📂 定位' ---
+  function enhanceStudioUI() {
+    document.querySelectorAll('.v16-preset-card, .studio-preset-item').forEach((card) => {
+      if (card.querySelector('.v165-test-render-btn')) return;
+      const actions = card.querySelector('.v16-preset-actions, .studio-preset-actions') || card.lastElementChild;
+      if (!actions) return;
+      const nameEl = card.querySelector('strong, .v16-preset-name');
+      const presetName = (nameEl?.textContent || '').replace(/^🎬\s*/, '').trim();
+      if (!presetName) return;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-ghost xs-btn v165-test-render-btn';
+      btn.textContent = '🧪 试压';
+      btn.title = '选一张本地图片或视频，立刻用此预设试压 1 条';
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const picked = await window.deskAPI?.studioPickMediaFile?.();
+        if (!picked || !picked.ok || !picked.filePath) return;
+        const langAns = await showV166Prompt('选择试压水印语言（uk 为乌克兰语，ru 为俄语）', 'uk', 'uk 或 ru');
+        if (langAns === null) return;
+        const lang = String(langAns).trim().toLowerCase() === 'ru' ? 'ru' : 'uk';
+        const job = {
+          id: `试压_${presetName}_${Date.now().toString().slice(-4)}`,
+          presetName,
+          lang,
+          bgPath: picked.filePath,
+          bgmPath: '__AUTO_BGM__'
+        };
+        if (typeof enqueueStudioJobsFromRaw === 'function') {
+          await enqueueStudioJobsFromRaw(JSON.stringify(job));
+        }
+      });
+      actions.prepend(btn);
+    });
+
+    document.querySelectorAll('#studioQueueList .studio-queue-item, .studio-queue-card').forEach((card) => {
+      if (card.querySelector('.v165-queue-play-btn')) return;
+      const txt = card.textContent || '';
+      if (!txt.includes('完成')) return;
+      const m = txt.match(/输出[:：]\s*(.+\.mp4)/i);
+      if (!m) return;
+      const outPath = m[1].trim();
+      const bar = document.createElement('div');
+      bar.style.cssText = 'display:flex;gap:6px;margin-top:6px;';
+      const playBtn = document.createElement('button');
+      playBtn.type = 'button';
+      playBtn.className = 'btn-secondary xs-btn v165-queue-play-btn';
+      playBtn.textContent = '▶️ 播放';
+      playBtn.addEventListener('click', () => window.deskAPI?.shellOpenPath?.(outPath));
+      const locBtn = document.createElement('button');
+      locBtn.type = 'button';
+      locBtn.className = 'btn-ghost xs-btn';
+      locBtn.textContent = '📂 定位';
+      locBtn.addEventListener('click', () => window.deskAPI?.shellShowItemInFolder?.(outPath));
+      bar.appendChild(playBtn);
+      bar.appendChild(locBtn);
+      card.appendChild(bar);
+    });
+  }
+
+  // --- Leader Muse Independent Presets ---
+  function initLeaderIndependentPresets() {
+    const sidePanel = document.querySelector('#viewLeader .leader-side-panel');
+    if (!sidePanel || document.getElementById('v165LeaderPresetsCard')) return;
+
+    function loadLP() {
+      try {
+        const raw = localStorage.getItem(LEADER_PRESETS_KEY);
+        if (raw) {
+          const arr = JSON.parse(raw);
+          if (Array.isArray(arr) && arr.length > 0) return arr;
+        }
+      } catch (_) {}
+      return DEFAULT_LEADER_PRESETS;
+    }
+    function saveLP(list) {
+      try { localStorage.setItem(LEADER_PRESETS_KEY, JSON.stringify(list)); } catch (_) {}
+    }
+
+    const card = document.createElement('div');
+    card.id = 'v165LeaderPresetsCard';
+    card.className = 'mini-card';
+    card.innerHTML = `
+      <div class="mini-card-title" style="display:flex;justify-content:space-between;align-items:center;">
+        <span>⚡ 组长专属快捷话术（独立配置）</span>
+        <button id="v165AddLeaderPresetBtn" type="button" class="btn-ghost xs-btn">＋ 新增</button>
+      </div>
+      <div id="v165LeaderPresetsList" style="display:flex;flex-direction:column;gap:5px;margin-top:6px;"></div>
+    `;
+    sidePanel.appendChild(card);
+
+    function renderLP() {
+      const listEl = document.getElementById('v165LeaderPresetsList');
+      if (!listEl) return;
+      const list = loadLP();
+      listEl.innerHTML = '';
+      list.forEach((item) => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:4px;align-items:center;';
+        const sendBtn = document.createElement('button');
+        sendBtn.type = 'button';
+        sendBtn.className = 'btn-ghost xs-btn';
+        sendBtn.style.cssText = 'flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        sendBtn.textContent = item.title;
+        sendBtn.title = item.text;
+        sendBtn.addEventListener('click', async () => {
+          const resolved = window.applyV165TemplateVars(item.text, { name: '总组长 Muse' });
+          try {
+            if (typeof mountLeaderWebview === 'function') mountLeaderWebview();
+            const entry = webviewMap?.get?.(state?.leader?.id);
+            if (entry && entry.ready && typeof sendReplyInMusePage === 'function') {
+              const code = `(${sendReplyInMusePage.toString()})(${JSON.stringify(resolved)})`;
+              await entry.el.executeJavaScript(code, true);
+              if (typeof showToast === 'function') showToast('✅ 已发送给组长 Muse');
+              return;
+            }
+          } catch (_) {}
+          navigator.clipboard?.writeText(resolved);
+          if (typeof showToast === 'function') showToast('组长尚未唤醒，已复制话术到剪贴板');
+        });
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-ghost xs-btn';
+        delBtn.textContent = '✕';
+        delBtn.style.opacity = '0.55';
+        delBtn.addEventListener('click', () => {
+          saveLP(loadLP().filter((x) => x.id !== item.id));
+          renderLP();
+        });
+        row.appendChild(sendBtn);
+        row.appendChild(delBtn);
+        listEl.appendChild(row);
+      });
+    }
+
+    document.getElementById('v165AddLeaderPresetBtn')?.addEventListener('click', async () => {
+      const title = await showV166Prompt('输入组长快捷话术标题', '', '例如：📊 核对今日进度');
+      if (!title || !title.trim()) return;
+      const text = await showV166Prompt('输入话术正文（支持 {{日期}} 动态变量）', '', '例如：{{日期}} 请汇报最新进度');
+      if (!text || !text.trim()) return;
+      const list = loadLP();
+      list.push({ id: `lp_${Date.now()}`, title: title.trim(), text: text.trim() });
+      saveLP(list);
+      renderLP();
+    });
+    renderLP();
+  }
+
+  // --- Right-Click Context Menu for Sidebar Groups (.group-item) & Members (.submember-item) ---
+  function setupSidebarContextMenu() {
+    const menu = document.getElementById('v165ContextMenu');
+    const groupList = document.getElementById('groupList');
+    if (!menu || !groupList) return;
+
+    function hideMenu() { menu.classList.add('hidden'); }
+    document.addEventListener('click', hideMenu);
+    window.addEventListener('blur', hideMenu);
+
+    groupList.addEventListener('contextmenu', (ev) => {
+      const memberEl = ev.target.closest('.submember-item');
+      const groupEl = ev.target.closest('.group-item');
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      menu.innerHTML = '';
+      const addItem = (label, fn, danger = false) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'v165-ctx-item' + (danger ? ' danger' : '');
+        btn.textContent = label;
+        btn.addEventListener('click', () => { hideMenu(); fn(); });
+        menu.appendChild(btn);
+      };
+
+      if (memberEl && typeof state !== 'undefined') {
+        const accId = memberEl.dataset.accountId;
+        const acc = (state.accounts || []).find((a) => a.id === accId);
+        if (acc) {
+          const isRest = getRestingSet().has(acc.id);
+          addItem('✏️ 重命名组员', async () => {
+            const nn = await showV166Prompt('重命名组员', acc.name, '输入新名称');
+            if (nn && nn.trim()) {
+              acc.name = nn.trim();
+              if (typeof persist === 'function') await persist();
+              if (typeof fullRender === 'function') fullRender();
+            }
+          });
+          addItem('➕ 在同组添加新组员', async () => {
+            const nn = await showV166Prompt('在同组添加新组员', '', '例如：A10');
+            if (nn && nn.trim()) {
+              const nameInput = document.getElementById('newAccountName');
+              const grpSel = document.getElementById('newAccountGroup');
+              if (nameInput) nameInput.value = nn.trim();
+              if (grpSel && acc.groupId) grpSel.value = acc.groupId;
+              document.getElementById('addAccountBtn')?.click();
+            }
+          });
+          addItem(isRest ? '▶️ 恢复监控（取消休息）' : '⏸️ 设为休息中（免监控）', () => toggleMemberResting(acc.id));
+          addItem('🗑️ 删除组员', async () => {
+            if (!window.confirm(`确定删除组员「${acc.name}」吗？`)) return;
+            state.accounts = (state.accounts || []).filter((a) => a.id !== acc.id);
+            if (typeof persist === 'function') await persist();
+            if (typeof fullRender === 'function') fullRender();
+          }, true);
+        }
+      } else if (groupEl && typeof state !== 'undefined') {
+        const grpId = groupEl.dataset.id;
+        const grp = (state.groups || []).find((g) => g.id === grpId);
+        if (grp && grp.id !== 'all') {
+          addItem(`➕ 在「${grp.name}」添加新组员`, async () => {
+            const nn = await showV166Prompt(`在「${grp.name}」添加新组员`, '', '例如：A10');
+            if (nn && nn.trim()) {
+              const nameInput = document.getElementById('newAccountName');
+              const grpSel = document.getElementById('newAccountGroup');
+              if (nameInput) nameInput.value = nn.trim();
+              if (grpSel) grpSel.value = grp.id;
+              document.getElementById('addAccountBtn')?.click();
+            }
+          });
+          addItem('✏️ 重命名分组', async () => {
+            const nn = await showV166Prompt('重命名分组', grp.name, '输入新分组名称');
+            if (nn && nn.trim()) {
+              grp.name = nn.trim();
+              if (typeof persist === 'function') await persist();
+              if (typeof fullRender === 'function') fullRender();
+            }
+          });
+          addItem('➕ 新建分组', () => document.getElementById('v165QuickAddGroupBtn')?.click());
+          addItem('🗑️ 删除分组', async () => {
+            if (!window.confirm(`确定删除分组「${grp.name}」吗？`)) return;
+            state.groups = (state.groups || []).filter((g) => g.id !== grp.id);
+            if (typeof persist === 'function') await persist();
+            if (typeof fullRender === 'function') fullRender();
+          }, true);
+        } else {
+          addItem('➕ 新建分组', () => document.getElementById('v165QuickAddGroupBtn')?.click());
+        }
+      } else {
+        addItem('➕ 新建分组', () => document.getElementById('v165QuickAddGroupBtn')?.click());
+      }
+
+      if (menu.children.length > 0) {
+        menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 190)}px`;
+        menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 190)}px`;
+        menu.classList.remove('hidden');
+      }
+    });
+  }
+
+  // --- Cmd+F / Ctrl+F Global Search (targets acc.latestMessage & .member-row) ---
+  function setupGlobalSearch() {
+    const modal = document.getElementById('v165GlobalSearchModal');
+    const input = document.getElementById('v165GlobalSearchInput');
+    const resultsEl = document.getElementById('v165GlobalSearchResults');
+    if (!modal || !input || !resultsEl) return;
+
+    function openSearch() {
+      modal.classList.remove('hidden');
+      input.value = '';
+      resultsEl.innerHTML = '<div style="opacity:0.6;font-size:12px;padding:6px;">输入单号或关键词开始搜索...</div>';
+      setTimeout(() => input.focus(), 40);
+    }
+    function closeSearch() { modal.classList.add('hidden'); }
+
+    document.getElementById('v165CloseSearchModalBtn')?.addEventListener('click', closeSearch);
+    modal.addEventListener('click', (e) => { if (e.target === modal) closeSearch(); });
+
+    window.addEventListener('keydown', (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
+        ev.preventDefault();
+        openSearch();
+      } else if (ev.key === 'Escape' && !modal.classList.contains('hidden')) {
+        closeSearch();
+      }
+    });
+
+    input.addEventListener('input', () => {
+      const q = input.value.trim().toLowerCase();
+      resultsEl.innerHTML = '';
+      if (!q || typeof state === 'undefined' || !Array.isArray(state?.accounts)) return;
+      const hits = [];
+      state.accounts.forEach((acc) => {
+        const recentTxt = (acc.recentMessages || []).map((m) => m?.text || '').join(' ');
+        const hay = `${acc.name || ''} ${acc.latestMessage || ''} ${recentTxt}`.toLowerCase();
+        if (hay.includes(q)) hits.push(acc);
+      });
+      if (hits.length === 0) {
+        resultsEl.innerHTML = '<div style="opacity:0.6;font-size:12px;padding:6px;">未找到匹配的组员或消息</div>';
+        return;
+      }
+      hits.slice(0, 20).forEach((acc) => {
+        const div = document.createElement('div');
+        div.className = 'v165-search-hit';
+        div.innerHTML = `<strong>${acc.name}</strong><div style="opacity:0.75;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${(acc.latestMessage || '暂无消息').slice(0, 100)}</div>`;
+        div.addEventListener('click', () => {
+          closeSearch();
+          document.getElementById('navCommanderBtn')?.click();
+          const row = document.querySelector(`.member-row[data-id="${acc.id}"]`);
+          if (row) {
+            row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            row.classList.add('v165-expanded');
+          }
+        });
+        resultsEl.appendChild(div);
+      });
+    });
+  }
+
+  function setupAll() {
+    // Settings dropdown positioned directly beneath the button
+    const ddBtn = document.getElementById('v165SettingsDropdownBtn');
+    const ddMenu = document.getElementById('v165SettingsDropdownMenu');
+    function placeDropdownUnderBtn() {
+      if (!ddBtn || !ddMenu) return;
+      const r = ddBtn.getBoundingClientRect();
+      const menuW = Math.max(190, ddMenu.offsetWidth || 190);
+      const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, Math.round(r.left)));
+      const top = Math.round(r.bottom + 4);
+      ddMenu.style.left = `${left}px`;
+      ddMenu.style.right = 'auto';
+      ddMenu.style.top = `${top}px`;
+    }
+    ddBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!ddMenu) return;
+      const willShow = ddMenu.classList.contains('hidden');
+      ddMenu.classList.toggle('hidden');
+      if (willShow) placeDropdownUnderBtn();
+    });
+    window.addEventListener('resize', () => {
+      if (ddMenu && !ddMenu.classList.contains('hidden')) placeDropdownUnderBtn();
+    });
+    document.addEventListener('click', () => ddMenu?.classList.add('hidden'));
+
+    // Quick add group button (uses custom Electron prompt)
+    document.getElementById('v165QuickAddGroupBtn')?.addEventListener('click', async () => {
+      const gName = await showV166Prompt('新建分组', '', '例如：剪辑组');
+      if (!gName || !gName.trim()) return;
+      const inp = document.getElementById('newGroupInput');
+      if (inp) inp.value = gName.trim();
+      document.getElementById('addGroupBtn')?.click();
+    });
+
+    // Alert settings modal
+    const alertModal = document.getElementById('v165AlertSettingsModal');
+    const openAlertBtn = document.getElementById('v165OpenAlertSettingsBtn');
+    openAlertBtn?.addEventListener('click', () => {
+      const cfg = loadAlertCfg();
+      const fChk = document.getElementById('v165RedBoxFilterChk');
+      const kwInp = document.getElementById('v165RedBoxKeywordsInput');
+      const sChk = document.getElementById('v165SoundAlertChk');
+      if (fChk) fChk.checked = Boolean(cfg.redBoxFilter);
+      if (kwInp) kwInp.value = cfg.keywords || DEFAULT_KEYWORDS;
+      if (sChk) sChk.checked = Boolean(cfg.soundEnabled);
+      alertModal?.classList.remove('hidden');
+    });
+    document.getElementById('v165CloseAlertModalBtn')?.addEventListener('click', () => alertModal?.classList.add('hidden'));
+    document.getElementById('v165TestSoundBtn')?.addEventListener('click', () => window.playV165Chime('alert'));
+    document.getElementById('v165SaveAlertModalBtn')?.addEventListener('click', () => {
+      saveAlertCfg({
+        redBoxFilter: document.getElementById('v165RedBoxFilterChk')?.checked ?? true,
+        keywords: document.getElementById('v165RedBoxKeywordsInput')?.value || DEFAULT_KEYWORDS,
+        soundEnabled: document.getElementById('v165SoundAlertChk')?.checked ?? true
+      });
+      alertModal?.classList.add('hidden');
+      syncDockBadgeAndVisuals();
+      if (typeof showToast === 'function') showToast('✅ 红框关键词与提示音设置已保存', 2200);
+    });
+
+    // Compact mode toggle (targets .member-row)
+    const compactBtn = document.getElementById('v165CompactToggleBtn');
+    if (localStorage.getItem(COMPACT_KEY) === '1') {
+      document.body.classList.add('v165-compact-mode');
+      if (compactBtn) compactBtn.textContent = '☰ 展开';
+    }
+    compactBtn?.addEventListener('click', () => {
+      const isNow = document.body.classList.toggle('v165-compact-mode');
+      localStorage.setItem(COMPACT_KEY, isNow ? '1' : '0');
+      compactBtn.textContent = isNow ? '☰ 展开' : '☰ 紧凑';
+    });
+    document.addEventListener('click', (e) => {
+      if (!document.body.classList.contains('v165-compact-mode')) return;
+      const row = e.target.closest('.member-row');
+      if (row && !e.target.closest('button, input, a')) {
+        row.classList.toggle('v165-expanded');
+      }
+    });
+
+    setupSidebarContextMenu();
+    setupGlobalSearch();
+    initLeaderIndependentPresets();
+
+    setInterval(() => {
+      syncDockBadgeAndVisuals();
+      enhanceStudioUI();
+    }, 1800);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(setupAll, 900));
+  } else {
+    setTimeout(setupAll, 900);
   }
 })();

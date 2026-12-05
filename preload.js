@@ -30,6 +30,32 @@ contextBridge.exposeInMainWorld('deskAPI', {
   vkOpenChromeProfileDir: (payload) => ipcRenderer.invoke('videokit:openChromeProfileDir', payload),
   flowLaunchChrome: (payload) => ipcRenderer.invoke('flow:launchChrome', payload),
   flowCheckProfiles: (payload) => ipcRenderer.invoke('flow:checkProfiles', payload),
+  // ===== 🎬 预设与压制中心 (Studio v0.15.13) =====
+  studioLoadPresets: () => ipcRenderer.invoke('studio:loadPresets'),
+  studioSavePresets: (presets) => ipcRenderer.invoke('studio:savePresets', presets),
+  studioSelectJsonFile: () => ipcRenderer.invoke('studio:selectJsonFile'),
+  studioExportPresetFile: (payload) => ipcRenderer.invoke('studio:exportPresetFile', payload),
+  studioResolveMedia: (payload) => ipcRenderer.invoke('studio:resolveMedia', payload),
+  studioPreviewFrame: (payload) => ipcRenderer.invoke('studio:previewFrame', payload),
+  studioEnqueueJob: (payload) => ipcRenderer.invoke('studio:enqueueJob', payload),
+  studioGetQueue: () => ipcRenderer.invoke('studio:getQueue'),
+  studioClearQueue: () => ipcRenderer.invoke('studio:clearQueue'),
+  studioGetBgmLedger: () => ipcRenderer.invoke('studio:getBgmLedger'),
+  studioClearBgmLedger: () => ipcRenderer.invoke('studio:clearBgmLedger'),
+  studioPollDropbox: (payload) => ipcRenderer.invoke('studio:pollDropbox', payload),
+  studioScanPresetDir: (payload) => ipcRenderer.invoke('studio:scanPresetDir', payload),
+  studioRenamePresetFile: (payload) => ipcRenderer.invoke('studio:renamePresetFile', payload),
+  studioOpenFolder: (payload) => ipcRenderer.invoke('studio:openFolder', payload),
+  appSetBadgeCount: (count) => ipcRenderer.invoke('app:setBadgeCount', count),
+  shellOpenPath: (filePath) => ipcRenderer.invoke('shell:openPath', filePath),
+  shellShowItemInFolder: (filePath) => ipcRenderer.invoke('shell:showItemInFolder', filePath),
+  shellOpenExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  studioPickMediaFile: () => ipcRenderer.invoke('studio:pickMediaFile'),
+  onStudioQueueUpdate: (cb) => {
+    const handler = (_event, payload) => cb(payload);
+    ipcRenderer.on('studio:queueUpdate', handler);
+    return () => ipcRenderer.removeListener('studio:queueUpdate', handler);
+  },
   onFocusAccount: (cb) => {
     const handler = (_e, accountId) => cb(accountId);
     ipcRenderer.on('system:focusAccount', handler);

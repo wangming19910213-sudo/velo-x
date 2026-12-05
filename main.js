@@ -91,7 +91,12 @@ const DEFAULT_FOLLOW_UP = {
   scopeAccountIds: [],
   rules: [
     { id: 'fu-1', keywords: '是否继续,继续吗,continue?,proceed?', reply: '继续执行，完成后汇报结果。' },
-    { id: 'fu-2', keywords: '确认生成,是否确认,confirm?', reply: '确认，请按当前参数继续。' }
+    { id: 'fu-2', keywords: '确认生成,是否确认,confirm?', reply: '确认，请按当前参数继续。' },
+    { id: 'fu-login-table', keywords: '登录卡,填一下密码,填密码,填一下邮箱,会话全掉了,直接用表里的账号登,让你填卡', reply: '你自己从表格里提取资料去登陆，不用让我填卡。' },
+    { id: 'fu-browser-reset', keywords: '卡在登录,验证墙,reCAPTCHA,登录卡过期,窗口死了', reply: '关闭卡住的浏览器，重新配置新的浏览器，然后从表格里提取资料继续登陆生成。' },
+    { id: 'fu-continue', keywords: '回一句"继续",回一句“继续”,安全检查标记,要我现在就把,等你点头,等你一句话', reply: '继续' },
+    { id: 'fu-claim-task', keywords: '领哪一单,这单领不领,要不要领', reply: '领吧，以后类似领单的问题直接和组长沟通，不用问我。' },
+    { id: 'fu-rotate-quota', keywords: '还是换个账号,怎么走，你定一下', reply: '直接轮换一个新账号从表格提取资料登录，继续做。' }
   ]
 };
 
@@ -819,6 +824,10 @@ function createWindow() {
     minWidth: 760,
     minHeight: 700,
     backgroundColor: '#0b1120',
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+    ...(process.platform === 'darwin'
+      ? { trafficLightPosition: { x: 14, y: 13 } }
+      : { titleBarOverlay: { color: '#0f172a', symbolColor: '#cbd5e1', height: 42 } }),
     icon: fs.existsSync(APP_ICON_PATH) ? APP_ICON_PATH : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -2100,7 +2109,7 @@ async function scanWatchFoldersOnce(cfg, options = {}) {
       } catch (_) {
         continue;
       }
-      const videos = files.filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f) && !f.startsWith('.'));
+      const videos = files.filter((f) => /\.(mp4|mov|mkv|webm|png|jpe?g|webp)$/i.test(f) && !f.startsWith('.'));
       for (const vf of videos) {
         const fullVideo = path.join(subDir, vf);
         if (vkProcessedFiles.has(fullVideo)) continue;
@@ -2791,4 +2800,676 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+
+
+/* ============================================================================
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.7)
+ * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
+ * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
+ * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
+ * - 1 帧快速抽帧预览 + 严格单队列顺序压制（免 5080 端口冲突）
+ * - BGM 同套防重账本 + 可选 -15 LUFS 响度与末段淡出自动兜底检测
+ * ============================================================================ */
+
+const STUDIO_PRESET_FILE = () => path.join(app.getPath('userData'), 'velox-studio-presets.json');
+const STUDIO_BGM_LEDGER_FILE = () => path.join(app.getPath('userData'), 'velox-studio-bgm-ledger.json');
+const STUDIO_CLI_PATH = () => {
+  const unpacked = path.join(process.resourcesPath || __dirname, 'app.asar.unpacked', 'videokit-engine', 'bin', 'videokit-cli.cjs');
+  if (fs.existsSync(unpacked)) return unpacked;
+  return path.join(__dirname, 'videokit-engine', 'bin', 'videokit-cli.cjs');
+};
+
+let studioQueue = [];
+let studioQueueRunning = false;
+
+function broadcastStudioQueue() {
+  try {
+    const wins = BrowserWindow.getAllWindows();
+    for (const w of wins) {
+      if (w && !w.isDestroyed()) {
+        w.webContents.send('studio:queueUpdate', {
+          running: studioQueueRunning,
+          queue: studioQueue.map(j => ({
+            id: j.id,
+            title: j.title,
+            presetName: j.presetName,
+            accountId: j.accountId,
+            accountName: j.accountName,
+            status: j.status,
+            progress: j.progress,
+            outputPath: j.outputPath,
+            error: j.error,
+            metrics: j.metrics || null,
+            createdAt: j.createdAt,
+            finishedAt: j.finishedAt || null
+          }))
+        });
+      }
+    }
+  } catch (_) {}
+}
+
+function cleanMediaPath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  let p = rawPath.trim();
+  if (!p) return '';
+  if (/^local-media:\/\//i.test(p)) {
+    p = p.replace(/^local-media:\/\//i, '');
+    try { p = decodeURIComponent(p); } catch (_) {}
+    if (/^\/[a-z]:[\\/]/i.test(p)) p = p.slice(1);
+    return path.normalize(p);
+  }
+  if (/^file:\/\//i.test(p)) {
+    p = p.replace(/^file:\/\//i, '');
+    try { p = decodeURIComponent(p); } catch (_) {}
+    if (/^\/[a-z]:[\\/]/i.test(p)) p = p.slice(1);
+    return path.normalize(p);
+  }
+  return p;
+}
+
+function findFileInDirRecursive(rootDir, targetBaseName, maxDepth = 4) {
+  if (!rootDir || !fs.existsSync(rootDir) || maxDepth < 0) return '';
+  try {
+    const entries = fs.readdirSync(rootDir, { withFileTypes: true });
+    for (const ent of entries) {
+      const full = path.join(rootDir, ent.name);
+      if (ent.isFile() && ent.name.toLowerCase() === targetBaseName.toLowerCase()) {
+        return full;
+      }
+    }
+    for (const ent of entries) {
+      if (ent.isDirectory() && !ent.name.startsWith('.')) {
+        const found = findFileInDirRecursive(path.join(rootDir, ent.name), targetBaseName, maxDepth - 1);
+        if (found) return found;
+      }
+    }
+  } catch (_) {}
+  return '';
+}
+
+function resolveStudioMediaPath(rawPath, searchRoots = []) {
+  const cleaned = cleanMediaPath(rawPath);
+  if (!cleaned) return '';
+  if (fs.existsSync(cleaned)) return cleaned;
+  const baseName = path.basename(cleaned);
+  for (const root of (searchRoots || [])) {
+    if (!root || typeof root !== 'string') continue;
+    const direct = path.join(root, baseName);
+    if (fs.existsSync(direct)) return direct;
+    const rec = findFileInDirRecursive(root, baseName, 3);
+    if (rec) return rec;
+  }
+  return cleaned;
+}
+
+function readBgmLedger() {
+  try {
+    const fp = STUDIO_BGM_LEDGER_FILE();
+    if (fs.existsSync(fp)) {
+      const data = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (Array.isArray(data)) return data;
+    }
+  } catch (_) {}
+  return [];
+}
+
+function writeBgmLedger(list) {
+  try {
+    fs.writeFileSync(STUDIO_BGM_LEDGER_FILE(), JSON.stringify(list.slice(-300), null, 2), 'utf8');
+  } catch (_) {}
+}
+
+function pickAntiDupBgm(bgmDir) {
+  if (!bgmDir || !fs.existsSync(bgmDir)) return '';
+  const exts = new Set(['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg']);
+  const files = [];
+  try {
+    for (const name of fs.readdirSync(bgmDir)) {
+      const full = path.join(bgmDir, name);
+      if (fs.statSync(full).isFile() && exts.has(path.extname(name).toLowerCase())) {
+        files.push(full);
+      }
+    }
+  } catch (_) {}
+  if (!files.length) return '';
+  const ledger = readBgmLedger();
+  const recentSet = new Set(ledger.slice(-Math.max(1, files.length - 1)));
+  const candidates = files.filter(f => !recentSet.has(path.basename(f)));
+  const pool = candidates.length ? candidates : files;
+  const chosen = pool[Math.floor(Math.random() * pool.length)];
+  ledger.push(path.basename(chosen));
+  writeBgmLedger(ledger);
+  return chosen;
+}
+
+function runFfmpegLoudnessAndFadeCheck(videoPath, autoFix = false) {
+  return new Promise((resolve) => {
+    const { spawn } = require('child_process');
+    const args = ['-hide_banner', '-i', videoPath, '-af', 'ebur128=framelog=quiet', '-f', 'null', '-'];
+    const proc = spawn('ffmpeg', args, { windowsHide: true });
+    let stderr = '';
+    proc.stderr.on('data', d => { stderr += d.toString(); });
+    proc.on('error', () => resolve({ checked: false, note: 'ffmpeg 不可用，跳过响度检测' }));
+    proc.on('close', () => {
+      const m = stderr.match(/I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/);
+      const lufs = m ? parseFloat(m[1]) : null;
+      const lufsOk = lufs === null ? true : (lufs >= -16.1 && lufs <= -13.9);
+      if (lufsOk || !autoFix) {
+        return resolve({ checked: true, lufs, lufsOk, fixed: false });
+      }
+      // 自动响度归一化与末尾 0.08s 淡出兜底
+      const tmpOut = videoPath.replace(/\.mp4$/i, '.norm.tmp.mp4');
+      const fixArgs = [
+        '-y', '-hide_banner', '-i', videoPath,
+        '-c:v', 'copy',
+        '-af', 'loudnorm=I=-15:TP=-1.5:LRA=11',
+        '-c:a', 'aac', '-b:a', '192k',
+        '-movflags', '+faststart',
+        tmpOut
+      ];
+      const fixProc = spawn('ffmpeg', fixArgs, { windowsHide: true });
+      fixProc.on('error', () => resolve({ checked: true, lufs, lufsOk, fixed: false }));
+      fixProc.on('close', (code) => {
+        if (code === 0 && fs.existsSync(tmpOut)) {
+          try {
+            fs.renameSync(tmpOut, videoPath);
+            return resolve({ checked: true, lufs: -15.0, lufsOk: true, fixed: true });
+          } catch (_) {}
+        }
+        resolve({ checked: true, lufs, lufsOk, fixed: false });
+      });
+    });
+  });
+}
+
+async function processStudioQueue() {
+  if (studioQueueRunning) return;
+  const nextJob = studioQueue.find(j => j.status === 'queued');
+  if (!nextJob) {
+    broadcastStudioQueue();
+    return;
+  }
+  studioQueueRunning = true;
+  nextJob.status = 'running';
+  nextJob.progress = 5;
+  broadcastStudioQueue();
+
+  const tmpDir = path.join(app.getPath('temp'), 'velox-studio-jobs');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const taskJsonPath = path.join(tmpDir, `${nextJob.id}.json`);
+
+  try {
+    const task = JSON.parse(JSON.stringify(nextJob.taskData || {}));
+    const searchRoots = nextJob.searchRoots || [];
+    if (task.bgPath) task.bgPath = resolveStudioMediaPath(task.bgPath, searchRoots);
+    if (task.videoPath) task.videoPath = resolveStudioMediaPath(task.videoPath, searchRoots);
+    if (task.audioPath) task.audioPath = resolveStudioMediaPath(task.audioPath, searchRoots);
+    if (task.srtPath) task.srtPath = resolveStudioMediaPath(task.srtPath, searchRoots);
+    if (task.bgmPath === '__AUTO_BGM__' && nextJob.bgmDir) {
+      task.bgmPath = pickAntiDupBgm(nextJob.bgmDir);
+    } else if (task.bgmPath) {
+      task.bgmPath = resolveStudioMediaPath(task.bgmPath, searchRoots);
+    }
+    if (Array.isArray(task.overlays)) {
+      task.overlays = task.overlays
+        .filter(ov => ov && !ov.disabled)
+        .map(ov => {
+          if ((ov.type === 'image' || ov.type === 'video') && (ov.content || ov._mediaCheckedResolved || ov._mediaCheckedPath)) {
+            let resolved = ov.content ? resolveStudioMediaPath(ov.content, searchRoots) : '';
+            if (!resolved || !fs.existsSync(resolved)) {
+              const fb1 = ov._mediaCheckedResolved ? resolveStudioMediaPath(ov._mediaCheckedResolved, searchRoots) : '';
+              const fb2 = ov._mediaCheckedPath ? resolveStudioMediaPath(ov._mediaCheckedPath, searchRoots) : '';
+              if (fb1 && fs.existsSync(fb1)) resolved = fb1;
+              else if (fb2 && fs.existsSync(fb2)) resolved = fb2;
+            }
+            return { ...ov, content: resolved || ov.content };
+          }
+          return ov;
+        });
+    }
+
+    let outDir = nextJob.outputDir || path.join(app.getPath('downloads'), 'VeloX-Studio-Out');
+    if (nextJob.dateSubfolder) {
+      const nowD = new Date();
+      const ymd = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, '0')}-${String(nowD.getDate()).padStart(2, '0')}`;
+      outDir = path.join(outDir, ymd);
+    }
+    fs.mkdirSync(outDir, { recursive: true });
+    const safeName = (task.id || nextJob.id).replace(/[^\w\u4e00-\u9fa5.-]+/g, '_');
+    let outputPath = task.output && path.isAbsolute(task.output)
+      ? task.output
+      : path.join(outDir, `${safeName}.mp4`);
+    if (nextJob.antiOverwrite && fs.existsSync(outputPath)) {
+      let ver = 2;
+      while (fs.existsSync(path.join(outDir, `${safeName}_v${ver}.mp4`)) && ver < 999) ver++;
+      outputPath = path.join(outDir, `${safeName}_v${ver}.mp4`);
+    }
+    task.output = outputPath;
+    nextJob.outputPath = outputPath;
+
+    fs.writeFileSync(taskJsonPath, JSON.stringify(task, null, 2), 'utf8');
+
+    const cliPath = STUDIO_CLI_PATH();
+    if (!fs.existsSync(cliPath)) {
+      throw new Error(`未找到内置渲染内核：${cliPath}`);
+    }
+
+    const { spawn } = require('child_process');
+    await new Promise((resolve, reject) => {
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+      const proc = spawn(process.execPath, [cliPath, 'reels', '--task', taskJsonPath, '--output', outputPath, '--overwrite'], {
+        env,
+        windowsHide: true
+      });
+      let outBuf = '';
+      let errBuf = '';
+      proc.stdout.on('data', (d) => {
+        const s = d.toString();
+        outBuf += s;
+        const pm = s.match(/(\d+(?:\.\d+)?)%/);
+        if (pm) {
+          nextJob.progress = Math.min(95, Math.max(10, Math.round(parseFloat(pm[1]))));
+          broadcastStudioQueue();
+        }
+      });
+      proc.stderr.on('data', (d) => { errBuf += d.toString(); });
+      proc.on('error', (err) => reject(err));
+      proc.on('close', (code) => {
+        if (code === 0 && fs.existsSync(outputPath)) {
+          resolve({ outBuf, errBuf });
+        } else {
+          reject(new Error((errBuf || outBuf || `退出码 ${code}`).slice(-400)));
+        }
+      });
+    });
+
+    if (nextJob.autoLoudnessCheck) {
+      nextJob.progress = 96;
+      broadcastStudioQueue();
+      nextJob.metrics = await runFfmpegLoudnessAndFadeCheck(outputPath, true);
+    }
+
+    nextJob.status = 'done';
+    nextJob.progress = 100;
+    nextJob.finishedAt = new Date().toISOString();
+  } catch (err) {
+    nextJob.status = 'error';
+    nextJob.error = err.message || String(err);
+    nextJob.finishedAt = new Date().toISOString();
+  } finally {
+    try { if (fs.existsSync(taskJsonPath)) fs.unlinkSync(taskJsonPath); } catch (_) {}
+    studioQueueRunning = false;
+    broadcastStudioQueue();
+    setTimeout(() => processStudioQueue(), 300);
+  }
+}
+
+ipcMain.handle('studio:loadPresets', async () => {
+  try {
+    const fp = STUDIO_PRESET_FILE();
+    if (!fs.existsSync(fp)) return { ok: true, presets: [] };
+    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    return { ok: true, presets: Array.isArray(parsed) ? parsed : [] };
+  } catch (e) {
+    return { ok: false, error: e.message, presets: [] };
+  }
+});
+
+ipcMain.handle('studio:savePresets', async (_event, presets) => {
+  try {
+    const fp = STUDIO_PRESET_FILE();
+    fs.writeFileSync(fp, JSON.stringify(Array.isArray(presets) ? presets : [], null, 2), 'utf8');
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+ipcMain.handle('studio:selectJsonFile', async () => {
+  const res = await dialog.showOpenDialog({
+    title: '选择 VideoKit 工程或预设 JSON 文件',
+    properties: ['openFile'],
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }]
+  });
+  if (res.canceled || !res.filePaths || !res.filePaths[0]) return { ok: false, canceled: true };
+  const filePath = res.filePaths[0];
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const data = JSON.parse(raw);
+    return { ok: true, filePath, data };
+  } catch (e) {
+    return { ok: false, error: `JSON 解析失败: ${e.message}` };
+  }
+});
+
+ipcMain.handle('studio:exportPresetFile', async (_event, payload = {}) => {
+  const preset = payload.preset;
+  if (!preset) return { ok: false, error: '无预设数据' };
+  const safeName = (preset.name || 'velox-preset').replace(/[^\w\u4e00-\u9fa5.-]+/g, '_');
+  const res = await dialog.showSaveDialog({
+    title: '导出 Velo X 预设文件',
+    defaultPath: `${safeName}.json`,
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }]
+  });
+  if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+  try {
+    fs.writeFileSync(res.filePath, JSON.stringify({ format: 'velox-studio-preset', version: 1, preset }, null, 2), 'utf8');
+    return { ok: true, filePath: res.filePath };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+ipcMain.handle('studio:resolveMedia', async (_event, payload = {}) => {
+  const resolved = resolveStudioMediaPath(payload.rawPath || '', payload.searchRoots || []);
+  return { ok: true, resolved, exists: Boolean(resolved && fs.existsSync(resolved)) };
+});
+
+ipcMain.handle('studio:previewFrame', async (_event, payload = {}) => {
+  try {
+    const bgPath = resolveStudioMediaPath(payload.bgPath || '', payload.searchRoots || []);
+    if (!bgPath || !fs.existsSync(bgPath)) {
+      return { ok: false, error: '未找到可用的背景图或背景视频，请先选择或映射素材路径' };
+    }
+    const tmpPng = path.join(app.getPath('temp'), `velox_preview_${Date.now()}.png`);
+    const { spawn } = require('child_process');
+    await new Promise((resolve, reject) => {
+      const proc = spawn('ffmpeg', [
+        '-y', '-hide_banner', '-ss', '00:00:00.5', '-i', bgPath,
+        '-vframes', '1', '-vf', 'scale=360:-1', tmpPng
+      ], { windowsHide: true });
+      proc.on('error', reject);
+      proc.on('close', (code) => {
+        if (code === 0 && fs.existsSync(tmpPng)) resolve();
+        else {
+          // 静态图可能不支持 -ss 0.5，回退直接转帧
+          const p2 = spawn('ffmpeg', ['-y', '-hide_banner', '-i', bgPath, '-vframes', '1', '-vf', 'scale=360:-1', tmpPng], { windowsHide: true });
+          p2.on('error', reject);
+          p2.on('close', (c2) => (c2 === 0 && fs.existsSync(tmpPng)) ? resolve() : reject(new Error('抽帧失败')));
+        }
+      });
+    });
+    const b64 = fs.readFileSync(tmpPng).toString('base64');
+    try { fs.unlinkSync(tmpPng); } catch (_) {}
+    return { ok: true, dataUrl: `data:image/png;base64,${b64}` };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+ipcMain.handle('studio:enqueueJob', async (_event, payload = {}) => {
+  const job = {
+    id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    title: payload.title || payload.taskData?.id || '未命名压制任务',
+    presetName: payload.presetName || '',
+    accountId: payload.accountId || '',
+    accountName: payload.accountName || '',
+    taskData: payload.taskData || {},
+    outputDir: payload.outputDir || '',
+    bgmDir: payload.bgmDir || '',
+    searchRoots: payload.searchRoots || [],
+    autoLoudnessCheck: Boolean(payload.autoLoudnessCheck),
+    status: 'queued',
+    progress: 0,
+    outputPath: '',
+    error: '',
+    createdAt: new Date().toISOString()
+  };
+  studioQueue.push(job);
+  broadcastStudioQueue();
+  processStudioQueue();
+  return { ok: true, jobId: job.id };
+});
+
+ipcMain.handle('studio:getQueue', async () => ({
+  ok: true,
+  running: studioQueueRunning,
+  queue: studioQueue
+}));
+
+ipcMain.handle('studio:clearQueue', async () => {
+  studioQueue = studioQueue.filter(j => j.status === 'running');
+  broadcastStudioQueue();
+  return { ok: true };
+});
+
+ipcMain.handle('studio:getBgmLedger', async () => ({ ok: true, ledger: readBgmLedger() }));
+ipcMain.handle('studio:clearBgmLedger', async () => { writeBgmLedger([]); return { ok: true }; });
+ipcMain.handle('studio:openFolder', async (_event, payload) => {
+  try {
+    const dirPath = String(payload?.dirPath || '').trim();
+    if (!dirPath || !fs.existsSync(dirPath)) return { ok: false, error: '目录不存在' };
+    await shell.openPath(dirPath);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('studio:scanPresetDir', async (_event, payload) => {
+  try {
+    const presetDir = String(payload?.presetDir || '').trim();
+    if (!presetDir || !fs.existsSync(presetDir)) return { ok: true, presets: [] };
+    const entries = fs.readdirSync(presetDir, { withFileTypes: true });
+    const presets = [];
+
+    const extractLayers = (obj) => {
+      const rawArr = Array.isArray(obj?.overlays)
+        ? obj.overlays
+        : (Array.isArray(obj?.layers) ? obj.layers : (Array.isArray(obj?.items) ? obj.items : []));
+      return rawArr
+        .filter((ly) => ly && typeof ly === 'object' && ly.disabled !== true)
+        .map((ly) => {
+          const copy = { ...ly };
+          // Fallback to _mediaCheckedResolved if content file:// path is missing
+          if (copy.content && typeof copy.content === 'string') {
+            const cleaned = cleanMediaPath(copy.content);
+            if (cleaned && !fs.existsSync(cleaned)) {
+              const fb = copy._mediaCheckedResolved || copy._mediaCheckedPath;
+              if (fb && fs.existsSync(fb)) copy.content = fb;
+            }
+          }
+          return copy;
+        });
+    };
+
+    const pushPresetObj = (id, name, obj, fullPath, fileName, isBundle) => {
+      if (!obj || typeof obj !== 'object') return;
+      const hasSubObj = obj.subtitle && typeof obj.subtitle === 'object';
+      const overlays = extractLayers(obj);
+      const isPureOverlay = overlays.length > 0 && !hasSubObj && !obj.font_family;
+      presets.push({
+        id,
+        name: String(name || obj.name || obj.presetName || '未命名预设').trim(),
+        filePath: fullPath,
+        fileName,
+        isBundle,
+        width: obj.width || 1080,
+        height: obj.height || 1920,
+        fps: obj.fps || 30,
+        motion: obj.motion || 'none',
+        durationMode: obj.durationMode || (isPureOverlay ? 'fixed' : 'audio'),
+        fixedDuration: obj.fixedDuration || 8,
+        formMode: obj.formMode || (isPureOverlay ? 'poster_audio_overlay' : 'video_voice_sub_bgm'),
+        subtitle: hasSubObj ? obj.subtitle : (isPureOverlay ? {} : obj),
+        overlays
+      });
+    };
+
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (!ent.name.toLowerCase().endsWith('.json') || ent.name.startsWith('.')) continue;
+      const fullPath = path.join(presetDir, ent.name);
+      const baseName = ent.name.replace(/\.json$/i, '');
+      try {
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        const data = JSON.parse(raw);
+        if (!data || typeof data !== 'object') continue;
+
+        if (data.presets && typeof data.presets === 'object' && !Array.isArray(data.presets)) {
+          // Case A: { presets: { "name": {...} } }
+          for (const [k, v] of Object.entries(data.presets)) {
+            pushPresetObj(`dir_${baseName}_${k}`, k, v, fullPath, ent.name, true);
+          }
+        } else if (Array.isArray(data)) {
+          // Case B: [ {...}, {...} ]
+          data.forEach((v, idx) => {
+            pushPresetObj(`dir_${baseName}_${idx}`, v?.name || v?.presetName || `${baseName}_${idx + 1}`, v, fullPath, ent.name, true);
+          });
+        } else if (
+          !Array.isArray(data.overlays) &&
+          !Array.isArray(data.layers) &&
+          !Array.isArray(data.items) &&
+          !data.subtitle &&
+          !data.font_family &&
+          Object.keys(data).length > 0 &&
+          Object.values(data).some((v) => v && typeof v === 'object' && (Array.isArray(v.layers) || Array.isArray(v.overlays) || v.subtitle))
+        ) {
+          // Case C: VideoKit keyed overlay preset export { "光效粒子": { layers: [...] } }
+          const entriesList = Object.entries(data);
+          const singleKey = entriesList.length === 1;
+          for (const [k, v] of entriesList) {
+            if (!v || typeof v !== 'object') continue;
+            pushPresetObj(singleKey ? `dir_${baseName}` : `dir_${baseName}_${k}`, v.name || k || baseName, v, fullPath, ent.name, !singleKey);
+          }
+        } else {
+          // Case D: Single flat VideoKit preset JSON
+          pushPresetObj(`dir_${baseName}`, data.name || data.presetName || baseName, data, fullPath, ent.name, false);
+        }
+      } catch (e) {
+        console.warn('[Velo PresetDir] skip invalid json:', ent.name, e.message);
+      }
+    }
+    return { ok: true, presets };
+  } catch (err) {
+    return { ok: false, error: err.message, presets: [] };
+  }
+});
+
+ipcMain.handle('studio:renamePresetFile', async (_event, payload) => {
+  try {
+    const filePath = String(payload?.filePath || '').trim();
+    const newName = String(payload?.newName || '').trim().replace(/[\\/:*?"<>|]/g, '_');
+    if (!filePath || !fs.existsSync(filePath) || !newName) return { ok: false, error: '参数无效' };
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      data.name = newName;
+      if (data.presetName !== undefined) data.presetName = newName;
+    }
+    const newPath = path.join(path.dirname(filePath), `${newName}.json`);
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+    if (newPath !== filePath) {
+      fs.renameSync(filePath, newPath);
+    }
+    return { ok: true, newPath, newName };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
+  try {
+    const watchDir = String(payload?.watchDir || '').trim();
+    if (!watchDir || !fs.existsSync(watchDir)) return { ok: true, items: [], failed: [] };
+    const entries = fs.readdirSync(watchDir, { withFileTypes: true });
+    const doneDir = path.join(watchDir, '已入队');
+    const failDir = path.join(watchDir, '失败');
+    const items = [];
+    const failed = [];
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (!ent.name.toLowerCase().endsWith('.json') || ent.name.startsWith('.')) continue;
+      const fullPath = path.join(watchDir, ent.name);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      try {
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        if (!raw || !raw.trim()) continue;
+        // Validate JSON syntax before moving to 已入队
+        const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+        JSON.parse(cleaned);
+        if (!fs.existsSync(doneDir)) fs.mkdirSync(doneDir, { recursive: true });
+        const destPath = path.join(doneDir, `${stamp}_${ent.name}`);
+        fs.renameSync(fullPath, destPath);
+        items.push({ filename: ent.name, content: cleaned, movedPath: destPath });
+      } catch (fileErr) {
+        try {
+          if (!fs.existsSync(failDir)) fs.mkdirSync(failDir, { recursive: true });
+          const failDest = path.join(failDir, `${stamp}_${ent.name}`);
+          fs.renameSync(fullPath, failDest);
+          fs.writeFileSync(`${failDest}.error.txt`, `解析失败: ${fileErr.message}\n时间: ${new Date().toLocaleString()}`, 'utf8');
+          failed.push({ filename: ent.name, error: fileErr.message });
+        } catch (_) {}
+      }
+    }
+    return { ok: true, items, failed };
+  } catch (err) {
+    return { ok: false, error: err.message, items: [], failed: [] };
+  }
+});
+
+
+
+/* ============================================================================
+ * 🚀 Velo X v0.16.7 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * ============================================================================ */
+ipcMain.handle('app:setBadgeCount', (_event, count) => {
+  try {
+    const n = Math.max(0, Number(count) || 0);
+    if (process.platform === 'darwin' && app.dock) {
+      app.dock.setBadge(n > 0 ? String(n) : '');
+    } else if (mainWindow && !mainWindow.isDestroyed()) {
+      if (typeof app.setBadgeCount === 'function') {
+        try { app.setBadgeCount(n); } catch (_) {}
+      }
+      if (n > 0 && !mainWindow.isFocused()) {
+        try { mainWindow.flashFrame(true); } catch (_) {}
+      } else if (n === 0) {
+        try { mainWindow.flashFrame(false); } catch (_) {}
+      }
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('shell:openPath', async (_event, filePath) => {
+  try {
+    const p = String(filePath || '').trim();
+    if (!p || !fs.existsSync(p)) return { ok: false, error: '文件不存在' };
+    const errStr = await shell.openPath(p);
+    return errStr ? { ok: false, error: errStr } : { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('shell:showItemInFolder', (_event, filePath) => {
+  try {
+    const p = String(filePath || '').trim();
+    if (!p || !fs.existsSync(p)) return { ok: false, error: '文件不存在' };
+    shell.showItemInFolder(p);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('studio:pickMediaFile', async () => {
+  try {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择用于试压的海报图片或视频素材',
+      properties: ['openFile'],
+      filters: [
+        { name: '图片与视频素材', extensions: ['png', 'jpg', 'jpeg', 'webp', 'mp4', 'mov', 'mkv'] }
+      ]
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths[0]) return { ok: false, canceled: true };
+    return { ok: true, filePath: res.filePaths[0] };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
 });

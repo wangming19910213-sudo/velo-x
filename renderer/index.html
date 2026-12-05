@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Velo X v0.15.11</title>
+  <title>Velo X v0.16.7</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -14,23 +14,46 @@
   <!-- 精致角落装饰（默认右上角小巧挂件，不挡按钮） -->
   <div id="cornerDecorLayer" class="corner-decor top-right" aria-hidden="true"></div>
 
+  <!-- 顶部深色渐变自定义标题栏 + 全局菜单栏 -->
+  <div id="globalTopMenubar" class="global-top-menubar">
+    <div class="top-menubar-brand">
+      <img src="vx-icon.png" class="top-menubar-logo" alt="Velo X" />
+      <span class="top-menubar-name">Velo X</span>
+      <span class="top-menubar-ver">v0.16.7</span>
+    </div>
+    <div class="top-menubar-actions">
+      <button id="quickLaunchVkChromeBtn" type="button" class="btn-secondary top-menu-btn" title="一键确保 5080 本地服务启动，并贴边弹出专属独立 Chrome 剪辑窗">🚀 专属剪辑窗</button>
+      <button id="keepAwakeBtn" type="button" class="btn-ghost top-menu-btn keep-awake-btn" title="开启后防止电脑锁屏休眠，保障后台轮询与自动生图不中断">☕ 防休眠: 关</button>
+      <button id="openBridgeBtn" type="button" class="btn-ghost top-menu-btn" title="ChatGPT 与 Google Flow 自动生成桥接设置">🎨 生图/Flow桥接</button>
+      <button id="openVideoKitBtn" type="button" class="btn-ghost top-menu-btn" title="VideoKit 本地网页服务器、Muse 参数桥接与监控文件夹自动压制">🎬 VideoKit剪辑</button>
+      <button id="openApproverBtn" type="button" class="btn-ghost top-menu-btn">🛡️ 审批与自动回复</button>
+      <button id="openGlobalCloudBtn" type="button" class="btn-ghost top-menu-btn">☁️ 云端与表格库</button>
+      <button id="broadcastCloudBtn" type="button" class="btn-ghost top-menu-btn" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
+      <button id="syncAllBtn" type="button" class="btn-ghost top-menu-btn">⟳ 同步已唤醒</button>
+      <div class="top-settings-dropdown-wrap">
+        <button id="v165SettingsDropdownBtn" type="button" class="btn-ghost top-menu-btn">⚙️ 设置 ▾</button>
+        <div id="v165SettingsDropdownMenu" class="top-settings-dropdown hidden">
+          <button id="v165OpenAlertSettingsBtn" type="button" class="dropdown-item">🔴 红框关键词与提示音</button>
+          <button id="modeToggleBtn" type="button" class="dropdown-item">🌙 黑天模式</button>
+          <button id="openThemeBtn" type="button" class="dropdown-item">🎨 主题与装饰</button>
+          <button id="openBackupBtn" type="button" class="dropdown-item">💾 备份与恢复</button>
+          <button id="openTableImportBtn" type="button" class="dropdown-item">📊 表格批量导入</button>
+          <button id="batchImportChromeBtn" type="button" class="dropdown-item" style="display:none;">📥 Chrome名单</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="app-shell">
     <!-- 左侧导航与分组栏 -->
     <aside class="sidebar">
-      <div class="brand-bar">
-        <div class="brand-logo">VX</div>
-        <div class="brand-text">
-          <div class="brand-title">Velo X</div>
-          <div class="brand-sub">v0.15.11 · 置顶与最新排序</div>
-        </div>
-      </div>
-
       <!-- 活跃会话与按需唤醒控制 -->
-      <div class="resource-box">
-        <div class="resource-row">
-          <span>活跃会话</span>
-          <strong id="activeSessionCounter">0 / 20</strong>
-        </div>
+      <details class="resource-box resource-box-collapsible">
+        <summary class="resource-summary-row">
+          <span>⚡ 活跃 <strong id="activeSessionCounter">0 / 20</strong></span>
+          <span class="resource-summary-hint">展开设置 ▾</span>
+        </summary>
+        <div class="resource-box-inner">
         <div class="resource-row">
           <label for="maxActiveInput">同时唤醒上限</label>
           <input id="maxActiveInput" type="number" min="1" max="30" value="20" class="mini-num-input" />
@@ -52,7 +75,8 @@
           <button id="sleepAllBtn" type="button" class="btn-ghost xs-btn">💤 全部休眠</button>
         </div>
         <button id="clearCacheBtn" type="button" class="btn-ghost xs-btn full-btn" title="仅清理网页图片/脚本缓存释放硬盘空间，绝对保留所有账号 Cookie 登录态">🧹 清理网页缓存（不掉登录）</button>
-      </div>
+        </div>
+      </details>
 
       <!-- 双核心视图 -->
       <div class="nav-section">
@@ -63,16 +87,29 @@
         <button id="navLeaderBtn" type="button" class="nav-btn">
           <span>👑 组长 Muse（AI 统筹）</span>
         </button>
+        <button id="navStudioBtn" type="button" class="nav-btn">
+          <span>🎬 预设与压制中心</span>
+        </button>
       </div>
 
       <div class="sidebar-header">
         <h2>用途分组</h2>
-        <span class="sidebar-hint">可拖入组员 · 右键改名</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="sidebar-hint">右键管理 · 可拖拽</span>
+          <button id="v165QuickAddGroupBtn" type="button" class="btn-ghost xs-btn" style="padding:1px 6px;font-size:13px;line-height:1.1;" title="新建分组">＋</button>
+        </div>
       </div>
 
       <div id="groupList" class="group-list"></div>
 
-      <div class="sidebar-footer">
+      <div class="sidebar-footer" style="display:none;">
+        <div class="sidebar-add-member" style="display:flex;flex-direction:column;gap:6px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,0.08);">
+          <div style="display:flex;gap:6px;">
+            <input id="newAccountName" type="text" placeholder="新组员（如：A10）" style="flex:1;min-width:0;" />
+            <select id="newAccountGroup" aria-label="所属分组" style="width:76px;flex-shrink:0;"></select>
+          </div>
+          <button id="addAccountBtn" type="button" class="btn-primary">+ 添加组员</button>
+        </div>
         <input id="newGroupInput" type="text" placeholder="新分组名称（如：剪辑组）" />
         <button id="addGroupBtn" type="button" class="btn-secondary">+ 添加分组</button>
       </div>
@@ -91,29 +128,11 @@
                 <span id="accountCount" class="muted"></span>
               </div>
             </div>
-            <div class="topbar-quick-bar" style="display:flex; align-items:center; gap:8px;">
-              <button id="quickLaunchVkChromeBtn" type="button" class="btn-secondary" title="一键确保 5080 本地服务启动，并贴边弹出专属独立 Chrome 剪辑窗">🚀 专属剪辑窗</button>
-              <button id="toggleTopToolsBtn" type="button" class="btn-secondary collapse-toggle-btn" title="展开或收起顶部菜单栏（添加组员、生图/Flow桥接、主题、云端库等）">☰ 顶部菜单 ▸</button>
+            <div class="topbar-quick-bar" style="display:none;">
+              <button id="toggleTopToolsBtn" type="button" class="btn-secondary collapse-toggle-btn">☰ 顶部菜单 ▸</button>
             </div>
           </div>
-          <div id="topbarCollapsibleDrawer" class="topbar-actions topbar-drawer collapsed">
-            <button id="keepAwakeBtn" type="button" class="btn-ghost keep-awake-btn" title="开启后防止电脑锁屏休眠，保障后台轮询与自动生图不中断">☕ 防休眠: 关</button>
-            <button id="modeToggleBtn" type="button" class="btn-ghost" title="切换黑天 / 白天底色">🌙 黑天模式</button>
-            <button id="openThemeBtn" type="button" class="btn-secondary">🎨 主题与装饰</button>
-            <button id="openBridgeBtn" type="button" class="btn-ghost" title="ChatGPT 与 Google Flow 自动生成桥接设置">🎨 生图/Flow桥接</button>
-            <button id="openVideoKitBtn" type="button" class="btn-ghost" title="VideoKit 本地网页服务器、Muse 参数桥接与监控文件夹自动压制">🎬 VideoKit剪辑</button>
-            <button id="openApproverBtn" type="button" class="btn-ghost">🛡️ 审批与跟进</button>
-            <button id="quickToggleApproverBtn" type="button" class="btn-ghost" title="一键暂停或恢复全部自动审批">🛡️ 审批: 开</button>
-            <button id="openGlobalCloudBtn" type="button" class="btn-ghost">☁️ 云端与表格库</button>
-            <button id="broadcastCloudBtn" type="button" class="btn-ghost" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
-            <button id="openBackupBtn" type="button" class="btn-ghost">💾 备份</button>
-            <button id="openTableImportBtn" type="button" class="btn-ghost" title="从表格批量导入组员与 Muse Cookie">📊 表格导入</button>
-            <button id="batchImportChromeBtn" type="button" class="btn-ghost">📥 Chrome名单</button>
-            <button id="syncAllBtn" type="button" class="btn-ghost">⟳ 同步已唤醒</button>
-            <input id="newAccountName" type="text" placeholder="新组员（如：A4）" style="width: 108px;" />
-            <select id="newAccountGroup"></select>
-            <button id="addAccountBtn" type="button" class="btn-primary">+ 添加组员</button>
-          </div>
+          <div id="topbarCollapsibleDrawer" class="topbar-actions topbar-drawer collapsed" style="display:none;"></div>
         </header>
 
         <div class="commander-body">
@@ -214,6 +233,7 @@
                 <button type="button" class="filter-pill" data-filter="need-login">⚠️ 未登录</button>
               </div>
               <button id="markAllReadBtn" type="button" class="btn-ghost xs-btn mark-all-read-btn" title="清除所有组员卡片的红色新消息边框">✓ 一键全部已读</button>
+              <button id="v165CompactToggleBtn" type="button" class="btn-ghost xs-btn" title="切换总指挥中心极简紧凑单行视图">☰ 紧凑</button>
               <span id="cmdOnlineSummary" class="muted"></span>
             </div>
           </div>
@@ -242,7 +262,7 @@
           <div class="topbar-actions">
             <button id="leaderModeToggleBtn" type="button" class="btn-ghost">🌙 黑天模式</button>
             <button id="leaderThemeBtn" type="button" class="btn-secondary">🎨 主题与装饰</button>
-            <button id="leaderApproverBtn" type="button" class="btn-ghost">🛡️ 审批与跟进</button>
+            <button id="leaderApproverBtn" type="button" class="btn-ghost">🛡️ 审批与自动回复</button>
             <button id="leaderCloudSettingsBtn" type="button" class="btn-ghost">☁️ 云端与表格库</button>
             <button id="leaderWakeSleepBtn" type="button" class="btn-secondary">⚡ 唤醒组长</button>
             <button id="leaderCookieBtn" type="button" class="btn-ghost">🍪 Cookie</button>
@@ -348,10 +368,194 @@
           </aside>
         </div>
       </section>
+    
+    <section id="viewStudio" class="view-pane hidden">
+      <div class="studio-topbar">
+        <div class="studio-title-wrap">
+          <h2>🏭 自动化压制工厂</h2>
+          <span class="badge">Google Drive 投递箱 · 内嵌 VideoKit 1:1 全量引擎（含 191 字体 + 笔刷 + 音效）</span>
+        </div>
+        <div class="studio-top-actions">
+          <button id="v16OpenOutputBtn" type="button" class="btn-secondary">📂 打开成品文件夹</button>
+          <button id="v16RefreshPresetsBtn" type="button" class="btn-primary">⟳ 刷新预设库</button>
+        </div>
+      </div>
+
+      <div class="studio-grid" style="grid-template-columns: 1.05fr 1fr; gap: 16px; padding: 16px;">
+        <!-- 左栏：1. 共享目录绑定 + 2. 我的 VideoKit 预设清单 -->
+        <div class="studio-col-left" style="display:flex;flex-direction:column;gap:14px;">
+          <div class="studio-card">
+            <div class="studio-card-head">
+              <strong>1. Google Drive 共享目录绑定（配一次永久记住）</strong>
+              <label class="studio-check" style="font-size:12px;">
+                <input id="studioDropboxEnableChk" type="checkbox" checked /> 🟢 投递箱自动监听（每 3 秒）
+              </label>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
+              <div class="studio-row">
+                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">📦 预设库目录</span>
+                <input id="v16PresetDirInput" type="text" placeholder="选 Google Drive/待压制/预设库（放 VideoKit 导出的 .json）" style="flex:1;" />
+                <button id="v16PickPresetDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
+                <button id="v16OpenPresetDirBtn" type="button" class="btn-ghost xs-btn" title="打开预设库文件夹">📂</button>
+              </div>
+              <div class="studio-row">
+                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">📥 任务投递箱</span>
+                <input id="studioDropboxDirInput" type="text" placeholder="选 Google Drive/待压制/待处理任务（Muse 丢 .json 进来自动压制）" style="flex:1;" />
+                <button id="studioPickDropboxDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
+              </div>
+              <div class="studio-row">
+                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">🎞️ 素材库目录</span>
+                <input id="studioAssetRootInput" type="text" placeholder="选 Google Drive/待压制/素材（存放图片/视频/人声/自定义PNG）" style="flex:1;" />
+                <button id="studioPickAssetRootBtn" type="button" class="btn-secondary xs-btn">选目录</button>
+              </div>
+              <div class="studio-row">
+                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">🎵 BGM 曲库</span>
+                <input id="studioBgmDirInput" type="text" placeholder="选 Google Drive/待压制/素材/音频（自动防重抽曲）" style="flex:1;" />
+                <button id="studioPickBgmDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
+                <button id="studioClearBgmLedgerBtn" type="button" class="btn-ghost xs-btn" title="清空已用曲目防重记录">重置防重</button>
+              </div>
+              <div class="studio-row">
+                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">🎬 成品输出</span>
+                <input id="studioOutputDirInput" type="text" placeholder="选 Google Drive/待压制/_成品输出" style="flex:1;" />
+                <button id="studioPickOutputDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
+              </div>
+
+              <details style="margin-top:4px;padding:6px 8px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);">
+                <summary style="cursor:pointer;font-size:12px;opacity:0.85;">🔗 绑定云端网页链接（可选，点「发预设名」时自动带给 Muse）</summary>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                  <div class="studio-row">
+                    <span style="width:88px;font-size:11px;opacity:0.75;flex-shrink:0;">素材库链接</span>
+                    <input id="v16AssetUrlInput" type="text" placeholder="粘贴 Google Drive 素材文件夹链接（留空则自动用云端相对路径）" style="flex:1;font-size:12px;" />
+                  </div>
+                  <div class="studio-row">
+                    <span style="width:88px;font-size:11px;opacity:0.75;flex-shrink:0;">BGM曲库链接</span>
+                    <input id="v16BgmUrlInput" type="text" placeholder="粘贴 Google Drive BGM 文件夹链接（可选）" style="flex:1;font-size:12px;" />
+                  </div>
+                  <div class="studio-row">
+                    <span style="width:88px;font-size:11px;opacity:0.75;flex-shrink:0;">投递箱链接</span>
+                    <input id="v16DropboxUrlInput" type="text" placeholder="粘贴 Google Drive 待处理任务文件夹链接（可选）" style="flex:1;font-size:12px;" />
+                  </div>
+                </div>
+              </details>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px;">
+                <label class="studio-check" style="font-size:12px;">
+                  <input id="v165DateSubfolderChk" type="checkbox" checked /> 按日期建子夹
+                </label>
+                <label class="studio-check" style="font-size:12px;">
+                  <input id="v165AntiOverwriteChk" type="checkbox" checked /> 防重名覆盖(_v2)
+                </label>
+                <label class="studio-check" style="font-size:12px;">
+                  <input id="studioLoudnessChk" type="checkbox" checked /> 开启 -15 LUFS 响度自动检测与兜底归一化
+                </label>
+                <span id="studioDropboxStatus" class="muted-hint" style="font-size:11px;">等待配置投递箱目录...</span>
+              </div>
+            </div>
+          </div>
+
+
+          <details class="studio-card" style="padding:10px 14px;">
+            <summary style="cursor:pointer;font-weight:600;font-size:13px;display:flex;justify-content:space-between;align-items:center;list-style:none;">
+              <span>💧 多语言双水印自动注入（按乌语/俄语自动加右上角 + 左下角水印）</span>
+              <label class="studio-check" style="font-size:12px;" onclick="event.stopPropagation();">
+                <input id="v16WatermarkEnableChk" type="checkbox" checked /> 启用自动水印
+              </label>
+            </summary>
+            <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px;font-size:12px;">
+              <div class="studio-row">
+                <span style="width:88px;opacity:0.8;flex-shrink:0;">🇺🇦 乌语右上角</span>
+                <input id="v16WmUkTr" type="text" value="Створено ШІ  #CZ# suno elevenlabs.io" style="flex:1;" />
+              </div>
+              <div class="studio-row">
+                <span style="width:88px;opacity:0.8;flex-shrink:0;">🇺🇦 乌语左下角</span>
+                <input id="v16WmUkBl" type="text" value="Залиште коментар, і ми напишемо вам в особисті, щоб запросити до вивчення слова Божого." style="flex:1;" />
+              </div>
+              <div class="studio-row">
+                <span style="width:88px;opacity:0.8;flex-shrink:0;">🇷🇺 俄语右上角</span>
+                <input id="v16WmRuTr" type="text" value="Создано ИИ #CZ# suno elevenlabs.io" style="flex:1;" />
+              </div>
+              <div class="studio-row">
+                <span style="width:88px;opacity:0.8;flex-shrink:0;">🇷🇺 俄语左下角</span>
+                <input id="v16WmRuBl" type="text" value="Оставь сообщение, и ты получишь приглашение бесплатно изучать слова Бога." style="flex:1;" />
+              </div>
+              <div class="muted-hint" style="font-size:11px;">
+                💡 压制时自动识别任务语言（优先读任务 JSON 的 <code>"lang": "uk"/"ru"</code>，未填则按文案字母自动判别），自动压入对应右上角与左下角双水印。
+              </div>
+            </div>
+          </details>
+
+          <div class="studio-card" style="flex:1;display:flex;flex-direction:column;">
+            <div class="studio-card-head">
+              <strong>2. 我的 VideoKit 预设清单（自动同步预设库文件夹）</strong>
+              <span id="v16PresetCount" class="muted-hint">0 个预设</span>
+            </div>
+            <div class="studio-row" style="margin-bottom:8px;">
+              <input id="v16PresetSearchInput" type="text" placeholder="🔍 搜索预设名..." style="flex:1;" />
+            </div>
+            <div id="v16PresetList" style="flex:1;overflow-y:auto;max-height:380px;display:flex;flex-direction:column;gap:6px;">
+              <div class="muted-hint" style="padding:16px;text-align:center;">
+                请先在上方选择「📦 预设库目录」，把在 VideoKit 里调好并导出的 .json 预设丢进去，这里会自动批量识别。
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右栏：3. 后台压制队列 + 极简流程说明 -->
+        <div class="studio-col-right" style="display:flex;flex-direction:column;gap:14px;">
+          <div class="studio-card" style="background:rgba(99,102,241,0.08);border-color:rgba(99,102,241,0.28);">
+            <div class="studio-card-head">
+              <strong>⚡ 极简全自动 3 步闭环（不用再碰复杂参数）</strong>
+            </div>
+            <div style="font-size:12px;line-height:1.7;opacity:0.9;">
+              1️⃣ <strong>做模板</strong>：在独立 VideoKit 里调好字体/粒子/光效，导出 <code>.json</code> 丢进 Google Drive <code>预设库/</code>（自动批量识别、原名一致）。<br/>
+              2️⃣ <strong>发指令</strong>：在左侧预设点「📋 复制派单话术」或在组员卡片点「🎬 发预设名」，告诉 Muse 用哪个预设。<br/>
+              3️⃣ <strong>全自动出片</strong>：Muse 把素材传到 <code>素材/</code> 并往 <code>待处理任务/</code> 丢一个 <code>单号.json</code>，Velo X 3 秒内自动入队 1:1 压制。失败文件自动移入 <code>失败/</code> 并附错误日志，绝不卡死队列。
+            </div>
+          </div>
+
+          <div class="studio-card" style="flex:1;display:flex;flex-direction:column;">
+            <div class="studio-card-head">
+              <strong>3. 后台压制队列（串行防撞 · 自动落盘成品目录）</strong>
+              <button id="studioClearQueueBtn" type="button" class="btn-ghost xs-btn">清空已完成</button>
+            </div>
+            <div id="studioQueueList" class="studio-queue-list" style="flex:1;min-height:320px;">
+              <div class="muted-hint">队列空闲中。Muse 往「待处理任务」投递 .json 后将自动开始压制。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
     </main>
   </div>
 
   <!-- 后台保活 webview 池 -->
+  
+    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.7） -->
+    
+
+    <!-- 📥 选择性导入工程/预设弹窗 -->
+    <div id="studioImportModal" class="modal hidden">
+      <div class="modal-card" style="max-width: 660px; width: 92vw;">
+        <div class="modal-header">
+          <h3>📥 选择导入工程/预设（仅导入你勾选的项目）</h3>
+          <button id="studioImportCloseBtn" type="button" class="btn-ghost">✕</button>
+        </div>
+        <div class="modal-body" style="display:flex; flex-direction:column; gap:10px;">
+          <div id="studioImportSourceHint" class="muted-hint"></div>
+          <div class="studio-row" style="gap:16px;">
+            <label class="studio-check"><input id="studioImportFilterDisabledChk" type="checkbox" checked /> 自动剔除 disabled 禁用覆层</label>
+            <label class="studio-check"><input id="studioImportCleanPathChk" type="checkbox" checked /> 自动清洗 file:// 与编码路径</label>
+          </div>
+          <div id="studioImportCandidateList" class="batch-list" style="max-height: 300px; overflow-y:auto;"></div>
+          <div class="btn-row" style="justify-content:flex-end;">
+            <button id="studioImportSelectAllBtn" type="button" class="btn-ghost xs-btn">全选</button>
+            <button id="studioImportSelectNoneBtn" type="button" class="btn-ghost xs-btn">全不选</button>
+            <button id="studioImportCancelBtn" type="button" class="btn-ghost">取消</button>
+            <button id="studioImportConfirmBtn" type="button" class="btn-primary">确认导入选中项</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
   <div id="webviewPool" class="webview-pool" aria-hidden="true"></div>
 
   <!-- 放大查看弹窗 -->
@@ -375,6 +579,10 @@
       <div class="quick-reply-bar">
         <input id="quickReplyInput" type="text" placeholder="输入回复内容，回车或点击直接发送到当前 Muse 窗口..." />
         <button id="sendQuickReplyBtn" type="button" class="btn-primary">直接发送到 Muse</button>
+        <select id="modalStudioPresetSelect" style="max-width:210px;background:#181c2b;color:#fff;border:1px solid rgba(255,255,255,0.2);border-radius:8px;padding:6px 8px;font-size:12px;" title="选择已保存的视觉预设">
+          <option value="">🎬 选择视觉预设...</option>
+        </select>
+        <button id="modalSendStudioPresetBtn" type="button" class="btn-secondary" style="white-space:nowrap;" title="将选中视觉预设与标准 SOP 发送给当前 Muse">🎬 发预设</button>
       </div>
 
       <div id="webviewHost" class="webview-host"></div>
@@ -494,19 +702,23 @@
     </div>
   </div>
 
-  <!-- 🛡️ 自动审批 & 💬 触发词自动跟进弹窗 -->
+  <!-- 🛡️ 自动审批 & 💬 自动回复弹窗 -->
   <div id="approverModal" class="modal hidden">
     <div class="dialog-box xl-dialog">
       <div class="dialog-head-row">
-        <h3>🛡️ 自动审批与触发词自动跟进引擎（完整版）</h3>
+        <h3>🛡️ 自动审批与自动回复引擎</h3>
         <div class="side-tabs compact-tabs">
           <button id="tabApApproval" type="button" class="side-tab active">🛡️ 自动审批与黑白名单</button>
-          <button id="tabApFollowUp" type="button" class="side-tab">💬 触发词自动跟进</button>
+          <button id="tabApFollowUp" type="button" class="side-tab">💬 自动回复</button>
         </div>
       </div>
 
       <div id="paneApApproval" class="tab-content-col">
         <div class="approver-switches">
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-radius:8px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.28);margin-bottom:6px;">
+            <span style="font-size:12px;font-weight:600;">🛡️ 自动审批总开关（仅控制审批，不影响自动回复）</span>
+            <button id="quickToggleApproverBtn" type="button" class="btn-secondary xs-btn">🛡️ 审批: 开</button>
+          </div>
           <label class="switch-label">
             <input id="apEnabledToggle" type="checkbox" />
             <span><b>启用自动审批引擎</b>（每 4 秒巡检已唤醒会话，点击前二次复核防误点）</span>
@@ -1120,7 +1332,7 @@
     <div id="videokitModal" class="modal hidden">
       <div class="modal-card" style="max-width: 780px; width: 94vw; max-height: 90vh; overflow-y: auto;">
         <div class="modal-header">
-          <h3>🎬 VideoKit 本地剪辑桥接（v0.15.11 · 自动对齐人声与文案）</h3>
+          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.7 · 自动对齐人声与文案）</h3>
           <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
         </div>
         <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
@@ -1277,5 +1489,64 @@
     </div>
 
   <script src="app.js"></script>
-  </body>
+  
+  <!-- 🔴 红框关键词与分级提示音设置弹窗 -->
+  <div id="v165AlertSettingsModal" class="modal hidden">
+    <div class="dialog-box" style="max-width:520px;">
+      <div class="dialog-head-row">
+        <h3>🔴 红框提醒关键词与分级提示音</h3>
+        <button id="v165CloseAlertModalBtn" type="button" class="btn-ghost xs-btn">✕</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:12px;margin-top:10px;">
+        <label class="switch-label">
+          <input id="v165RedBoxFilterChk" type="checkbox" checked />
+          <span><b>仅命中关键词时弹红框提醒</b>（关闭则所有新消息均弹红框）</span>
+        </label>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <span style="font-size:12px;opacity:0.8;">红框触发关键词（逗号或换行分隔）：</span>
+          <textarea id="v165RedBoxKeywordsInput" rows="4" style="width:100%;font-size:12px;padding:8px;border-radius:8px;background:rgba(0,0,0,0.25);color:inherit;border:1px solid rgba(255,255,255,0.14);"></textarea>
+        </div>
+        <label class="switch-label">
+          <input id="v165SoundAlertChk" type="checkbox" checked />
+          <span><b>启用分级提示音</b>（命中红框关键词或后台压制队列整批完工时轻响提示）</span>
+        </label>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+          <button id="v165TestSoundBtn" type="button" class="btn-ghost xs-btn">🔊 试听提示音</button>
+          <button id="v165SaveAlertModalBtn" type="button" class="btn-primary xs-btn">💾 保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 🔍 Cmd+F / Ctrl+F 全局搜索单号与消息弹窗 -->
+  <div id="v165GlobalSearchModal" class="modal hidden">
+    <div class="dialog-box" style="max-width:600px;padding:14px;">
+      <div style="display:flex;gap:8px;align-items:center;">
+        <input id="v165GlobalSearchInput" type="text" placeholder="🔍 输入单号（如 A-1316）、组员名或关键词...（Esc 关闭）" style="flex:1;font-size:14px;padding:8px 12px;" />
+        <button id="v165CloseSearchModalBtn" type="button" class="btn-ghost xs-btn">✕</button>
+      </div>
+      <div id="v165GlobalSearchResults" style="max-height:360px;overflow-y:auto;margin-top:10px;display:flex;flex-direction:column;gap:6px;"></div>
+    </div>
+  </div>
+
+  <!-- 🖱️ 左侧分组/组员右键菜单 -->
+  <div id="v165ContextMenu" class="v165-context-menu hidden"></div>
+
+
+  <!-- ✏️ Electron 专用自定义输入弹窗（替代不支持的 window.prompt） -->
+  <div id="v166PromptModal" class="modal hidden" style="z-index:10050;">
+    <div class="dialog-box" style="max-width:420px;padding:16px;">
+      <div class="dialog-head-row" style="margin-bottom:10px;">
+        <h3 id="v166PromptTitle" style="font-size:14px;margin:0;">输入内容</h3>
+        <button id="v166PromptCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
+      </div>
+      <input id="v166PromptInput" type="text" style="width:100%;padding:8px 10px;font-size:13px;border-radius:8px;" />
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+        <button id="v166PromptCancelBtn" type="button" class="btn-ghost xs-btn">取消</button>
+        <button id="v166PromptOkBtn" type="button" class="btn-primary xs-btn">确定</button>
+      </div>
+    </div>
+  </div>
+
+</body>
 </html>
