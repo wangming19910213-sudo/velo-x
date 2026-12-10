@@ -2141,7 +2141,7 @@ async function sendReplyInMusePage(replyText) {
     };
 
     let candidates = [];
-    for (let attempt = 0; attempt < 15; attempt += 1) {
+    for (let attempt = 0; attempt < 25; attempt += 1) {
       candidates = collectEditable(document);
       if (candidates.length > 0) break;
       await new Promise((r) => setTimeout(r, 400));
@@ -2275,8 +2275,15 @@ async function sendReplyInMusePage(replyText) {
         return nearY && isSendLike;
       });
 
+      const allVisibleBtns = Array.from(document.querySelectorAll('button')).filter((b) => {
+        if (b.disabled) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.top > 120;
+      });
       if (buttons.length > 0) {
         buttons[buttons.length - 1].click();
+      } else if (allVisibleBtns.length > 0) {
+        allVisibleBtns[allVisibleBtns.length - 1].click();
       } else {
         ['keydown', 'keypress', 'keyup'].forEach((type) => {
           inputEl.dispatchEvent(
@@ -4766,6 +4773,14 @@ cookieConfirmBtn.addEventListener('click', async () => {
         } catch (_) {
           cookieTargetWebview.reload();
         }
+      } else if (cookieTargetPartition && cookieTargetPartition.startsWith('persist:chatgpt')) {
+        setTimeout(() => {
+          try {
+            cookieTargetWebview.loadURL('https://chatgpt.com/');
+          } catch (_) {
+            cookieTargetWebview.reload();
+          }
+        }, 250);
       } else {
         cookieTargetWebview.reload();
       }
@@ -5592,7 +5607,7 @@ function renderBridgePoolList() {
       <div class="pool-item-actions" style="flex-wrap:wrap;gap:4px;">
         <input type="text" class="pool-inline-select pool-proxy-input" placeholder="独立代理(选填)" value="${escapeHtml(p.proxy || '')}" style="width:128px;font-size:11px;" title="该槽位独立代理，如 http://127.0.0.1:7890" />
         <span class="badge" style="font-size:11px;">${p.chromeLoggedIn ? '🟢 Chrome已登' : '⚪ 未登Chrome'}</span>
-        <button type="button" class="btn-primary xs-btn pool-chrome-btn" title="用本机真实 Chrome 独立目录打开 Flow 登录（防风控）">🌐 打开登录窗</button>
+        <button type="button" class="btn-primary xs-btn pool-chrome-btn" title="用本机真实 Chrome 独立目录打开 ChatGPT 登录（防风控不掉线）">🌐 打开登录窗</button>
         <button type="button" class="btn-secondary xs-btn pool-open-btn">内置窗</button>
         ${inCooldown || p.status === 'auth_needed' ? '<button type="button" class="btn-ghost xs-btn pool-reset-btn">恢复可用</button>' : ''}
         <button type="button" class="btn-ghost xs-btn pool-rename-btn">改名</button>
@@ -5615,8 +5630,16 @@ function renderBridgePoolList() {
       showToast(`已将「${p.name}」分类修改为「${p.category}」`);
     });
 
+    row.querySelector('.pool-proxy-input')?.addEventListener('change', async (e) => {
+      p.proxy = String(e.target.value || '').trim();
+      await persist();
+      showToast(`已更新「${p.name}」独立代理`);
+    });
+
     row.querySelector('.pool-rename-btn').addEventListener('click', async () => {
-      const nextName = prompt('请输入新的账号备注名称：', p.name);
+      const nextName = window.showV166Prompt
+        ? await window.showV166Prompt('修改账号备注名称', p.name, '输入新备注名')
+        : null;
       if (nextName && nextName.trim()) {
         p.name = nextName.trim();
         await persist();
@@ -5630,6 +5653,33 @@ function renderBridgePoolList() {
         runnerKey: `pool_${p.id}`,
         partition: getPoolPartition(p.id),
         title: `🌐 共享号池 · [${p.category}] ${p.name}`,
+        memberAccount: null
+      });
+    });
+
+    row.querySelector('.pool-chrome-btn')?.addEventListener('click', async () => {
+      try {
+        if (window.deskAPI?.chatgptLaunchChrome) {
+          const res = await window.deskAPI.chatgptLaunchChrome({
+            slotId: p.id,
+            slotName: p.name,
+            url: 'https://chatgpt.com',
+            proxy: p.proxy || ''
+          });
+          if (res && res.ok) {
+            p.chromeLoggedIn = true;
+            await persist();
+            renderBridgePoolList();
+            showToast(res.message || `已打开「${p.name}」登录窗口`, 3500);
+            return;
+          }
+        }
+      } catch (_) {}
+      bridgeModal.classList.add('hidden');
+      openChatGptModalForRunner({
+        runnerKey: `pool_${p.id}`,
+        partition: getPoolPartition(p.id),
+        title: `🌐 共享号池 · [${p.category}] ${p.name}（登录窗）`,
         memberAccount: null
       });
     });
@@ -5675,9 +5725,11 @@ bridgePoolAddBtn.addEventListener('click', async () => {
 
   let msg = `已添加共享号「${name}」（${category} · 冷却 ${cooldownHours}h）`;
   if (cookieRaw) {
+    const extSingle = tryExtractJsonArray(cookieRaw);
+    const cleanJson = extSingle ? extSingle.raw : cookieRaw;
     const res = await window.deskAPI.importCookiesJson({
       partitionName: getPoolPartition(id),
-      cookiesJson: cookieRaw
+      cookiesJson: cleanJson
     });
     msg =
       res && res.ok
@@ -5693,8 +5745,55 @@ bridgePoolAddBtn.addEventListener('click', async () => {
 });
 
 /* ================= 📊 共享号池表格批量导入 ================= */
+function tryExtractJsonArray(str) {
+  const s = String(str || '').trim();
+  if (!s) return null;
+  const candidates = [s];
+  if (s.startsWith('"') && s.endsWith('"')) {
+    candidates.push(s.slice(1, -1).replace(/""/g, '"'));
+  }
+  const bStart = s.indexOf('[');
+  const bEnd = s.lastIndexOf(']');
+  if (bStart !== -1 && bEnd > bStart) {
+    candidates.push(s.slice(bStart, bEnd + 1).replace(/""/g, '"'));
+  }
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return { arr: parsed, raw: JSON.stringify(parsed) };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+function isGarbageCookieFragmentLine(line) {
+  const t = String(line || '').trim();
+  if (!t) return true;
+  if (t === '[' || t === ']' || t === '{' || t === '}' || t === '},' || t === '[{') return true;
+  if (/^"?(domain|expirationDate|hostOnly|httpOnly|name|path|sameSite|secure|storeId|value|id|session)"?\s*:/i.test(t)) return true;
+  return false;
+}
+
 function parsePoolImportText(rawText) {
-  const lines = String(rawText || '')
+  const trimmedAll = String(rawText || '').trim();
+  if (!trimmedAll) return [];
+
+  // 如果整段文本本身就是一个完整的 Cookie JSON 数组，直接识别为 1 个账号槽位
+  const wholeJson = tryExtractJsonArray(trimmedAll);
+  if (wholeJson && wholeJson.arr.some((x) => x && (x.name || x.domain))) {
+    return [{
+      name: '导入账号-01',
+      category: '免费号',
+      cooldownHours: 24,
+      cookieRaw: wholeJson.raw,
+      cookieValid: true,
+      cookieStatus: `✅ 有效 Cookie (${wholeJson.arr.length} 条)`
+    }];
+  }
+
+  const lines = trimmedAll
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
@@ -5705,6 +5804,9 @@ function parsePoolImportText(rawText) {
     if (i === 0 && (line.includes('账号备注') || line.toLowerCase().startsWith('name'))) {
       continue;
     }
+    if (isGarbageCookieFragmentLine(line)) {
+      continue;
+    }
 
     let cols = [];
     if (line.includes('\t')) {
@@ -5712,37 +5814,49 @@ function parsePoolImportText(rawText) {
     } else if (line.includes('|')) {
       cols = line.split('|');
     } else {
-      // 兼容 CSV，最多切前 3 个逗号，避免切碎 Cookie JSON 内部逗号
-      let rest = line;
-      for (let c = 0; c < 3; c += 1) {
-        const idx = rest.indexOf(',');
-        if (idx === -1) break;
-        const head = rest.slice(0, idx);
-        // 若剩下的已经是 JSON 数组开头则停止切分
-        if (head.trim().startsWith('[')) break;
-        cols.push(head);
-        rest = rest.slice(idx + 1);
+      const firstComma = line.indexOf(',');
+      if (firstComma === -1) {
+        cols = [line];
+      } else {
+        const head0 = line.slice(0, firstComma).trim();
+        if (head0.startsWith('[') || head0.startsWith('{')) {
+          cols = [line];
+        } else {
+          const rest = line.slice(firstComma + 1);
+          const secondComma = rest.indexOf(',');
+          if (secondComma === -1) {
+            cols = [head0, rest];
+          } else {
+            const head1 = rest.slice(0, secondComma).trim();
+            if (head1.startsWith('[') || head1.startsWith('{')) {
+              cols = [head0, rest];
+            } else {
+              const tail = rest.slice(secondComma + 1);
+              const thirdComma = tail.indexOf(',');
+              if (thirdComma === -1) cols = [head0, head1, tail];
+              else cols = [head0, head1, tail.slice(0, thirdComma), tail.slice(thirdComma + 1)];
+            }
+          }
+        }
       }
-      cols.push(rest);
     }
 
     const name = (cols[0] || '').trim().replace(/^"|"$/g, '');
-    if (!name) continue;
+    if (!name || isGarbageCookieFragmentLine(name) || name.length > 60) continue;
 
     let category = '免费号';
     let cooldownHours = 24;
     let cookieRaw = '';
 
-    // 智能兼容 2 列 / 3 列 / 4 列
     if (cols.length === 2) {
       const c1 = (cols[1] || '').trim();
-      if (c1.startsWith('[') || c1.startsWith('"[') ) cookieRaw = c1;
+      if (c1.includes('[') && c1.includes(']')) cookieRaw = c1;
       else if (c1) category = c1.replace(/^"|"$/g, '');
     } else if (cols.length === 3) {
       const c1 = (cols[1] || '').trim().replace(/^"|"$/g, '');
       const c2 = (cols[2] || '').trim();
       if (c1) category = c1;
-      if (c2.startsWith('[') || c2.startsWith('"[')) {
+      if (c2.includes('[') && c2.includes(']')) {
         cookieRaw = c2;
         cooldownHours = category.includes('Plus') || category.includes('Team') ? 3 : 24;
       } else if (c2 && Number.isFinite(parseFloat(c2))) {
@@ -5756,26 +5870,20 @@ function parsePoolImportText(rawText) {
       cooldownHours = c2 && Number.isFinite(parseFloat(c2))
         ? Math.max(0.5, Math.min(168, parseFloat(c2)))
         : defaultCd;
-      cookieRaw = cols.slice(3).join('\t').trim();
-    }
-
-    if (cookieRaw.startsWith('"') && cookieRaw.endsWith('"')) {
-      cookieRaw = cookieRaw.slice(1, -1).replace(/""/g, '"');
+      cookieRaw = cols.slice(3).join(',').trim();
     }
 
     let cookieValid = false;
-    let cookieStatus = '未填（可点打开窗口登录）';
+    let cookieStatus = '未填（可点打开登录窗）';
     if (cookieRaw) {
-      try {
-        const arr = JSON.parse(cookieRaw);
-        if (Array.isArray(arr) && arr.length > 0) {
-          cookieValid = true;
-          cookieStatus = `✅ 有效 Cookie (${arr.length} 条)`;
-        } else {
-          cookieStatus = '⚠️ JSON 非数组，将跳过';
-        }
-      } catch (_) {
-        cookieStatus = '⚠️ JSON 格式有误，将跳过';
+      const extracted = tryExtractJsonArray(cookieRaw);
+      if (extracted) {
+        cookieRaw = extracted.raw;
+        cookieValid = true;
+        cookieStatus = `✅ 有效 Cookie (${extracted.arr.length} 条)`;
+      } else {
+        cookieRaw = '';
+        cookieStatus = '⚠️ Cookie 非有效数组，已跳过导入';
       }
     }
 
@@ -9562,6 +9670,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       };
     });
   }
+  window.showV166Prompt = showV166Prompt;
 
   // --- Dynamic Variables Helper ---
   window.applyV165TemplateVars = function(text, account = null) {

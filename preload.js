@@ -29,6 +29,7 @@ contextBridge.exposeInMainWorld('deskAPI', {
   vkChromeStatus: (payload) => ipcRenderer.invoke('videokit:chromeStatus', payload),
   vkOpenChromeProfileDir: (payload) => ipcRenderer.invoke('videokit:openChromeProfileDir', payload),
   flowLaunchChrome: (payload) => ipcRenderer.invoke('flow:launchChrome', payload),
+  chatgptLaunchChrome: (payload) => ipcRenderer.invoke('chatgpt:launchChrome', payload),
   flowCheckProfiles: (payload) => ipcRenderer.invoke('flow:checkProfiles', payload),
   // ===== 🎬 预设与压制中心 (Studio v0.15.13) =====
   studioLoadPresets: () => ipcRenderer.invoke('studio:loadPresets'),

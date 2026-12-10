@@ -453,13 +453,32 @@ function listChromeProfiles() {
   }
 }
 
+function sanitizeCookieJsonString(rawInput) {
+  let s = String(rawInput || '').trim();
+  if (!s) return '';
+  // 兼容 Google Sheets / Excel 单元格复制出来的外层引号和翻倍双引号 (""key"": ""val"")
+  if (s.startsWith('"') && s.endsWith('"') && s.includes('""')) {
+    s = s.slice(1, -1).replace(/""/g, '"').trim();
+  } else if (s.startsWith('"[') && s.endsWith(']"')) {
+    s = s.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  // 截取最外层 JSON 数组 [...]
+  const firstArr = s.indexOf('[');
+  const lastArr = s.lastIndexOf(']');
+  if (firstArr !== -1 && lastArr > firstArr) {
+    s = s.slice(firstArr, lastArr + 1);
+  }
+  return s;
+}
+
 async function importCookiesJson({ partitionName, cookiesJson }) {
   if (!partitionName || !cookiesJson) {
     return { ok: false, message: '请粘贴有效的 Cookie JSON 内容' };
   }
+  const cleaned = sanitizeCookieJsonString(cookiesJson);
   let list;
   try {
-    list = JSON.parse(cookiesJson);
+    list = JSON.parse(cleaned);
     if (!Array.isArray(list)) {
       return { ok: false, message: 'Cookie JSON 必须是数组格式（如 Cookie-Editor 导出的 JSON）' };
     }
@@ -469,15 +488,57 @@ async function importCookiesJson({ partitionName, cookiesJson }) {
 
   const ses = session.fromPartition(partitionName);
   ses.setUserAgent(CLEAN_CHROME_UA);
+
+  const isChatGptPart = String(partitionName).includes('chatgpt');
+
+  // 导入前先清理该分区残留的旧 Cookie 与本地缓存，避免旧匿名会话/过期 token 与新 Cookie 冲突导致「登录会话已过期」
+  try {
+    await ses.clearStorageData({
+      storages: ['cookies', 'localstorage', 'sessionstorage', 'serviceworkers', 'cachestorage']
+    });
+  } catch (_) {
+    try {
+      const existing = await ses.cookies.get({});
+      for (const oldC of existing) {
+        const host = String(oldC.domain || '').replace(/^\.+/, '');
+        if (!host) continue;
+        const u = `${oldC.secure ? 'https' : 'http'}://${host}${oldC.path || '/'}`;
+        await ses.cookies.remove(u, oldC.name).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  const nowSec = Date.now() / 1000;
   let successCount = 0;
   let failCount = 0;
+  let hasChatGptSessionToken = false;
+  let chatGptTokenExpired = false;
 
   for (const c of list) {
     if (!c || !c.name) continue;
+    const name = String(c.name).trim();
+    const rawDomain = String(c.domain || '').trim();
+    const cleanHost = rawDomain.replace(/^\.+/, '') || (isChatGptPart ? 'chatgpt.com' : 'muse.ai');
+
+    // 检查 ChatGPT 核心会话令牌是否缺失或已过期
+    if (isChatGptPart && name.startsWith('__Secure-next-auth.session-token')) {
+      hasChatGptSessionToken = true;
+      if (!c.session && c.expirationDate && Number(c.expirationDate) < nowSec) {
+        chatGptTokenExpired = true;
+      }
+    }
+
+    // 跳过跨浏览器绑定的 cf_clearance，避免 Cloudflare 校验冲突强制踢下线
+    if (isChatGptPart && name === 'cf_clearance') {
+      continue;
+    }
+
+    // 跳过已明显过期的普通 Cookie
+    if (!c.session && c.expirationDate && Number.isFinite(Number(c.expirationDate)) && Number(c.expirationDate) < nowSec) {
+      continue;
+    }
+
     try {
-      const name = String(c.name).trim();
-      const rawDomain = String(c.domain || '').trim();
-      const cleanHost = rawDomain.replace(/^\.+/, '') || 'muse.ai';
       const isHostPrefix = name.startsWith('__Host-');
       const isSecurePrefix = name.startsWith('__Secure-') || isHostPrefix;
       const cookiePath = isHostPrefix ? '/' : (c.path || '/');
@@ -519,7 +580,6 @@ async function importCookiesJson({ partitionName, cookiesJson }) {
         await ses.cookies.set(details);
         successCount += 1;
       } catch (_firstErr) {
-        // 兜底重试：去掉 domain 与 sameSite 以 host-only 方式再试一次
         const fallback = {
           url: `https://${cleanHost}${cookiePath}`,
           name,
@@ -539,15 +599,26 @@ async function importCookiesJson({ partitionName, cookiesJson }) {
     }
   }
 
-  await ses.flushStorageData();
+  try { await ses.cookies.flushStore(); } catch (_) {}
+  try { await ses.flushStorageData(); } catch (_) {}
+
+  let extraWarn = '';
+  if (isChatGptPart) {
+    if (!hasChatGptSessionToken) {
+      extraWarn = '（⚠️ 未检测到核心登录令牌 __Secure-next-auth.session-token，若打开仍提示过期请点「🌐 打开登录窗」直接登录）';
+    } else if (chatGptTokenExpired) {
+      extraWarn = '（⚠️ 该份 Cookie 的登录令牌本身已过期，请直接点「🌐 打开登录窗」重新登录）';
+    }
+  }
+
   return {
     ok: successCount > 0,
     successCount,
     failCount,
     message:
       successCount > 0
-        ? `成功导入 ${successCount} 条 Cookie（跳过 ${failCount} 条），正在刷新进入工作台...`
-        : `未能写入有效 Cookie（失败 ${failCount} 条），请检查 JSON 格式`
+        ? `成功导入 ${successCount} 条 Cookie（跳过 ${failCount} 条）${extraWarn}`
+        : `未能写入有效 Cookie（失败 ${failCount} 条）${extraWarn}`
   };
 }
 
@@ -696,15 +767,57 @@ app.on('web-contents-created', (_event, contents) => {
     }
   });
   if (contents.getType() === 'webview') {
+    // 清洗 ChatGPT / OpenAI 请求头里的 Electron 标识，降低风控掉线概率
+    try {
+      const wvSes = contents.session;
+      if (wvSes && !wvSes.__veloxHeaderCleanHooked) {
+        wvSes.__veloxHeaderCleanHooked = true;
+        wvSes.webRequest.onBeforeSendHeaders(
+          { urls: ['https://*.chatgpt.com/*', 'https://chatgpt.com/*', 'https://*.openai.com/*', 'https://openai.com/*'] },
+          (details, callback) => {
+            const headers = { ...(details.requestHeaders || {}) };
+            headers['User-Agent'] = CLEAN_CHROME_UA;
+            for (const k of Object.keys(headers)) {
+              if (k.toLowerCase() === 'sec-ch-ua') {
+                headers[k] = '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"';
+              } else if (k.toLowerCase() === 'sec-ch-ua-full-version-list') {
+                headers[k] = '"Google Chrome";v="131.0.6778.204", "Chromium";v="131.0.6778.204", "Not_A Brand";v="24.0.0.0"';
+              }
+            }
+            callback({ requestHeaders: headers });
+          }
+        );
+      }
+    } catch (_) {}
+
     contents.setWindowOpenHandler(({ url }) => {
       if (url && /^https?:\/\//i.test(url)) {
+        const currentPart = resolvePartitionFromContents(contents);
+        const isAuthPopup =
+          /auth\.openai\.com|accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|chatgpt\.com\/auth/i.test(url);
+        // ChatGPT / Flow 分区的登录授权弹窗必须保留在同一分区并允许原生弹窗（保持 window.opener 回调），绝不能切去组长分区
+        if (isAuthPopup && (currentPart.includes('chatgpt') || currentPart.includes('flow'))) {
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+              width: 540,
+              height: 700,
+              autoHideMenuBar: true,
+              webPreferences: {
+                partition: currentPart,
+                nodeIntegration: false,
+                contextIsolation: true
+              }
+            }
+          };
+        }
         const curState = loadState();
         const useLeaderGoogle = curState?.settings?.shareLeaderGoogleForViewer !== false;
         const leaderId = curState?.leader?.id || 'leader-main';
         const part =
-          useLeaderGoogle && isGoogleWorkspaceUrl(url)
+          useLeaderGoogle && isGoogleWorkspaceUrl(url) && !currentPart.includes('chatgpt') && !currentPart.includes('flow')
             ? `persist:muse_${leaderId}`
-            : resolvePartitionFromContents(contents);
+            : currentPart;
         openInSharedViewerWindow(url, part);
       }
       return { action: 'deny' };
@@ -2496,6 +2609,51 @@ ipcMain.handle('flow:launchChrome', async (_event, payload = {}) => {
   }
 });
 
+function getChatGptChromeProfileDir(slotId) {
+  const safeId = String(slotId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const dir = path.join(app.getPath('userData'), 'chatgpt-profiles', safeId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+ipcMain.handle('chatgpt:launchChrome', async (_event, payload = {}) => {
+  try {
+    const slotId = String(payload.slotId || '').trim();
+    const slotName = String(payload.slotName || slotId || 'ChatGPT').trim();
+    const targetUrl = String(payload.url || 'https://chatgpt.com/').trim();
+    const proxy = String(payload.proxy || '').trim();
+    const chromeBin = detectDedicatedChromeBinary(payload.chromePath || '');
+    if (!chromeBin) {
+      return { ok: false, message: '未检测到本机 Chrome 浏览器，请先安装 Google Chrome' };
+    }
+    const profileDir = getChatGptChromeProfileDir(slotId);
+    const args = [
+      `--user-data-dir=${profileDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-blink-features=AutomationControlled'
+    ];
+    if (proxy) {
+      args.push(`--proxy-server=${proxy}`);
+    }
+    args.push(targetUrl);
+
+    const child = spawn(chromeBin, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false
+    });
+    child.unref();
+    return {
+      ok: true,
+      profileDir,
+      message: `已打开「${slotName}」独立真实 Chrome${proxy ? `（代理：${proxy}）` : ''}，登录后登录态会永久保存`
+    };
+  } catch (err) {
+    return { ok: false, message: `启动 ChatGPT 真实 Chrome 失败：${err.message || err}` };
+  }
+});
+
 ipcMain.handle('flow:checkProfiles', async (_event, payload = {}) => {
   const slotIds = Array.isArray(payload.slotIds) ? payload.slotIds : [];
   const statuses = {};
@@ -2804,7 +2962,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.7)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.9)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3413,7 +3571,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.7 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.9 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
