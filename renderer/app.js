@@ -1983,7 +1983,7 @@ function scrapeMuseLatestMessageInPage() {
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => line && !timeLineRegex.test(line))
-        .join(' ');
+        .join('\n');
     };
 
     const selectors = [
@@ -6872,39 +6872,43 @@ function parseAllDrawCommandsFromMessage(incomingMsg, tag, accountName) {
   const text = String(incomingMsg || '');
   if (!tag || !text.includes(tag)) return [];
 
-  const segments = text.split(tag).slice(1);
+  // 转义正则特殊字符（如 [生图] -> \[生图\]）
+  const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // 严格匹配：tag 必须位于消息开头、换行后、冒号后或常见列表符后（避免在普通句子中间“要我发一条 [生图] 吗？”误触发）
+  const tagRegex = new RegExp(`(?:^|[\\r\\n]|[:：]\\s*|(?:^|[\\r\\n])\\s*(?:[-*•]|\\d+[.、)])\\s*)${escapedTag}`, 'g');
+
+  const matchIndices = [];
+  let m;
+  while ((m = tagRegex.exec(text)) !== null) {
+    const tagStart = m.index + m[0].lastIndexOf(tag);
+    matchIndices.push(tagStart);
+  }
+  if (matchIndices.length === 0) return [];
+
   const tasks = [];
-  const baseTs = Date.now();
+  for (let i = 0; i < matchIndices.length; i += 1) {
+    const startPos = matchIndices[i] + tag.length;
+    const endPos = i + 1 < matchIndices.length ? matchIndices[i + 1] : text.length;
+    const rawSeg = text.slice(startPos, endPos).trim();
+    if (!rawSeg) continue;
 
-  for (let i = 0; i < segments.length; i += 1) {
-    let seg = segments[i].trim();
-    if (!seg) continue;
+    // 必须包含竖线分隔符 | 或 ｜，且后面已完整输出图片后缀（.png/.jpg/.jpeg/.webp）
+    // 这样既能彻底防止 Muse 正在逐字流式输出时抓到半截提示词，也能 100% 杜绝日常聊天提到 [生图] 时误触发
+    const pipeMatch = rawSeg.match(/([\s\S]+?)[|｜]\s*([^\r\n]+?\.(?:png|jpg|jpeg|webp))/i);
+    if (!pipeMatch) continue;
 
-    const lines = seg.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (lines.length > 1) {
-      const pipeLineIdx = lines.findIndex((l) => l.includes('|') || l.includes('｜'));
-      if (pipeLineIdx !== -1) {
-        seg = lines.slice(0, pipeLineIdx + 1).join(' ');
-      } else {
-        seg = lines[0];
-      }
-    }
+    const promptText = (pipeMatch[1] || '').trim();
+    if (!promptText || promptText.length < 8) continue;
 
-    const parts = seg.split(/[|｜]/);
-    const promptText = (parts[0] || '').trim();
-    if (!promptText) continue;
-
-    let rawFn = (parts[1] || '').trim();
-    rawFn = rawFn.split(/\s+(?:这|请|已|下|另|注|完成|同步)/)[0].trim();
+    let rawFn = (pipeMatch[2] || '').trim();
     rawFn = rawFn.replace(/[\\/:*?"<>|]/g, '_');
-    if (rawFn) {
-      rawFn = rawFn.replace(/\s+\.(png|jpg|jpeg|webp)$/i, '.$1').replace(/\s+/g, '_').replace(/[. ]+$/, '');
-      if (!/\.(png|jpg|jpeg|webp)$/i.test(rawFn)) {
-        rawFn += '.png';
-      }
+    rawFn = rawFn.replace(/\s+\.(png|jpg|jpeg|webp)$/i, '.$1').replace(/\s+/g, '_').replace(/[. ]+$/, '');
+    if (!/\.(png|jpg|jpeg|webp)$/i.test(rawFn)) {
+      rawFn += '.png';
     }
-    const filename = rawFn || `${accountName}_${baseTs}_${i + 1}.png`;
-    tasks.push({ promptText, filename });
+    if (!rawFn || rawFn.length < 5) continue;
+
+    tasks.push({ promptText, filename: rawFn });
   }
   return tasks;
 }

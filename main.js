@@ -2963,7 +2963,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.16)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.17)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3572,7 +3572,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.16 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.17 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -3635,7 +3635,7 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.16: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 🤖 Velo X v0.16.17: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
  * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
@@ -3897,7 +3897,7 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           service: 'Velo X Local Control',
-          version: '0.16.16',
+          version: '0.16.17',
           port: cfg.port,
           paused: Boolean(localControlConfig.paused)
         });
