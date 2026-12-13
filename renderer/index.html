@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Velo X v0.16.11</title>
+  <title>Velo X v0.16.16</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -19,7 +19,7 @@
     <div class="top-menubar-brand">
       <img src="vx-icon.png" class="top-menubar-logo" alt="Velo X" />
       <span class="top-menubar-name">Velo X</span>
-      <span class="top-menubar-ver">v0.16.11</span>
+      <span class="top-menubar-ver">v0.16.16</span>
     </div>
     <div class="top-menubar-actions">
       <button id="quickLaunchVkChromeBtn" type="button" class="btn-secondary top-menu-btn" title="一键确保 5080 本地服务启动，并贴边弹出专属独立 Chrome 剪辑窗">🚀 专属剪辑窗</button>
@@ -532,7 +532,7 @@
 
   <!-- 后台保活 webview 池 -->
   
-    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.11） -->
+    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.16） -->
     
 
     <!-- 📥 选择性导入工程/预设弹窗 -->
@@ -1085,6 +1085,16 @@
         </div>
 
         <div class="two-col-grid" style="margin-top:4px;">
+          <div>
+            <label class="field-label">⚡ 最大同时生图数量（并发 ChatGPT 数）</label>
+            <input id="bridgeMaxConcurrencyInput" type="number" min="1" max="20" value="3" title="同时运行多少个不同的 ChatGPT 账号并行生图，超出的自动进入等待区排队" />
+          </div>
+          <div style="display:flex;align-items:flex-end;padding-bottom:6px;">
+            <span class="hint-text" style="margin:0;">同一消息内多行 <code>[生图]</code> 与多组员请求会自动拆分进等待区，按设定并发数自动调度多个不同号池账号同时生成。</span>
+          </div>
+        </div>
+
+        <div class="two-col-grid" style="margin-top:4px;">
           <label class="switch-label">
             <input id="bridgeAutoSubfolderToggle" type="checkbox" />
             <span>📂 按「日期 / 分组」自动建子文件夹（如 2026-11-28/A组/）</span>
@@ -1355,7 +1365,7 @@
     <div id="videokitModal" class="modal hidden">
       <div class="modal-card" style="max-width: 780px; width: 94vw; max-height: 90vh; overflow-y: auto;">
         <div class="modal-header">
-          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.11 · 自动对齐人声与文案）</h3>
+          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.16 · 自动对齐人声与文案）</h3>
           <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
         </div>
         <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
@@ -1572,12 +1582,12 @@
   </div>
 
 
-  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.14) -->
-  <div id="localControlModal" class="modal-backdrop hidden">
-    <div class="modal-card" style="max-width:700px;max-height:88vh;overflow-y:auto;">
+  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.16) -->
+  <div id="localControlModal" class="modal hidden" style="z-index:10020;">
+    <div class="modal-card" style="width:92vw;max-width:700px;height:auto;max-height:88vh;overflow-y:auto;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <h3>🤖 Antigravity 自动化接入与审计（v0.16.14）</h3>
+          <h3>🤖 Antigravity 自动化接入与审计（v0.16.16）</h3>
           <span id="lcServerStatusBadge" class="badge" style="font-size:11px;">检测中...</span>
         </div>
         <button id="lcCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>

@@ -9616,7 +9616,6 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     ];
     return lines.join('\n');
   }
-  window.buildVeloDrawRuleMessage = buildDrawRuleMessage;
 
   function saveDirs() {
     try {
@@ -10699,6 +10698,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     }
     return lines.join('\n');
   }
+  window.buildVeloDrawRuleMessage = buildDrawRuleMessage;
 
   async function broadcastDrawRule(allMembers = false) {
     if (!state?.accounts || state.accounts.length === 0) {
