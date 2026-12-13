@@ -31,6 +31,7 @@
       <button id="broadcastCloudBtn" type="button" class="btn-ghost top-menu-btn" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
       <button id="broadcastDrawRuleBtn" type="button" class="btn-ghost top-menu-btn" title="一键向当前分组（或全部）组员下发 [生图] 格式规范">🎨 下发生图规范</button>
       <button id="syncAllBtn" type="button" class="btn-ghost top-menu-btn">⟳ 同步已唤醒</button>
+      <button id="topbarAiStatusBtn" type="button" class="btn-ghost top-menu-btn" title="本地接口状态与 AI 接管开关（点击管理或暂停）">🟢 AI接口</button>
       <div class="top-settings-dropdown-wrap">
         <button id="v165SettingsDropdownBtn" type="button" class="btn-ghost top-menu-btn">⚙️ 设置 ▾</button>
         <div id="v165SettingsDropdownMenu" class="top-settings-dropdown hidden">
@@ -1571,25 +1572,37 @@
   </div>
 
 
-  <!-- 🤖 本地控制接口 / Antigravity 接入弹窗 (v0.16.11) -->
+  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.14) -->
   <div id="localControlModal" class="modal-backdrop hidden">
-    <div class="modal-card" style="max-width:640px;">
+    <div class="modal-card" style="max-width:700px;max-height:88vh;overflow-y:auto;">
       <div class="modal-header">
-        <h3>🤖 本地控制接口（Antigravity / 自动化脚本接入）</h3>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h3>🤖 Antigravity 自动化接入与审计（v0.16.14）</h3>
+          <span id="lcServerStatusBadge" class="badge" style="font-size:11px;">检测中...</span>
+        </div>
         <button id="lcCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
         <p class="hint-text">
-          开启后，Velo X 仅在本机 <code>127.0.0.1</code> 开放安全接口，可让 <b>Antigravity</b> 或本地定时脚本直接巡检组员状态、催单重发、下发任务与触发压制，无需模拟鼠标点击。
+          支持 <b>MCP 工具直连（推荐）</b> 与本机 <code>127.0.0.1</code> HTTP 接口。内置实时内存态读取、串行防冲突锁、异步群发防超时、5分钟防重发与单人频控护栏。
         </p>
         <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
           <label class="switch-label">
             <input id="lcEnabledToggle" type="checkbox" checked />
             <span><b>启用本机控制接口</b></span>
           </label>
+          <label class="switch-label" style="color:#fbbf24;">
+            <input id="lcPausedToggle" type="checkbox" />
+            <span><b>⏸️ 暂停 AI 写操作（只读保护）</b></span>
+          </label>
           <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
-            <span>监听端口</span>
-            <input id="lcPortInput" type="number" min="1024" max="65535" value="17890" style="width:90px;" />
+            <span>端口</span>
+            <input id="lcPortInput" type="number" min="1024" max="65535" value="17890" style="width:82px;" />
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;" title="防止 AI 死循环刷屏：同一组员 5 分钟内最多允许 API 自动发几条消息">
+            <span>5分频控</span>
+            <input id="lcRateLimitInput" type="number" min="1" max="30" value="3" style="width:56px;" />
+            <span class="muted">条/人</span>
           </label>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -1598,17 +1611,28 @@
           <button id="lcCopyTokenBtn" type="button" class="btn-secondary xs-btn">📋 复制密钥</button>
           <button id="lcRegenTokenBtn" type="button" class="btn-ghost xs-btn">🔄 重置密钥</button>
         </div>
-        <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:8px;padding:10px;font-size:12px;line-height:1.6;">
-          <div style="font-weight:600;margin-bottom:4px;">可用控制接口（请求头携带 <code>X-Velo-Token</code>）：</div>
-          <div>• <code>GET  http://127.0.0.1:17890/api/status</code> — 获取全员消息、未读异常与号池状态</div>
-          <div>• <code>POST http://127.0.0.1:17890/api/send</code> — 向指定组员/分组/组长发消息（支持 <code>{"target":"A8","text":"..."}</code> 或 <code>{"group":"A组","text":"..."}</code>）</div>
-          <div>• <code>POST http://127.0.0.1:17890/api/broadcast-draw-rule</code> — 一键群发 <code>[生图]</code> 规范</div>
-          <div>• <code>POST http://127.0.0.1:17890/api/pool/action</code> — 恢复号池冷却（<code>{"action":"reset_expired"}</code>）</div>
-          <div>• <code>POST http://127.0.0.1:17890/api/studio/render</code> — 推入压制任务（<code>{"preset":"...","inputPath":"...","lang":"uk"}</code>）</div>
+        <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:8px;padding:10px;font-size:12px;line-height:1.55;">
+          <div style="font-weight:600;margin-bottom:4px;">已开放全闭环能力（MCP 工具 / HTTP 双支持）：</div>
+          <div>• <b>实时感知</b>：<code>/api/status</code>（内存实时态）、<code>/api/account/:name/history</code>（近20条聊天）、<code>/api/draw/queue</code>、<code>/api/studio/queue</code></div>
+          <div>• <b>账号控制</b>：<code>/api/account/wake</code>（唤醒）、<code>/api/account/sync</code>（抓消息）、<code>/api/account/mark-read</code>（消红点）、<code>/api/account/rest</code>（切换休息）</div>
+          <div>• <b>任务执行</b>：<code>/api/send</code>（异步群发+防重发+串行锁）、<code>/api/jobs/:jobId</code>（查进度）、<code>/api/draw/enqueue</code>、<code>/api/draw/retry-failed</code>、<code>/api/pool/action</code>、<code>/api/studio/render</code></div>
         </div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button id="lcCopyPromptBtn" type="button" class="btn-secondary">📋 复制 Antigravity 接入指令</button>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="lcCopyMcpBtn" type="button" class="btn-primary">🔌 复制 MCP 配置 (JSON)</button>
+            <button id="lcCopyPromptBtn" type="button" class="btn-secondary">📋 复制 Antigravity 接入指令</button>
+          </div>
           <button id="lcSaveBtn" type="button" class="btn-primary">保存配置</button>
+        </div>
+        <div style="margin-top:4px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.5);border:1px solid rgba(148,163,184,0.2);">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+            <span style="font-size:12px;font-weight:600;">📜 AI 自动化操作审计日志（最近 100 条）</span>
+            <div style="display:flex;gap:6px;">
+              <button id="lcRefreshAuditBtn" type="button" class="btn-ghost xs-btn">刷新日志</button>
+              <button id="lcClearAuditBtn" type="button" class="btn-ghost xs-btn">清空</button>
+            </div>
+          </div>
+          <div id="lcAuditLogList" class="muted" style="font-size:11px;max-height:145px;overflow-y:auto;line-height:1.5;">暂无外部 API 调用记录</div>
         </div>
       </div>
     </div>

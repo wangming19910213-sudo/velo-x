@@ -1,6 +1,6 @@
 {
   "name": "velo-x",
-  "version": "0.16.13",
+  "version": "0.16.14",
   "description": "Velo X 桌面端（Windows & macOS 自动打包）",
   "main": "main.js",
   "scripts": {
@@ -26,7 +26,8 @@
       "renderer/**/*",
       "package.json",
       "build/icon.png",
-      "videokit-engine/**/*"
+      "videokit-engine/**/*",
+      "mcp/**/*"
     ],
     "win": {
       "target": [
@@ -62,7 +63,8 @@
     },
     "icon": "build/icon.png",
     "asarUnpack": [
-      "videokit-engine/**/*"
+      "videokit-engine/**/*",
+      "mcp/**/*"
     ]
   }
 }

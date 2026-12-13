@@ -60,6 +60,14 @@ contextBridge.exposeInMainWorld('deskAPI', {
     return () => ipcRenderer.removeListener('localControl:exec', handler);
   },
   sendLocalControlResult: (payload) => ipcRenderer.send('localControl:result', payload),
+  sendLocalControlJobProgress: (payload) => ipcRenderer.send('localControl:jobProgress', payload),
+  localControlGetAudit: () => ipcRenderer.invoke('localControl:getAudit'),
+  localControlClearAudit: () => ipcRenderer.invoke('localControl:clearAudit'),
+  onLocalControlStatusChanged: (cb) => {
+    const handler = (_event, payload) => cb(payload);
+    ipcRenderer.on('localControl:statusChanged', handler);
+    return () => ipcRenderer.removeListener('localControl:statusChanged', handler);
+  },
 
   onStudioQueueUpdate: (cb) => {
     const handler = (_event, payload) => cb(payload);

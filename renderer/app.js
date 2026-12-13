@@ -2583,7 +2583,27 @@ async function togglePinItem(target) {
   }
 }
 
-async function sendDirectReplyToAccount(account, text, inputEl = null, btnEl = null, silentToast = false, isAutoFollowUp = false) {
+// 🔒 单账号串行发送锁（防止人工回复与 AI/自动桥接同秒写入同一个 Muse 输入框串字）
+const accountSendLockChain = new Map();
+
+async function sendDirectReplyToAccount(account, text, inputEl = null, btnEl = null, silentToast = false, isAutoFollowUp = false, _isRetryAttempt = false) {
+  const lockKey = account?.id || 'unknown';
+  const prev = accountSendLockChain.get(lockKey) || Promise.resolve();
+  let releaseLock;
+  const nextLock = new Promise((resolve) => { releaseLock = resolve; });
+  accountSendLockChain.set(lockKey, prev.then(() => nextLock));
+  await prev;
+  try {
+    return await _sendDirectReplyToAccountCore(account, text, inputEl, btnEl, silentToast, isAutoFollowUp, _isRetryAttempt);
+  } finally {
+    releaseLock();
+    if (accountSendLockChain.get(lockKey) === nextLock) {
+      accountSendLockChain.delete(lockKey);
+    }
+  }
+}
+
+async function _sendDirectReplyToAccountCore(account, text, inputEl = null, btnEl = null, silentToast = false, isAutoFollowUp = false, _isRetryAttempt = false) {
   if (!isAutoFollowUp) {
     autoFollowUpCounter.set(account.id, 0);
   }
@@ -9596,6 +9616,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     ];
     return lines.join('\n');
   }
+  window.buildVeloDrawRuleMessage = buildDrawRuleMessage;
 
   function saveDirs() {
     try {
@@ -10732,9 +10753,62 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.11: 号池健康检测/清空 + Antigravity 本地控制接口桥接
+ * 🤖 Velo X v0.16.14: 号池检测/清空 + 全闭环 Antigravity MCP/HTTP 控制与审计
  * ============================================================================ */
-(function initV1611AutomationAndPoolTools() {
+(function initV1614AutomationAndPoolTools() {
+  const apiIdempotencyCache = new Map(); // key -> { ts, result }
+  const apiRateLimitBuckets = new Map(); // accountId -> number[] timestamps
+  let cachedMcpScriptPath = '';
+
+  function checkAndRecordApiRateLimit(accountId, maxPer5Min = 3, bypass = false) {
+    if (bypass) return { allowed: true };
+    const now = Date.now();
+    const windowMs = 5 * 60 * 1000;
+    const arr = (apiRateLimitBuckets.get(accountId) || []).filter((ts) => now - ts < windowMs);
+    if (arr.length >= maxPer5Min) {
+      apiRateLimitBuckets.set(accountId, arr);
+      return {
+        allowed: false,
+        error: `触发防刷屏频控：该账号 5 分钟内已由 API 发送 ${arr.length} 条（上限 ${maxPer5Min} 条）`
+      };
+    }
+    arr.push(now);
+    apiRateLimitBuckets.set(accountId, arr);
+    return { allowed: true };
+  }
+
+  function findAccountByTarget(targetKey) {
+    const key = String(targetKey || '').trim();
+    if (!key) return null;
+    if (key.toLowerCase() === 'leader' || key === state?.leader?.id) {
+      return { isLeader: true, entity: state.leader };
+    }
+    const acc = (state.accounts || []).find(
+      (a) => a.id === key || a.name.toLowerCase() === key.toLowerCase()
+    );
+    return acc ? { isLeader: false, entity: acc } : null;
+  }
+
+  function resolveTargetsByGroupOrList(payload = {}) {
+    if (Array.isArray(payload.targets) && payload.targets.length > 0) {
+      const list = [];
+      for (const t of payload.targets) {
+        const found = findAccountByTarget(t);
+        if (found && !found.isLeader) list.push(found.entity);
+      }
+      return { label: `指定 ${list.length} 人`, targets: list };
+    }
+    if (payload.group || payload.groupId) {
+      const grp = (state.groups || []).find(
+        (g) => g.id === payload.groupId || g.name === payload.group
+      );
+      if (!grp) return { error: `未找到分组: ${payload.group || payload.groupId}`, targets: [] };
+      const list = (state.accounts || []).filter((a) => a.groupId === grp.id && !a.resting);
+      return { label: grp.name, targets: list };
+    }
+    return { label: '全部活跃组员', targets: (state.accounts || []).filter((a) => !a.resting) };
+  }
+
   async function runPoolHealthCheck() {
     const pool = state?.chatgptBridge?.pool || [];
     if (pool.length === 0) {
@@ -10785,71 +10859,324 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     if (typeof showToast === 'function') showToast('🧹 已清空全部共享号池槽位', 3000);
   }
 
+  function buildMcpJsonConfig(port, token, scriptPath) {
+    const safePath = scriptPath || '/path/to/Velo-X/mcp/velox-mcp.js';
+    const obj = {
+      mcpServers: {
+        'velo-x': {
+          command: 'node',
+          args: [safePath],
+          env: {
+            VELOX_URL: `http://127.0.0.1:${port}`,
+            VELOX_TOKEN: token
+          }
+        }
+      }
+    };
+    return JSON.stringify(obj, null, 2);
+  }
+
   function buildAntigravityGuidePrompt(port, token) {
     return [
-      `你现在可以通过本机 Velo X 本地控制接口（http://127.0.0.1:${port}）直接协助我管理和操作团队任务，所有请求请在 Header 中携带：X-Velo-Token: ${token}`,
+      `你现在可以通过 Velo X 本地控制接口（http://127.0.0.1:${port}）或已配置的 velo-x MCP 工具协助我管理团队任务（Header 携带 X-Velo-Token: ${token}）。`,
       '',
-      '可用接口清单：',
-      `1. GET http://127.0.0.1:${port}/api/status`,
-      '   - 获取全部组员名称(name)、所属分组(groupName)、是否未读红框(hasUnread)、是否休息中(resting)、最新消息(latestMessage)与时间(latestTime)，以及组长最新消息和 ChatGPT 号池状态。',
-      `2. POST http://127.0.0.1:${port}/api/send`,
-      '   - 给指定组员、分组或组长发送消息（内置真送达校验与断线重连补发）。',
-      '   - JSON 参数示例：{"target": "A8", "text": "收到，请继续"} 或 {"group": "A组", "text": "统一通知..."} 或 {"target": "leader", "text": "汇报..."}',
-      `3. POST http://127.0.0.1:${port}/api/broadcast-draw-rule`,
-      '   - 一键群发 [生图] 格式规范给全部或指定分组组员（{"all": true} 或 {"groupId": "ops-a"}）。',
-      `4. POST http://127.0.0.1:${port}/api/pool/action`,
-      '   - 恢复号池冷却到期账号：{"action": "reset_expired"} 或全部恢复 {"action": "reset_all"}。',
-      `5. POST http://127.0.0.1:${port}/api/studio/render`,
-      '   - 将本地素材推入视频压制队列：{"preset": "预设名", "inputPath": "/完整路径/图片或视频.png", "lang": "uk"}。',
-      '',
-      '每次巡检或执行任务时，请先调用 /api/status 检查当前实时状态，按规则执行后再二次调用 /api/status 确认结果。'
+      '推荐工作流：',
+      '1. 巡检：调用 velox_get_status（或 GET /api/status）查看内存实时态；如某组员休眠或消息过旧，先调 velox_wake_and_sync 唤醒抓取。',
+      '2. 查上下文：发现红框未读或报错，先调 velox_get_account_history 查看近 15 条完整聊天，确认问题后再回复。',
+      '3. 回复与群发：调 velox_send_message（单发自动防重发与频控；分组群发自动异步返回 jobId，可用 velox_get_job_status 查进度）。',
+      '4. 处理闭环：解决完异常后调 velox_mark_read 消除红框；发现生图失败调 velox_get_draw_queue / velox_retry_failed_draws；号池到期调 velox_pool_action。',
+      '5. 如遇到审美拍板或登录验证码，请不要擅自操作，直接汇总简报向我确认。'
     ].join('\n');
+  }
+
+  function runAsyncBulkSend(jobId, targets, text, rateLimitPer5Min, bypassRateLimit) {
+    (async () => {
+      const results = [];
+      let okCount = 0;
+      let failCount = 0;
+      window.deskAPI?.sendLocalControlJobProgress?.({
+        jobId,
+        patch: { status: 'running', total: targets.length, done: 0, okCount: 0, failCount: 0, results }
+      });
+
+      for (let i = 0; i < targets.length; i += 1) {
+        const acc = targets[i];
+        if (i > 0) await new Promise((r) => setTimeout(r, 1800));
+        const rl = checkAndRecordApiRateLimit(acc.id, rateLimitPer5Min, bypassRateLimit);
+        let itemRes;
+        if (!rl.allowed) {
+          itemRes = { name: acc.name, ok: false, reason: rl.error };
+          failCount += 1;
+        } else {
+          const r = await sendDirectReplyToAccount(acc, text, null, null, true);
+          itemRes = { name: acc.name, ok: Boolean(r?.ok), reason: r?.reason || '' };
+          if (itemRes.ok) okCount += 1;
+          else failCount += 1;
+        }
+        results.push(itemRes);
+        window.deskAPI?.sendLocalControlJobProgress?.({
+          jobId,
+          patch: { status: 'running', total: targets.length, done: i + 1, okCount, failCount, results }
+        });
+      }
+
+      window.deskAPI?.sendLocalControlJobProgress?.({
+        jobId,
+        patch: { status: 'completed', total: targets.length, done: targets.length, okCount, failCount, results }
+      });
+    })();
   }
 
   async function handleLocalControlCommand(action, payload = {}) {
     try {
+      if (action === 'getLiveStatus') {
+        const groups = state.groups || [];
+        const groupMap = Object.fromEntries(groups.map((g) => [g.id, g.name]));
+        const now = Date.now();
+        const accounts = (state.accounts || []).map((a) => ({
+          id: a.id,
+          name: a.name,
+          groupId: a.groupId,
+          groupName: groupMap[a.groupId] || a.groupId,
+          status: a.status || 'idle',
+          isAwake: webviewMap.has(a.id),
+          resting: Boolean(a.resting),
+          hasUnread: Boolean(a.hasUnread),
+          latestMessage: a.latestMessage || '',
+          latestTime: a.latestTime || '',
+          latestDate: a.latestDate || '',
+          recentCount: Array.isArray(a.recentMessages) ? a.recentMessages.length : 0
+        }));
+        const pool = (state.chatgptBridge?.pool || []).map((p) => ({
+          id: p.id,
+          name: p.name,
+          category: p.category || '免费号',
+          status: poolBusyIds.has(p.id)
+            ? 'busy'
+            : p.cooldownUntil && p.cooldownUntil > now
+              ? 'cooldown'
+              : (p.status || 'available'),
+          cooldownUntil: p.cooldownUntil || 0,
+          usedCount: Number(p.usedCount || 0)
+        }));
+        return {
+          ok: true,
+          source: 'live_memory',
+          timestamp: new Date().toISOString(),
+          summary: {
+            totalMembers: accounts.length,
+            awakeCount: accounts.filter((a) => a.isAwake).length,
+            unreadCount: accounts.filter((a) => a.hasUnread && !a.resting).length,
+            restingCount: accounts.filter((a) => a.resting).length,
+            poolTotal: pool.length,
+            poolAvailable: pool.filter((p) => p.status === 'available').length,
+            drawRunning: typeof activeDrawWorkers === 'number' ? activeDrawWorkers : 0,
+            drawWaiting: Array.isArray(globalDrawQueue) ? globalDrawQueue.length : 0,
+            drawFailed: Array.isArray(failedDrawTasks) ? failedDrawTasks.length : 0
+          },
+          leader: {
+            id: state.leader?.id || 'leader-main',
+            name: state.leader?.name || '组长 Muse',
+            isAwake: webviewMap.has(state.leader?.id),
+            latestMessage: state.leader?.latestMessage || '',
+            latestTime: state.leader?.latestTime || ''
+          },
+          groups,
+          accounts,
+          chatgptPool: pool
+        };
+      }
+
+      if (action === 'getAccountHistory') {
+        const found = findAccountByTarget(payload.target);
+        if (!found) return { ok: false, error: `未找到账号: ${payload.target}` };
+        const ent = found.entity;
+        const limit = Math.max(1, Math.min(30, Number(payload.limit) || 15));
+        const history = Array.isArray(ent.recentMessages) ? ent.recentMessages.slice(-limit) : [];
+        return {
+          ok: true,
+          id: ent.id,
+          name: ent.name,
+          isLeader: found.isLeader,
+          isAwake: webviewMap.has(ent.id),
+          hasUnread: Boolean(ent.hasUnread),
+          resting: Boolean(ent.resting),
+          latestMessage: ent.latestMessage || '',
+          latestTime: ent.latestTime || '',
+          history
+        };
+      }
+
+      if (action === 'getDrawQueue') {
+        return {
+          ok: true,
+          maxConcurrency: typeof getMaxDrawConcurrency === 'function' ? getMaxDrawConcurrency() : 3,
+          runningCount: typeof activeDrawWorkers === 'number' ? activeDrawWorkers : 0,
+          waitingCount: Array.isArray(globalDrawQueue) ? globalDrawQueue.length : 0,
+          failedCount: Array.isArray(failedDrawTasks) ? failedDrawTasks.length : 0,
+          running: typeof runningDrawJobs !== 'undefined' ? Array.from(runningDrawJobs.values()) : [],
+          waiting: Array.isArray(globalDrawQueue) ? globalDrawQueue.slice(0, 50) : [],
+          failed: Array.isArray(failedDrawTasks) ? failedDrawTasks.slice(0, 50) : [],
+          recentLogs: Array.isArray(bridgeLogs) ? bridgeLogs.slice(0, 40) : []
+        };
+      }
+
+      if (action === 'getStudioQueue') {
+        if (window.deskAPI?.studioGetQueue) {
+          const res = await window.deskAPI.studioGetQueue();
+          return { ok: true, queue: res?.queue || res || [] };
+        }
+        return { ok: false, error: 'studioGetQueue 接口不可用' };
+      }
+
+      if (action === 'wakeAccount') {
+        if (payload.target) {
+          const found = findAccountByTarget(payload.target);
+          if (!found) return { ok: false, error: `未找到账号: ${payload.target}` };
+          wakeSession(found.entity.id, found.entity.url, found.isLeader);
+          return { ok: true, woken: [found.entity.name] };
+        }
+        const { targets, error } = resolveTargetsByGroupOrList(payload);
+        if (error) return { ok: false, error };
+        targets.forEach((a) => wakeSession(a.id, a.url, false));
+        return { ok: true, woken: targets.map((a) => a.name) };
+      }
+
+      if (action === 'syncAccount') {
+        if (payload.target) {
+          const found = findAccountByTarget(payload.target);
+          if (!found) return { ok: false, error: `未找到账号: ${payload.target}` };
+          if (!webviewMap.has(found.entity.id)) {
+            wakeSession(found.entity.id, found.entity.url, found.isLeader);
+            await new Promise((r) => setTimeout(r, 2500));
+          }
+          if (found.isLeader) await captureLatestForLeader(true);
+          else await captureLatestForAccount(found.entity, true);
+          return {
+            ok: true,
+            target: found.entity.name,
+            latestMessage: found.entity.latestMessage || '',
+            latestTime: found.entity.latestTime || ''
+          };
+        }
+        const targets = payload.all
+          ? (state.accounts || []).filter((a) => webviewMap.has(a.id))
+          : resolveTargetsByGroupOrList(payload).targets.filter((a) => webviewMap.has(a.id));
+        for (const acc of targets) {
+          await captureLatestForAccount(acc, true);
+        }
+        return { ok: true, syncedCount: targets.length, synced: targets.map((a) => a.name) };
+      }
+
+      if (action === 'markRead') {
+        if (payload.all) {
+          (state.accounts || []).forEach((a) => { a.hasUnread = false; });
+          await persist();
+          if (currentView === 'commander') renderCommanderFeed();
+          updateSummaryCounters();
+          return { ok: true, cleared: 'all' };
+        }
+        const found = findAccountByTarget(payload.target);
+        if (!found || found.isLeader) return { ok: false, error: `未找到组员: ${payload.target}` };
+        found.entity.hasUnread = false;
+        await persist();
+        patchEntityRowDOM(found.entity, false);
+        updateSummaryCounters();
+        return { ok: true, target: found.entity.name, hasUnread: false };
+      }
+
+      if (action === 'setRest') {
+        const found = findAccountByTarget(payload.target);
+        if (!found || found.isLeader) return { ok: false, error: `未找到组员: ${payload.target}` };
+        found.entity.resting = Boolean(payload.resting);
+        if (found.entity.resting) found.entity.hasUnread = false;
+        await persist();
+        if (currentView === 'commander') renderCommanderFeed();
+        updateSummaryCounters();
+        return { ok: true, target: found.entity.name, resting: found.entity.resting };
+      }
+
       if (action === 'send') {
         const text = String(payload.text || '').trim();
         if (!text) return { ok: false, error: 'text 不能为空' };
+        const rateLimit = Number(payload._rateLimitPer5Min) || 3;
+        const bypassRL = Boolean(payload.bypassRateLimit);
 
-        // 支持发给组长
-        if (payload.target === 'leader' || payload.targetId === state?.leader?.id) {
-          const res = await sendDirectReplyToAccount(state.leader, text, null, null, true);
-          return { ok: Boolean(res?.ok), target: state.leader?.name || '组长 Muse', reason: res?.reason || '' };
+        if (payload._jobId && (payload.group || payload.groupId || (Array.isArray(payload.targets) && payload.targets.length > 1))) {
+          const { label, targets, error } = resolveTargetsByGroupOrList(payload);
+          if (error) return { ok: false, error };
+          if (!targets.length) return { ok: false, error: `${label} 没有可发送的活跃组员` };
+          runAsyncBulkSend(payload._jobId, targets, text, rateLimit, bypassRL);
+          return { ok: true, async: true, group: label, total: targets.length };
         }
 
-        // 支持按分组群发
-        if (payload.group || payload.groupId) {
-          const grp = (state.groups || []).find(
-            (g) => g.id === payload.groupId || g.name === payload.group
-          );
-          if (!grp) return { ok: false, error: `未找到分组: ${payload.group || payload.groupId}` };
-          const targets = (state.accounts || []).filter((a) => a.groupId === grp.id && !a.resting);
-          if (!targets.length) return { ok: false, error: `分组「${grp.name}」没有活跃组员` };
-          const results = [];
-          for (let i = 0; i < targets.length; i += 1) {
-            if (i > 0) await new Promise((r) => setTimeout(r, 1800));
-            const r = await sendDirectReplyToAccount(targets[i], text, null, null, true);
-            results.push({ name: targets[i].name, ok: Boolean(r?.ok), reason: r?.reason || '' });
-          }
-          return { ok: results.some((x) => x.ok), group: grp.name, results };
-        }
-
-        // 支持按组员名或 ID 单发
         const targetKey = String(payload.target || payload.targetId || payload.name || '').trim();
-        if (!targetKey) return { ok: false, error: '请提供 target（组员名称/ID）或 group（分组名称）' };
-        const acc = (state.accounts || []).find(
-          (a) => a.id === targetKey || a.name.toLowerCase() === targetKey.toLowerCase()
-        );
-        if (!acc) return { ok: false, error: `未找到组员: ${targetKey}` };
-        const res = await sendDirectReplyToAccount(acc, text, null, null, true);
-        return { ok: Boolean(res?.ok), target: acc.name, reason: res?.reason || '' };
+        if (!targetKey) return { ok: false, error: '请提供 target（组员名称/ID/leader）或 group（分组名称）' };
+        const found = findAccountByTarget(targetKey);
+        if (!found) return { ok: false, error: `未找到目标: ${targetKey}` };
+
+        const now = Date.now();
+        const dedupeKey = payload.idempotencyKey
+          ? `idem:${payload.idempotencyKey}`
+          : `dup:${found.entity.id}:${text}`;
+        if (!payload.force) {
+          const prev = apiIdempotencyCache.get(dedupeKey);
+          if (prev && now - prev.ts < 5 * 60 * 1000) {
+            return { ok: true, deduplicated: true, target: found.entity.name, message: '5分钟内已发送过相同内容，已自动防重发跳过（如需强制重发请传 force: true）' };
+          }
+        }
+
+        const rl = checkAndRecordApiRateLimit(found.entity.id, rateLimit, bypassRL);
+        if (!rl.allowed) return { ok: false, rateLimited: true, error: rl.error };
+
+        const res = await sendDirectReplyToAccount(found.entity, text, null, null, true);
+        const out = { ok: Boolean(res?.ok), target: found.entity.name, reason: res?.reason || '' };
+        if (out.ok) apiIdempotencyCache.set(dedupeKey, { ts: Date.now(), result: out });
+        return out;
       }
 
       if (action === 'broadcastDrawRule') {
-        const btnId = payload.all === false ? 'broadcastDrawRuleBtn' : 'bridgeBroadcastDrawRuleBtn';
-        document.getElementById(btnId)?.click();
-        return { ok: true, message: '已触发 [生图] 格式规范下发' };
+        const msg = typeof window.buildVeloDrawRuleMessage === 'function'
+          ? window.buildVeloDrawRuleMessage()
+          : '【🎨 自动生图协作规范】请按格式输出：[生图] 英文提示词 | 文件名.png';
+        const { targets, error } = payload.group || payload.groupId
+          ? resolveTargetsByGroupOrList(payload)
+          : { targets: (state.accounts || []).filter((a) => !a.resting) };
+        if (error) return { ok: false, error };
+        if (!targets.length) return { ok: false, error: '没有活跃组员' };
+        if (payload._jobId) {
+          runAsyncBulkSend(payload._jobId, targets, msg, 10, true);
+        }
+        return { ok: true, async: true, total: targets.length, message: '已启动异步群发 [生图] 规范' };
+      }
+
+      if (action === 'drawEnqueue') {
+        const found = findAccountByTarget(payload.target);
+        if (!found || found.isLeader) return { ok: false, error: `未找到组员: ${payload.target}` };
+        const prompt = String(payload.prompt || '').trim();
+        let fn = String(payload.filename || '').trim().replace(/[\\/:*?"<>|]/g, '_');
+        if (!prompt) return { ok: false, error: 'prompt 不能为空' };
+        if (fn) {
+          fn = fn.replace(/\s+\.(png|jpg|jpeg|webp)$/i, '.$1').replace(/\s+/g, '_').replace(/[. ]+$/, '');
+          if (!/\.(png|jpg|jpeg|webp)$/i.test(fn)) fn += '.png';
+        } else {
+          fn = `${found.entity.name}_${Date.now()}.png`;
+        }
+        enqueueGlobalDrawTask(found.entity, prompt, fn);
+        return { ok: true, target: found.entity.name, filename: fn, queueLength: globalDrawQueue.length };
+      }
+
+      if (action === 'drawRetryFailed') {
+        if (payload.taskId) {
+          const exists = failedDrawTasks.some((x) => x.id === payload.taskId);
+          if (!exists) return { ok: false, error: `未找到失败任务: ${payload.taskId}` };
+          retrySingleFailedDrawTask(payload.taskId);
+          return { ok: true, retried: 1 };
+        }
+        const n = failedDrawTasks.length;
+        if (n === 0) return { ok: true, retried: 0, message: '当前没有失败任务' };
+        retryAllFailedDrawTasks();
+        return { ok: true, retried: n };
       }
 
       if (action === 'poolAction') {
@@ -10866,6 +11193,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         }
         if (typeof persist === 'function') await persist();
         if (typeof renderBridgePoolList === 'function') renderBridgePoolList();
+        if (typeof scheduleDrawQueuePump === 'function') scheduleDrawQueuePump(200);
         return { ok: true, updated: count, total: pool.length };
       }
 
@@ -10887,37 +11215,104 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     }
   }
 
-  function wireV1611() {
+  function updateAiStatusIndicators(cfg) {
+    const topBtn = document.getElementById('topbarAiStatusBtn');
+    const badge = document.getElementById('lcServerStatusBadge');
+    const ss = cfg?.serverStatus || {};
+    let topText = '⚪ AI关闭';
+    let badgeText = '已关闭';
+    let badgeColor = '#94a3b8';
+
+    if (!cfg?.enabled) {
+      topText = '⚪ AI关闭';
+      badgeText = '⚪ 接口已关闭';
+    } else if (ss.error) {
+      topText = '🔴 AI端口冲突';
+      badgeText = `🔴 ${ss.error}`;
+      badgeColor = '#f87171';
+    } else if (cfg.paused) {
+      topText = '⏸️ AI已暂停';
+      badgeText = `⏸️ 只读暂停 (127.0.0.1:${cfg.port || 17890})`;
+      badgeColor = '#fbbf24';
+    } else if (ss.listening) {
+      topText = '🟢 AI接口';
+      badgeText = `🟢 运行中 127.0.0.1:${cfg.port || 17890}`;
+      badgeColor = '#4ade80';
+    } else {
+      topText = '🟡 AI启动中';
+      badgeText = `🟡 正在监听 ${cfg.port || 17890}...`;
+      badgeColor = '#facc15';
+    }
+
+    if (topBtn) topBtn.textContent = topText;
+    if (badge) {
+      badge.textContent = badgeText;
+      badge.style.color = badgeColor;
+    }
+  }
+
+  async function renderAuditLogs() {
+    const listEl = document.getElementById('lcAuditLogList');
+    if (!listEl || !window.deskAPI?.localControlGetAudit) return;
+    const res = await window.deskAPI.localControlGetAudit();
+    const logs = res?.logs || [];
+    if (logs.length === 0) {
+      listEl.innerHTML = '<span class="muted">暂无外部 API 调用记录</span>';
+      return;
+    }
+    listEl.innerHTML = logs
+      .map((item) => {
+        const icon = item.ok ? '✅' : '❌';
+        const errPart = item.error ? ` <span style="color:#fca5a5;">(${escapeHtml(item.error)})</span>` : '';
+        return `<div style="padding:2px 0;border-bottom:1px dashed rgba(148,163,184,0.12);">[${escapeHtml(item.time)}] ${icon} <code>${escapeHtml(item.method)} ${escapeHtml(item.path)}</code> — ${escapeHtml(item.summary)}${errPart}</div>`;
+      })
+      .join('');
+  }
+
+  function wireV1614() {
     document.getElementById('poolHealthCheckBtn')?.addEventListener('click', runPoolHealthCheck);
     document.getElementById('poolClearAllBtn')?.addEventListener('click', clearAllPoolAccounts);
 
+    const topAiBtn = document.getElementById('topbarAiStatusBtn');
     const openLcBtn = document.getElementById('openLocalControlBtn');
     const lcModal = document.getElementById('localControlModal');
     const lcCloseBtn = document.getElementById('lcCloseBtn');
     const lcEnabledToggle = document.getElementById('lcEnabledToggle');
+    const lcPausedToggle = document.getElementById('lcPausedToggle');
     const lcPortInput = document.getElementById('lcPortInput');
+    const lcRateLimitInput = document.getElementById('lcRateLimitInput');
     const lcTokenInput = document.getElementById('lcTokenInput');
     const lcCopyTokenBtn = document.getElementById('lcCopyTokenBtn');
     const lcRegenTokenBtn = document.getElementById('lcRegenTokenBtn');
+    const lcCopyMcpBtn = document.getElementById('lcCopyMcpBtn');
     const lcCopyPromptBtn = document.getElementById('lcCopyPromptBtn');
     const lcSaveBtn = document.getElementById('lcSaveBtn');
+    const lcRefreshAuditBtn = document.getElementById('lcRefreshAuditBtn');
+    const lcClearAuditBtn = document.getElementById('lcClearAuditBtn');
 
     async function refreshLcModal() {
       if (!window.deskAPI?.localControlGetConfig) return;
       const cfg = await window.deskAPI.localControlGetConfig();
       if (cfg && cfg.ok) {
+        cachedMcpScriptPath = cfg.mcpScriptPath || '';
         if (lcEnabledToggle) lcEnabledToggle.checked = cfg.enabled !== false;
+        if (lcPausedToggle) lcPausedToggle.checked = Boolean(cfg.paused);
         if (lcPortInput) lcPortInput.value = String(cfg.port || 17890);
+        if (lcRateLimitInput) lcRateLimitInput.value = String(cfg.rateLimitPer5Min || 3);
         if (lcTokenInput) lcTokenInput.value = cfg.token || '';
+        updateAiStatusIndicators(cfg);
       }
+      await renderAuditLogs();
     }
 
-    openLcBtn?.addEventListener('click', async () => {
+    const openModalAction = async () => {
       document.getElementById('v165SettingsDropdownMenu')?.classList.add('hidden');
       await refreshLcModal();
       lcModal?.classList.remove('hidden');
-    });
+    };
 
+    openLcBtn?.addEventListener('click', openModalAction);
+    topAiBtn?.addEventListener('click', openModalAction);
     lcCloseBtn?.addEventListener('click', () => lcModal?.classList.add('hidden'));
 
     lcCopyTokenBtn?.addEventListener('click', async () => {
@@ -10932,8 +11327,17 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       const cfg = await window.deskAPI.localControlUpdateConfig({ regenerateToken: true });
       if (cfg && cfg.ok && lcTokenInput) {
         lcTokenInput.value = cfg.token;
+        updateAiStatusIndicators(cfg);
         if (typeof showToast === 'function') showToast('🔄 已生成新的安全 Token');
       }
+    });
+
+    lcCopyMcpBtn?.addEventListener('click', async () => {
+      const port = Number(lcPortInput?.value) || 17890;
+      const token = lcTokenInput?.value || '';
+      const mcpJson = buildMcpJsonConfig(port, token, cachedMcpScriptPath);
+      await navigator.clipboard.writeText(mcpJson).catch(() => {});
+      if (typeof showToast === 'function') showToast('🔌 已复制 MCP 配置 JSON，可直接粘贴到 Antigravity 的 mcp_config.json', 4200);
     });
 
     lcCopyPromptBtn?.addEventListener('click', async () => {
@@ -10947,14 +11351,35 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     lcSaveBtn?.addEventListener('click', async () => {
       if (!window.deskAPI?.localControlUpdateConfig) return;
       const enabled = Boolean(lcEnabledToggle?.checked);
+      const paused = Boolean(lcPausedToggle?.checked);
       const port = Math.max(1024, Math.min(65535, Number(lcPortInput?.value) || 17890));
-      const cfg = await window.deskAPI.localControlUpdateConfig({ enabled, port });
+      const rateLimitPer5Min = Math.max(1, Math.min(30, Number(lcRateLimitInput?.value) || 3));
+      const cfg = await window.deskAPI.localControlUpdateConfig({ enabled, paused, port, rateLimitPer5Min });
       if (cfg && cfg.ok) {
+        updateAiStatusIndicators(cfg);
         lcModal?.classList.add('hidden');
         if (typeof showToast === 'function') {
-          showToast(enabled ? `✅ 本地控制接口已启动（127.0.0.1:${cfg.port}）` : '已关闭本地控制接口', 3500);
+          showToast(
+            !enabled
+              ? '已关闭本地控制接口'
+              : paused
+                ? '⏸️ 已切换为只读暂停模式（AI 写操作已拦截）'
+                : `✅ 本地控制接口已就绪（127.0.0.1:${cfg.port}）`,
+            3500
+          );
         }
       }
+    });
+
+    lcRefreshAuditBtn?.addEventListener('click', renderAuditLogs);
+    lcClearAuditBtn?.addEventListener('click', async () => {
+      await window.deskAPI?.localControlClearAudit?.();
+      await renderAuditLogs();
+      if (typeof showToast === 'function') showToast('🧹 已清空 AI 审计日志');
+    });
+
+    window.deskAPI?.onLocalControlStatusChanged?.((cfg) => {
+      updateAiStatusIndicators(cfg);
     });
 
     if (window.deskAPI?.onLocalControlExec && window.deskAPI?.sendLocalControlResult) {
@@ -10963,15 +11388,16 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         window.deskAPI.sendLocalControlResult({ reqId, result });
       });
     }
+
+    refreshLcModal();
   }
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1611, 1200));
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1614, 1200));
   } else {
-    setTimeout(wireV1611, 1200);
+    setTimeout(wireV1614, 1200);
   }
 })();
-
 
 /* ============================================================================
  * ⚡ Velo X v0.16.12: 最大并发生图数量即时生效 + 清空等待区

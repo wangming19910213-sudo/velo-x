@@ -2963,7 +2963,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.13)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.14)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3572,7 +3572,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.13 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.14 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -3635,16 +3635,61 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.13: 本地自动化控制接口（127.0.0.1 HTTP API + Token 鉴权）
- * 供 Antigravity / 本地定时脚本读取全员状态、发送消息、下发任务与触发压制
+ * 🤖 Velo X v0.16.14: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
 let localControlConfig = {
   enabled: true,
   port: 17890,
-  token: ''
+  token: '',
+  paused: false,
+  rateLimitPer5Min: 3
+};
+let localControlServerStatus = {
+  listening: false,
+  port: 17890,
+  error: '',
+  startedAt: ''
 };
 const pendingBridgeCommands = new Map();
+const localControlAuditLog = []; // max 100 entries
+const asyncApiJobs = new Map(); // jobId -> { id, status, type, total, done, okCount, failCount, results, createdAt, updatedAt }
+
+function pushAuditEntry(method, pathname, summary, ok, statusCode, error = '') {
+  const entry = {
+    id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+    method,
+    path: pathname,
+    summary: String(summary || '').slice(0, 140),
+    ok: Boolean(ok),
+    statusCode: Number(statusCode || 200),
+    error: String(error || '').slice(0, 160)
+  };
+  localControlAuditLog.unshift(entry);
+  if (localControlAuditLog.length > 100) localControlAuditLog.length = 100;
+}
+
+function notifyLocalControlStatusChanged() {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('localControl:statusChanged', {
+        ...localControlConfig,
+        serverStatus: localControlServerStatus
+      });
+    }
+  } catch (_) {}
+}
+
+function getMcpScriptPath() {
+  const candidate = path.join(__dirname, 'mcp', 'velox-mcp.js');
+  if (candidate.includes('app.asar') && !candidate.includes('app.asar.unpacked')) {
+    const unpacked = candidate.replace('app.asar', 'app.asar.unpacked');
+    if (fs.existsSync(unpacked)) return unpacked;
+  }
+  return candidate;
+}
 
 function ensureLocalControlConfig() {
   try {
@@ -3656,14 +3701,18 @@ function ensureLocalControlConfig() {
       st.localControl = {
         enabled: lc.enabled !== false,
         port: Number(lc.port) || 17890,
-        token
+        token,
+        paused: Boolean(lc.paused),
+        rateLimitPer5Min: Math.max(1, Math.min(30, Number(lc.rateLimitPer5Min) || 3))
       };
       saveState(st);
     }
     localControlConfig = {
       enabled: lc.enabled !== false,
       port: Math.max(1024, Math.min(65535, Number(lc.port) || 17890)),
-      token
+      token,
+      paused: Boolean(lc.paused),
+      rateLimitPer5Min: Math.max(1, Math.min(30, Number(lc.rateLimitPer5Min) || 3))
     };
   } catch (_) {
     if (!localControlConfig.token) {
@@ -3708,6 +3757,13 @@ ipcMain.on('localControl:result', (_event, data = {}) => {
   if (cb) cb(data.result);
 });
 
+ipcMain.on('localControl:jobProgress', (_event, data = {}) => {
+  if (!data || !data.jobId) return;
+  const existing = asyncApiJobs.get(data.jobId);
+  if (!existing) return;
+  Object.assign(existing, data.patch || {}, { updatedAt: new Date().toISOString() });
+});
+
 function readJsonBody(req) {
   return new Promise((resolve) => {
     let raw = '';
@@ -3735,13 +3791,67 @@ function sendJsonRes(res, statusCode, obj) {
   res.end(JSON.stringify(obj, null, 2));
 }
 
+function buildDiskFallbackStatus() {
+  const st = loadState();
+  const groups = st.groups || [];
+  const groupMap = Object.fromEntries(groups.map((g) => [g.id, g.name]));
+  const now = Date.now();
+  const accounts = (st.accounts || []).map((a) => ({
+    id: a.id,
+    name: a.name,
+    groupId: a.groupId,
+    groupName: groupMap[a.groupId] || a.groupId,
+    status: a.status || 'idle',
+    isAwake: false,
+    resting: Boolean(a.resting),
+    hasUnread: Boolean(a.hasUnread),
+    latestMessage: a.latestMessage || '',
+    latestTime: a.latestTime || '',
+    latestDate: a.latestDate || ''
+  }));
+  const pool = (st.chatgptBridge?.pool || []).map((p) => ({
+    id: p.id,
+    name: p.name,
+    category: p.category || '免费号',
+    status: p.cooldownUntil && p.cooldownUntil > now ? 'cooldown' : (p.status || 'available'),
+    cooldownUntil: p.cooldownUntil || 0,
+    usedCount: Number(p.usedCount || 0)
+  }));
+  return {
+    ok: true,
+    source: 'disk_fallback',
+    paused: Boolean(localControlConfig.paused),
+    timestamp: new Date().toISOString(),
+    summary: {
+      totalMembers: accounts.length,
+      unreadCount: accounts.filter((a) => a.hasUnread && !a.resting).length,
+      restingCount: accounts.filter((a) => a.resting).length,
+      poolTotal: pool.length,
+      poolAvailable: pool.filter((p) => p.status === 'available').length
+    },
+    leader: {
+      id: st.leader?.id || 'leader-main',
+      name: st.leader?.name || '组长 Muse',
+      latestMessage: st.leader?.latestMessage || '',
+      latestTime: st.leader?.latestTime || ''
+    },
+    groups,
+    accounts,
+    chatgptPool: pool
+  };
+}
+
 function startLocalControlServer() {
   const cfg = ensureLocalControlConfig();
   if (localControlServer) {
     try { localControlServer.close(); } catch (_) {}
     localControlServer = null;
   }
-  if (!cfg.enabled) return;
+  localControlServerStatus = { listening: false, port: cfg.port, error: '', startedAt: '' };
+  if (!cfg.enabled) {
+    notifyLocalControlStatusChanged();
+    return;
+  }
 
   localControlServer = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') {
@@ -3757,7 +3867,6 @@ function startLocalControlServer() {
     const urlObj = new URL(req.url || '/', `http://127.0.0.1:${cfg.port}`);
     const pathname = urlObj.pathname;
 
-    // 鉴权检查（支持 Header: X-Velo-Token / Authorization: Bearer xxx 或 query ?token=xxx）
     const authHeader = String(req.headers['authorization'] || '');
     const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
     const providedToken = String(
@@ -3765,86 +3874,192 @@ function startLocalControlServer() {
     ).trim();
 
     if (providedToken !== cfg.token) {
+      pushAuditEntry(req.method, pathname, '鉴权失败', false, 401, 'Invalid token');
       return sendJsonRes(res, 401, {
         ok: false,
         error: 'Unauthorized: 缺少或无效的 X-Velo-Token'
       });
     }
 
+    // 暂停 AI 接管保护：拦截所有 POST 写操作，允许 GET 只读查询
+    if (req.method === 'POST' && localControlConfig.paused) {
+      pushAuditEntry(req.method, pathname, '已拦截（AI接管暂停中）', false, 423, 'Paused by user');
+      return sendJsonRes(res, 423, {
+        ok: false,
+        paused: true,
+        error: 'AI 接管已暂停（只读模式），请在 Velo X 顶部或本地接口弹窗中恢复后再执行写操作'
+      });
+    }
+
     try {
+      // ===== GET 只读感知接口 =====
       if (req.method === 'GET' && pathname === '/api/health') {
-        return sendJsonRes(res, 200, { ok: true, service: 'Velo X Local Control', version: '0.16.13', port: cfg.port });
+        return sendJsonRes(res, 200, {
+          ok: true,
+          service: 'Velo X Local Control',
+          version: '0.16.14',
+          port: cfg.port,
+          paused: Boolean(localControlConfig.paused)
+        });
       }
 
       if (req.method === 'GET' && pathname === '/api/status') {
-        const st = loadState();
-        const groups = st.groups || [];
-        const groupMap = Object.fromEntries(groups.map((g) => [g.id, g.name]));
-        const now = Date.now();
-        const accounts = (st.accounts || []).map((a) => ({
-          id: a.id,
-          name: a.name,
-          groupId: a.groupId,
-          groupName: groupMap[a.groupId] || a.groupId,
-          status: a.status || 'idle',
-          resting: Boolean(a.resting),
-          hasUnread: Boolean(a.hasUnread),
-          latestMessage: a.latestMessage || '',
-          latestTime: a.latestTime || '',
-          latestDate: a.latestDate || ''
-        }));
-        const pool = (st.chatgptBridge?.pool || []).map((p) => ({
-          id: p.id,
-          name: p.name,
-          category: p.category || '免费号',
-          status: p.cooldownUntil && p.cooldownUntil > now ? 'cooldown' : (p.status || 'available'),
-          cooldownUntil: p.cooldownUntil || 0,
-          usedCount: Number(p.usedCount || 0)
-        }));
-        return sendJsonRes(res, 200, {
-          ok: true,
-          timestamp: new Date().toISOString(),
-          summary: {
-            totalMembers: accounts.length,
-            unreadCount: accounts.filter((a) => a.hasUnread && !a.resting).length,
-            restingCount: accounts.filter((a) => a.resting).length,
-            poolTotal: pool.length,
-            poolAvailable: pool.filter((p) => p.status === 'available').length
-          },
-          leader: {
-            id: st.leader?.id || 'leader-main',
-            name: st.leader?.name || '组长 Muse',
-            latestMessage: st.leader?.latestMessage || '',
-            latestTime: st.leader?.latestTime || ''
-          },
-          groups,
-          accounts,
-          chatgptPool: pool
-        });
+        const live = await sendRendererBridgeCommand('getLiveStatus', {}, 8000);
+        const data = live && live.ok ? { ...live, paused: Boolean(localControlConfig.paused) } : buildDiskFallbackStatus();
+        pushAuditEntry('GET', pathname, `成员 ${data.summary?.totalMembers || 0} / 未读 ${data.summary?.unreadCount || 0}`, true, 200);
+        return sendJsonRes(res, 200, data);
+      }
+
+      const histMatch = pathname.match(/^\/api\/account\/([^/]+)\/history$/);
+      if (req.method === 'GET' && histMatch) {
+        const target = decodeURIComponent(histMatch[1]);
+        const limit = Math.max(1, Math.min(30, Number(urlObj.searchParams.get('limit')) || 15));
+        const result = await sendRendererBridgeCommand('getAccountHistory', { target, limit }, 10000);
+        pushAuditEntry('GET', pathname, `查看 ${target} 历史 (${limit}条)`, Boolean(result?.ok), result?.ok ? 200 : 404, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 404, result);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/draw/queue') {
+        const result = await sendRendererBridgeCommand('getDrawQueue', {}, 8000);
+        pushAuditEntry('GET', pathname, `运行 ${result?.runningCount || 0} / 排队 ${result?.waitingCount || 0} / 失败 ${result?.failedCount || 0}`, Boolean(result?.ok), 200);
+        return sendJsonRes(res, result?.ok ? 200 : 500, result);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/studio/queue') {
+        const result = await sendRendererBridgeCommand('getStudioQueue', {}, 8000);
+        pushAuditEntry('GET', pathname, '查看压制队列', Boolean(result?.ok), 200);
+        return sendJsonRes(res, result?.ok ? 200 : 500, result);
+      }
+
+      const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)$/);
+      if (req.method === 'GET' && jobMatch) {
+        const jobId = decodeURIComponent(jobMatch[1]);
+        const job = asyncApiJobs.get(jobId);
+        if (!job) return sendJsonRes(res, 404, { ok: false, error: `未找到任务: ${jobId}` });
+        return sendJsonRes(res, 200, { ok: true, job });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/audit') {
+        return sendJsonRes(res, 200, { ok: true, count: localControlAuditLog.length, logs: localControlAuditLog });
+      }
+
+      // ===== POST 执行操作接口 =====
+      if (req.method === 'POST' && pathname === '/api/account/wake') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('wakeAccount', body, 20000);
+        pushAuditEntry('POST', pathname, `唤醒 ${body.target || body.group || '指定账号'}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/account/sync') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('syncAccount', body, 35000);
+        pushAuditEntry('POST', pathname, `同步 ${body.all ? '全部已唤醒' : (body.target || body.group || '')}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/account/mark-read') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('markRead', body, 10000);
+        pushAuditEntry('POST', pathname, `消红点 ${body.all ? '全部' : (body.target || '')}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/account/rest') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('setRest', body, 10000);
+        pushAuditEntry('POST', pathname, `${body.target || ''} -> ${body.resting ? '休息中' : '恢复工作'}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && pathname === '/api/send') {
         const body = await readJsonBody(req);
+        body._rateLimitPer5Min = localControlConfig.rateLimitPer5Min;
+
+        // 群发（group / groupId / targets 数组）自动走异步任务，绝不触发 60 秒超时
+        const isBulk = Boolean(body.group || body.groupId || (Array.isArray(body.targets) && body.targets.length > 1));
+        if (isBulk) {
+          const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          asyncApiJobs.set(jobId, {
+            id: jobId,
+            type: 'bulk_send',
+            status: 'running',
+            total: 0,
+            done: 0,
+            okCount: 0,
+            failCount: 0,
+            results: [],
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          });
+          // 控制最多缓存 50 个历史 job
+          if (asyncApiJobs.size > 50) {
+            const firstKey = asyncApiJobs.keys().next().value;
+            asyncApiJobs.delete(firstKey);
+          }
+          body._jobId = jobId;
+          const startRes = await sendRendererBridgeCommand('send', body, 15000);
+          if (!startRes || !startRes.ok) {
+            asyncApiJobs.delete(jobId);
+            pushAuditEntry('POST', pathname, `群发失败 (${body.group || body.groupId || ''})`, false, 400, startRes?.error);
+            return sendJsonRes(res, 400, startRes || { ok: false, error: '群发启动失败' });
+          }
+          pushAuditEntry('POST', pathname, `异步群发 ${body.group || body.groupId || '多目标'} (${startRes.total || 0}人)`, true, 202);
+          return sendJsonRes(res, 202, { ...startRes, jobId, pollUrl: `/api/jobs/${jobId}` });
+        }
+
         const result = await sendRendererBridgeCommand('send', body, 60000);
-        return sendJsonRes(res, result.ok ? 200 : 400, result);
+        pushAuditEntry('POST', pathname, `发给 ${body.target || body.targetId || ''}: ${String(body.text || '').slice(0, 30)}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error || result?.reason);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && pathname === '/api/broadcast-draw-rule') {
         const body = await readJsonBody(req);
-        const result = await sendRendererBridgeCommand('broadcastDrawRule', body, 60000);
-        return sendJsonRes(res, result.ok ? 200 : 400, result);
+        const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        asyncApiJobs.set(jobId, {
+          id: jobId,
+          type: 'broadcast_draw_rule',
+          status: 'running',
+          total: 0,
+          done: 0,
+          okCount: 0,
+          failCount: 0,
+          results: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        });
+        body._jobId = jobId;
+        const result = await sendRendererBridgeCommand('broadcastDrawRule', body, 15000);
+        pushAuditEntry('POST', pathname, `群发生图规范 (${result?.total || 0}人)`, Boolean(result?.ok), result?.ok ? 202 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 202 : 400, { ...result, jobId, pollUrl: `/api/jobs/${jobId}` });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/draw/enqueue') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('drawEnqueue', body, 15000);
+        pushAuditEntry('POST', pathname, `入队生图 [${body.target || ''}] ${body.filename || ''}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/draw/retry-failed') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('drawRetryFailed', body, 15000);
+        pushAuditEntry('POST', pathname, `重跑失败图 ${body.taskId || '全部'}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && pathname === '/api/pool/action') {
         const body = await readJsonBody(req);
-        const result = await sendRendererBridgeCommand('poolAction', body, 30000);
-        return sendJsonRes(res, result.ok ? 200 : 400, result);
+        const result = await sendRendererBridgeCommand('poolAction', body, 20000);
+        pushAuditEntry('POST', pathname, `号池操作 ${body.action || 'reset_expired'}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && pathname === '/api/studio/render') {
         const body = await readJsonBody(req);
         const result = await sendRendererBridgeCommand('studioRender', body, 30000);
-        return sendJsonRes(res, result.ok ? 200 : 400, result);
+        pushAuditEntry('POST', pathname, `压制任务 ${body.preset || '默认'}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
       }
 
       return sendJsonRes(res, 404, {
@@ -3853,25 +4068,60 @@ function startLocalControlServer() {
         endpoints: [
           'GET  /api/health',
           'GET  /api/status',
+          'GET  /api/account/:name/history',
+          'GET  /api/draw/queue',
+          'GET  /api/studio/queue',
+          'GET  /api/jobs/:jobId',
+          'GET  /api/audit',
+          'POST /api/account/wake',
+          'POST /api/account/sync',
+          'POST /api/account/mark-read',
+          'POST /api/account/rest',
           'POST /api/send',
           'POST /api/broadcast-draw-rule',
+          'POST /api/draw/enqueue',
+          'POST /api/draw/retry-failed',
           'POST /api/pool/action',
           'POST /api/studio/render'
         ]
       });
     } catch (err) {
+      pushAuditEntry(req.method, pathname, '内部异常', false, 500, err.message || String(err));
       return sendJsonRes(res, 500, { ok: false, error: err.message || String(err) });
     }
   });
 
-  localControlServer.on('error', (err) => {
-    console.warn('[Velo X LocalControl] Server error:', err.message);
+  localControlServer.on('listening', () => {
+    localControlServerStatus = {
+      listening: true,
+      port: cfg.port,
+      error: '',
+      startedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    };
+    notifyLocalControlStatusChanged();
   });
+
+  localControlServer.on('error', (err) => {
+    localControlServerStatus = {
+      listening: false,
+      port: cfg.port,
+      error: err.code === 'EADDRINUSE' ? `端口 ${cfg.port} 已被占用，请在设置中更换端口` : (err.message || String(err)),
+      startedAt: ''
+    };
+    console.warn('[Velo X LocalControl] Server error:', localControlServerStatus.error);
+    notifyLocalControlStatusChanged();
+  });
+
   localControlServer.listen(cfg.port, '127.0.0.1');
 }
 
 ipcMain.handle('localControl:getConfig', () => {
-  return { ok: true, ...ensureLocalControlConfig() };
+  return {
+    ok: true,
+    ...ensureLocalControlConfig(),
+    serverStatus: localControlServerStatus,
+    mcpScriptPath: getMcpScriptPath()
+  };
 });
 
 ipcMain.handle('localControl:updateConfig', (_event, payload = {}) => {
@@ -3879,11 +4129,43 @@ ipcMain.handle('localControl:updateConfig', (_event, payload = {}) => {
   const cur = ensureLocalControlConfig();
   const nextEnabled = payload.enabled !== undefined ? Boolean(payload.enabled) : cur.enabled;
   const nextPort = payload.port ? Math.max(1024, Math.min(65535, Number(payload.port) || 17890)) : cur.port;
+  const nextPaused = payload.paused !== undefined ? Boolean(payload.paused) : cur.paused;
+  const nextRate = payload.rateLimitPer5Min
+    ? Math.max(1, Math.min(30, Number(payload.rateLimitPer5Min) || 3))
+    : cur.rateLimitPer5Min;
   const nextToken = payload.regenerateToken ? ('vx_' + cryptoRandomHex(16)) : cur.token;
-  st.localControl = { enabled: nextEnabled, port: nextPort, token: nextToken };
+  const needRestart = nextEnabled !== cur.enabled || nextPort !== cur.port || nextToken !== cur.token;
+
+  st.localControl = {
+    enabled: nextEnabled,
+    port: nextPort,
+    token: nextToken,
+    paused: nextPaused,
+    rateLimitPer5Min: nextRate
+  };
   saveState(st);
-  startLocalControlServer();
-  return { ok: true, ...st.localControl };
+  localControlConfig = { ...st.localControl };
+
+  if (needRestart) {
+    startLocalControlServer();
+  } else {
+    notifyLocalControlStatusChanged();
+  }
+  return {
+    ok: true,
+    ...localControlConfig,
+    serverStatus: localControlServerStatus,
+    mcpScriptPath: getMcpScriptPath()
+  };
+});
+
+ipcMain.handle('localControl:getAudit', () => {
+  return { ok: true, logs: localControlAuditLog };
+});
+
+ipcMain.handle('localControl:clearAudit', () => {
+  localControlAuditLog.length = 0;
+  return { ok: true };
 });
 
 app.whenReady().then(() => {
