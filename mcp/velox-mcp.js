@@ -17,20 +17,23 @@ function autoDetectConfig() {
   if (!token) {
     const candidates = [];
     if (process.platform === 'darwin') {
-      candidates.push(path.join(os.homedir(), 'Library', 'Application Support', 'Velo X', 'workspace-state.json'));
+      const base = path.join(os.homedir(), 'Library', 'Application Support', 'Velo X');
+      candidates.push(path.join(base, 'local-control.json'), path.join(base, 'workspace-state.json'));
     } else if (process.platform === 'win32') {
-      const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-      candidates.push(path.join(appData, 'Velo X', 'workspace-state.json'));
+      const base = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Velo X');
+      candidates.push(path.join(base, 'local-control.json'), path.join(base, 'workspace-state.json'));
     } else {
-      candidates.push(path.join(os.homedir(), '.config', 'Velo X', 'workspace-state.json'));
+      const base = path.join(os.homedir(), '.config', 'Velo X');
+      candidates.push(path.join(base, 'local-control.json'), path.join(base, 'workspace-state.json'));
     }
     for (const file of candidates) {
       try {
         if (fs.existsSync(file)) {
           const st = JSON.parse(fs.readFileSync(file, 'utf8'));
-          if (st?.localControl?.token) {
-            token = String(st.localControl.token).trim();
-            if (st.localControl.port) port = Number(st.localControl.port) || port;
+          const lc = st?.token ? st : st?.localControl;
+          if (lc?.token) {
+            token = String(lc.token).trim();
+            if (lc.port) port = Number(lc.port) || port;
             break;
           }
         }
@@ -303,7 +306,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'velox-mcp', version: '0.16.17' }
+          serverInfo: { name: 'velox-mcp', version: '0.16.19' }
         }
       });
     }

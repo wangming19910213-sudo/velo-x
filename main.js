@@ -957,6 +957,9 @@ function createWindow() {
 
 ipcMain.handle('state:get', () => loadState());
 ipcMain.handle('state:save', (_event, nextState) => {
+  if (nextState && typeof nextState === 'object' && localControlConfig && localControlConfig.token) {
+    nextState.localControl = { ...localControlConfig };
+  }
   saveState(nextState);
   return { ok: true };
 });
@@ -2963,7 +2966,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.17)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.19)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3572,7 +3575,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.17 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.19 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -3635,7 +3638,7 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.17: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 🤖 Velo X v0.16.19: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
  * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
@@ -3691,21 +3694,39 @@ function getMcpScriptPath() {
   return candidate;
 }
 
+function getLocalControlConfigFile() {
+  return path.join(app.getPath('userData'), 'local-control.json');
+}
+
+function writeLocalControlConfigFile(cfgObj) {
+  try {
+    fs.writeFileSync(getLocalControlConfigFile(), JSON.stringify(cfgObj, null, 2), 'utf8');
+  } catch (_) {}
+}
+
 function ensureLocalControlConfig() {
   try {
-    const st = loadState();
-    const lc = st?.localControl || {};
+    // 1. 若内存中已有有效 Token，直接复用，绝不重复随机生成
+    if (localControlConfig && localControlConfig.token) {
+      return localControlConfig;
+    }
+    // 2. 优先从独立配置文件 local-control.json 读取（不受前端 workspace-state.json 覆盖影响）
+    let lc = null;
+    const lcFile = getLocalControlConfigFile();
+    if (fs.existsSync(lcFile)) {
+      try {
+        lc = JSON.parse(fs.readFileSync(lcFile, 'utf8'));
+      } catch (_) {}
+    }
+    // 3. 兼容旧版 workspace-state.json
+    if (!lc || !lc.token) {
+      const st = loadState();
+      if (st?.localControl?.token) lc = st.localControl;
+    }
+    lc = lc || {};
     let token = String(lc.token || '').trim();
     if (!token) {
       token = 'vx_' + cryptoRandomHex(16);
-      st.localControl = {
-        enabled: lc.enabled !== false,
-        port: Number(lc.port) || 17890,
-        token,
-        paused: Boolean(lc.paused),
-        rateLimitPer5Min: Math.max(1, Math.min(30, Number(lc.rateLimitPer5Min) || 3))
-      };
-      saveState(st);
     }
     localControlConfig = {
       enabled: lc.enabled !== false,
@@ -3714,6 +3735,7 @@ function ensureLocalControlConfig() {
       paused: Boolean(lc.paused),
       rateLimitPer5Min: Math.max(1, Math.min(30, Number(lc.rateLimitPer5Min) || 3))
     };
+    writeLocalControlConfigFile(localControlConfig);
   } catch (_) {
     if (!localControlConfig.token) {
       localControlConfig.token = 'vx_' + cryptoRandomHex(16);
@@ -3873,7 +3895,7 @@ function startLocalControlServer() {
       req.headers['x-velo-token'] || bearer || urlObj.searchParams.get('token') || ''
     ).trim();
 
-    if (providedToken !== cfg.token) {
+    if (providedToken !== localControlConfig.token) {
       pushAuditEntry(req.method, pathname, '鉴权失败', false, 401, 'Invalid token');
       return sendJsonRes(res, 401, {
         ok: false,
@@ -3897,7 +3919,7 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           service: 'Velo X Local Control',
-          version: '0.16.17',
+          version: '0.16.19',
           port: cfg.port,
           paused: Boolean(localControlConfig.paused)
         });
@@ -4143,8 +4165,9 @@ ipcMain.handle('localControl:updateConfig', (_event, payload = {}) => {
     paused: nextPaused,
     rateLimitPer5Min: nextRate
   };
-  saveState(st);
   localControlConfig = { ...st.localControl };
+  writeLocalControlConfigFile(localControlConfig);
+  saveState(st);
 
   if (needRestart) {
     startLocalControlServer();
@@ -4170,4 +4193,72 @@ ipcMain.handle('localControl:clearAudit', () => {
 
 app.whenReady().then(() => {
   setTimeout(startLocalControlServer, 800);
+});
+
+/* ============================================================================
+ * 🖼️ Velo X v0.16.19: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
+ * ============================================================================ */
+ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
+  try {
+    const items = Array.isArray(payload.items) ? payload.items.slice(0, 4) : [];
+    const partitionName = String(payload.partitionName || '').trim();
+    const ses = partitionName ? session.fromPartition(partitionName) : session.defaultSession;
+    const results = [];
+
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i] || {};
+      try {
+        let mimeType = 'image/png';
+        let buf = null;
+
+        if (it.dataUrl && typeof it.dataUrl === 'string' && it.dataUrl.startsWith('data:image/')) {
+          const m = it.dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+          if (m) {
+            mimeType = m[1];
+            buf = Buffer.from(m[2], 'base64');
+          }
+        } else if (it.url && /^https?:\/\//i.test(it.url)) {
+          const u = new URL(it.url);
+          const h = u.hostname.toLowerCase();
+          if (
+            h === 'localhost' || h === '::1' ||
+            /^127\./.test(h) || /^10\./.test(h) ||
+            /^192\.168\./.test(h) || /^169\.254\./.test(h) ||
+            /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+          ) {
+            continue;
+          }
+          const resp = await ses.fetch(it.url, {
+            headers: {
+              Referer: 'https://muse.ai/',
+              Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+            }
+          });
+          if (!resp.ok) continue;
+          const ct = String(resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+          if (ct.startsWith('image/')) mimeType = ct;
+          const arrBuf = await resp.arrayBuffer();
+          buf = Buffer.from(arrBuf);
+        }
+
+        if (!buf || buf.length < 500 || buf.length > 20 * 1024 * 1024) continue;
+        const ext = mimeType.includes('jpeg') || mimeType.includes('jpg')
+          ? 'jpg'
+          : mimeType.includes('webp')
+            ? 'webp'
+            : 'png';
+        const b64 = buf.toString('base64');
+        results.push({
+          name: `ref_${Date.now()}_${i + 1}.${ext}`,
+          mimeType,
+          dataUrl: `data:${mimeType};base64,${b64}`,
+          bytes: buf.length
+        });
+      } catch (_) {}
+    }
+
+    return { ok: true, images: results };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err), images: [] };
+  }
 });

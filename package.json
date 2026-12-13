@@ -1,6 +1,6 @@
 {
   "name": "velo-x",
-  "version": "0.16.17",
+  "version": "0.16.19",
   "description": "Velo X 桌面端（Windows & macOS 自动打包）",
   "main": "main.js",
   "scripts": {

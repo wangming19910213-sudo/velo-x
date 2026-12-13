@@ -1986,6 +1986,52 @@ function scrapeMuseLatestMessageInPage() {
         .join('\n');
     };
 
+    // 🖼️ 提取气泡或聊天流中的有效参考图片（排除头像/图标/表情，支持 blob: 转 dataUrl）
+    const extractValidImagesFromRoot = (root) => {
+      if (!root) return [];
+      const imgs = Array.from(root.querySelectorAll('img'));
+      const out = [];
+      const seen = new Set();
+      for (const img of imgs) {
+        if (isInsideToolbarOrInput(img)) continue;
+        const rect = img.getBoundingClientRect();
+        if (rect.width < 64 || rect.height < 64) continue;
+        const cls = String(img.className || '').toLowerCase();
+        const alt = String(img.getAttribute('alt') || '').toLowerCase();
+        if (cls.includes('avatar') || alt.includes('avatar') || alt.includes('头像') || cls.includes('emoji')) continue;
+        const src = img.currentSrc || img.src || '';
+        if (!src || seen.has(src)) continue;
+        seen.add(src);
+        let dataUrl = '';
+        if (src.startsWith('data:image/')) {
+          dataUrl = src;
+        } else if (src.startsWith('blob:')) {
+          try {
+            const c = document.createElement('canvas');
+            c.width = img.naturalWidth || Math.round(rect.width);
+            c.height = img.naturalHeight || Math.round(rect.height);
+            if (c.width > 0 && c.height > 0) {
+              c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+              dataUrl = c.toDataURL('image/png');
+            }
+          } catch (_) {}
+        }
+        out.push({
+          url: src.startsWith('http') ? src : '',
+          dataUrl,
+          bottom: Math.round(rect.bottom),
+          left: Math.round(rect.left)
+        });
+      }
+      return out;
+    };
+
+    const collectPageChatImages = () => {
+      const all = extractValidImagesFromRoot(document.body);
+      all.sort((a, b) => a.bottom - b.bottom);
+      return all.slice(-8);
+    };
+
     const selectors = [
       '[data-message-id]',
       '[class*="message"]',
@@ -2007,7 +2053,8 @@ function scrapeMuseLatestMessageInPage() {
       const txt = extractCleanText(el);
       if (isNoise(txt)) continue;
       const timeStr = extractBubbleTime(el);
-      validNodes.push({ el, txt, time: timeStr, bottom: rect.bottom, top: rect.top, area: rect.width * rect.height });
+      const imgs = extractValidImagesFromRoot(el);
+      validNodes.push({ el, txt, time: timeStr, images: imgs, bottom: rect.bottom, top: rect.top, area: rect.width * rect.height });
     }
 
     const leafBubbles = validNodes.filter((item) => {
@@ -2026,22 +2073,26 @@ function scrapeMuseLatestMessageInPage() {
       const uniqueFull = [];
       for (const item of leafBubbles) {
         if (uniqueFull.length === 0) {
-          uniqueFull.push({ text: item.txt, time: item.time });
+          uniqueFull.push({ text: item.txt, time: item.time, images: item.images || [], bottom: item.bottom });
         } else {
           const prev = uniqueFull[uniqueFull.length - 1];
           if (item.txt.includes(prev.text.slice(0, 40))) {
-            uniqueFull[uniqueFull.length - 1] = { text: item.txt, time: item.time || prev.time };
+            const mergedImgs = (item.images && item.images.length) ? item.images : (prev.images || []);
+            uniqueFull[uniqueFull.length - 1] = { text: item.txt, time: item.time || prev.time, images: mergedImgs, bottom: Math.max(prev.bottom || 0, item.bottom || 0) };
           } else if (!prev.text.includes(item.txt.slice(0, 40))) {
-            uniqueFull.push({ text: item.txt, time: item.time });
-          } else if (!prev.time && item.time) {
-            prev.time = item.time;
+            uniqueFull.push({ text: item.txt, time: item.time, images: item.images || [], bottom: item.bottom });
+          } else {
+            if (!prev.time && item.time) prev.time = item.time;
+            if ((!prev.images || prev.images.length === 0) && item.images && item.images.length) prev.images = item.images;
           }
         }
       }
       const latestItem = uniqueFull[uniqueFull.length - 1];
       const recentFull5 = uniqueFull.slice(-5).map((it) => ({
         text: it.text,
-        time: it.time || ''
+        time: it.time || '',
+        images: Array.isArray(it.images) ? it.images : [],
+        bottom: Number(it.bottom || 0)
       }));
       const recent5 = recentFull5.map((it) => ({
         text: it.text.length > 600 ? it.text.slice(0, 600) + '…' : it.text,
@@ -2054,7 +2105,8 @@ function scrapeMuseLatestMessageInPage() {
         messageTime: latestItem.time || '',
         fullMessage: latestItem.text,
         recent: recent5,
-        recentFull: recentFull5
+        recentFull: recentFull5,
+        chatImages: collectPageChatImages()
       };
     }
 
@@ -2086,7 +2138,9 @@ function scrapeMuseLatestMessageInPage() {
       const latestItem = uniqueFull[uniqueFull.length - 1];
       const recentFull5 = uniqueFull.slice(-5).map((it) => ({
         text: it.text,
-        time: it.time || ''
+        time: it.time || '',
+        images: Array.isArray(it.images) ? it.images : [],
+        bottom: Number(it.bottom || 0)
       }));
       const recent5 = recentFull5.map((it) => ({
         text: it.text.length > 600 ? it.text.slice(0, 600) + '…' : it.text,
@@ -2099,7 +2153,8 @@ function scrapeMuseLatestMessageInPage() {
         messageTime: latestItem.time || '',
         fullMessage: latestItem.text,
         recent: recent5,
-        recentFull: recentFull5
+        recentFull: recentFull5,
+        chatImages: collectPageChatImages()
       };
     }
 
@@ -2471,21 +2526,64 @@ async function captureLatestForAccount(account, silent = true) {
           const fullMsg = extracted.fullMessage || extracted.message;
           await evaluateReportLeaderForAccount(account, fullMsg);
           await evaluateAutoFollowUp(account, fullMsg);
-          // 扫描最近多条完整未截断气泡（防止长提示词被 600 字截断导致丢文件名，也防止连发漏单）
+          // 扫描最近多条完整未截断气泡（防止长提示词被 600 字截断导致丢文件名，并自动关联组员聊天框发出的垫图）
           const sourceRecent = Array.isArray(extracted.recentFull) && extracted.recentFull.length > 0
             ? extracted.recentFull
-            : extracted.recent;
-          const recentTexts = Array.isArray(sourceRecent)
-            ? sourceRecent.map((r) => String(r?.text || '').trim()).filter(Boolean)
-            : [];
-          if (fullMsg && !recentTexts.some((t) => t === fullMsg || fullMsg.startsWith(t.replace(/…$/, '')))) {
-            recentTexts.push(fullMsg);
+            : (Array.isArray(extracted.recent) ? extracted.recent : []);
+          const pageChatImages = Array.isArray(extracted.chatImages) ? extracted.chatImages : [];
+
+          const recentEntries = sourceRecent
+            .map((r) => ({
+              text: String(r?.text || '').trim(),
+              images: Array.isArray(r?.images) ? r.images : [],
+              bottom: Number(r?.bottom || 0)
+            }))
+            .filter((r) => r.text);
+
+          if (fullMsg && !recentEntries.some((r) => r.text === fullMsg || fullMsg.startsWith(r.text.replace(/…$/, '')))) {
+            recentEntries.push({ text: fullMsg, images: [], bottom: Number.MAX_SAFE_INTEGER });
           }
-          for (const msgItem of recentTexts) {
+
+          const pickRefImagesForEntry = (idx) => {
+            if (state?.chatgptBridge?.autoRefImageFromChat === false) return [];
+            const cur = recentEntries[idx];
+            if (!cur) return [];
+            // 1) 若当前气泡本身自带图片，直接取当前气泡图片
+            if (cur.images && cur.images.length > 0) return cur.images.slice(-4);
+
+            // 2) 若组员先发了纯图片气泡、紧接着发 [生图]/[Flow] 文本气泡，按页面垂直位置抓取紧邻上方的图片
+            const prevEntry = idx > 0 ? recentEntries[idx - 1] : null;
+            const prevBottom = prevEntry && prevEntry.bottom > 0 ? prevEntry.bottom : 0;
+            const curBottom = cur.bottom > 0 && cur.bottom < Number.MAX_SAFE_INTEGER ? cur.bottom : Infinity;
+
+            // 先看上一条气泡是否自带图片且不是系统回执/旧生图指令
+            if (prevEntry && prevEntry.images && prevEntry.images.length > 0) {
+              const pTxt = prevEntry.text || '';
+              const isOwnReply = pTxt.startsWith('我：') || pTxt.startsWith('图片已生成') || pTxt.includes('已同步到云端');
+              if (!isOwnReply) return prevEntry.images.slice(-4);
+            }
+
+            // 再从全局聊天图流中找位于「上一条消息下方 ～ 当前消息上方/内部」的独立图片气泡
+            if (pageChatImages.length > 0) {
+              const between = pageChatImages.filter((im) => {
+                const b = Number(im.bottom || 0);
+                if (b <= 0) return false;
+                if (curBottom !== Infinity && b > curBottom + 20) return false;
+                if (prevBottom > 0 && b < prevBottom - 10) return false;
+                return true;
+              });
+              if (between.length > 0) return between.slice(-4);
+            }
+            return [];
+          };
+
+          for (let ri = 0; ri < recentEntries.length; ri += 1) {
+            const msgItem = recentEntries[ri].text;
             if (msgItem.startsWith('我：') || msgItem.startsWith('你：')) continue;
-            await evaluateChatGptBridgeForAccount(account, msgItem);
+            const refImgs = pickRefImagesForEntry(ri);
+            await evaluateChatGptBridgeForAccount(account, msgItem, refImgs);
+            await evaluateFlowBridgeForAccount(account, msgItem, refImgs);
           }
-          await evaluateFlowBridgeForAccount(account, fullMsg);
           await evaluateVideoKitBridgeForAccount(account, fullMsg);
         }
         if (state.settings.autoSortByLatest && currentView === 'commander') {
@@ -6070,7 +6168,7 @@ function pickAvailablePoolAccount(excludeIds = new Set()) {
 }
 
 // Step 1：在 ChatGPT 页面内填词并发送，立即返回已有图片列表
-async function sendChatGptPromptInPage(promptText) {
+async function sendChatGptPromptInPage(promptText, refImages = []) {
   try {
     const bodyText = (document.body && document.body.innerText) || '';
     const lowerBody = bodyText.toLowerCase();
@@ -6107,6 +6205,68 @@ async function sendChatGptPromptInPage(promptText) {
     const beforeSrcs = Array.from(document.querySelectorAll('img'))
       .map((img) => img.currentSrc || img.src || '')
       .filter(Boolean);
+
+    // 🖼️ 若携带聊天框参考垫图，先静默注入到 ChatGPT 上传框（支持 <input type="file"> 与剪贴板 Paste 双通道）
+    if (Array.isArray(refImages) && refImages.length > 0) {
+      const buildFiles = () => {
+        const dt = new DataTransfer();
+        for (let i = 0; i < refImages.length; i += 1) {
+          const item = refImages[i];
+          if (!item || !item.dataUrl || !item.dataUrl.includes(',')) continue;
+          const b64 = item.dataUrl.split(',')[1];
+          const bin = atob(b64);
+          const arr = new Uint8Array(bin.length);
+          for (let k = 0; k < bin.length; k += 1) arr[k] = bin.charCodeAt(k);
+          const f = new File([arr], item.name || `ref_${i + 1}.png`, { type: item.mimeType || 'image/png' });
+          dt.items.add(f);
+        }
+        return dt;
+      };
+
+      const countAttachments = () =>
+        document.querySelectorAll(
+          'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"], img[alt*="Uploaded"], [data-testid*="attachment"]'
+        ).length;
+
+      const beforeAtt = countAttachments();
+      const dt = buildFiles();
+      if (dt.files.length > 0) {
+        let attached = false;
+        const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+        const imgInput = fileInputs.find((inp) => !inp.accept || inp.accept.includes('image') || inp.accept === '*') || fileInputs[0];
+        if (imgInput) {
+          try {
+            imgInput.files = dt.files;
+            imgInput.dispatchEvent(new Event('input', { bubbles: true }));
+            imgInput.dispatchEvent(new Event('change', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 1500));
+            if (countAttachments() > beforeAtt) attached = true;
+          } catch (_) {}
+        }
+
+        if (!attached) {
+          try {
+            inputEl.focus();
+            const dt2 = buildFiles();
+            const pasteEvt = new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              clipboardData: dt2
+            });
+            inputEl.dispatchEvent(pasteEvt);
+            await new Promise((r) => setTimeout(r, 1800));
+          } catch (_) {}
+        }
+
+        // 等待参考图上传完成（确保缩略图就绪、发送按钮解除上传禁用态）
+        for (let w = 0; w < 18; w += 1) {
+          const uploadingSpinner = document.querySelector('[role="progressbar"], .animate-spin');
+          const sendBtnCheck = document.querySelector('button[data-testid="send-button"]');
+          if (w >= 2 && !uploadingSpinner && (!sendBtnCheck || !sendBtnCheck.disabled)) break;
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+    }
 
     inputEl.scrollIntoView({ block: 'center' });
     inputEl.focus();
@@ -6228,6 +6388,27 @@ async function openFreshChatOnEntry(entry) {
   });
 }
 
+
+async function resolveBridgeRefImagesForAccount(account, rawRefImages = []) {
+  if (!Array.isArray(rawRefImages) || rawRefImages.length === 0) return [];
+  const validItems = rawRefImages
+    .filter((it) => it && (it.dataUrl || it.url))
+    .slice(0, 4);
+  if (validItems.length === 0) return [];
+  if (!window.deskAPI?.fetchBridgeRefImages) return [];
+  try {
+    const musePartition = typeof getPartitionForAccount === 'function' ? getPartitionForAccount(account.id) : '';
+    const res = await window.deskAPI.fetchBridgeRefImages({
+      items: validItems,
+      partitionName: musePartition
+    });
+    if (res && res.ok && Array.isArray(res.images)) {
+      return res.images;
+    }
+  } catch (_) {}
+  return [];
+}
+
 async function executeChatGptImageBridge(account, promptText, filename, excludedPoolIds = new Set(), options = {}) {
   const managedByQueue = Boolean(options?.managedByQueue);
   const cfg = state.chatgptBridge || {};
@@ -6317,7 +6498,18 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
       }
     }
 
-    const sendCode = `(${sendChatGptPromptInPage.toString()})(${JSON.stringify(finalPrompt)})`;
+    const rawRefs = Array.isArray(options?.refImages) ? options.refImages : [];
+    let resolvedRefs = [];
+    if (rawRefs.length > 0) {
+      appendBridgeLog(`🖼️ [${runnerLabel}] 检测到 ${rawRefs.length} 张聊天框垫图，正在提取并上传至 ChatGPT...`);
+      resolvedRefs = await resolveBridgeRefImagesForAccount(account, rawRefs);
+      if (resolvedRefs.length > 0) {
+        appendBridgeLog(`📎 [${runnerLabel}] 已就绪 ${resolvedRefs.length} 张参考垫图，即将带图生成`);
+      } else {
+        appendBridgeLog(`⚠️ [${runnerLabel}] 垫图下载失败，将自动降级为纯提示词生图`);
+      }
+    }
+    const sendCode = `(${sendChatGptPromptInPage.toString()})(${JSON.stringify(finalPrompt)}, ${JSON.stringify(resolvedRefs)})`;
     const sendRes = await entry.el.executeJavaScript(sendCode, true);
     if (!sendRes || !sendRes.ok) {
       const errMsg = sendRes?.reason || '发送提示词失败';
@@ -6565,6 +6757,7 @@ function serializeDrawJob(job) {
     filename: job.filename || '',
     retries: Number(job.retries || 0),
     excludedPoolIds: Array.isArray(job.excludedPoolIds) ? job.excludedPoolIds : [],
+    refImages: Array.isArray(job.refImages) ? job.refImages.map((r) => ({ url: r.url || '', dataUrl: r.dataUrl || '' })) : [],
     createdAt: job.createdAt || Date.now()
   };
 }
@@ -6689,6 +6882,7 @@ function retrySingleFailedDrawTask(taskId) {
     accountName: ft.accountName,
     promptText: ft.promptText,
     filename: ft.filename,
+    refImages: ft.refImages || [],
     retries: 0,
     excludedPoolIds: [],
     createdAt: Date.now()
@@ -6713,6 +6907,7 @@ function retryAllFailedDrawTasks() {
       accountName: ft.accountName,
       promptText: ft.promptText,
       filename: ft.filename,
+      refImages: ft.refImages || [],
       retries: 0,
       excludedPoolIds: [],
       createdAt: Date.now()
@@ -6764,6 +6959,7 @@ function pumpGlobalDrawQueue() {
           accountName: accObj.name,
           promptText: stuckJob.promptText,
           filename: stuckJob.filename,
+          refImages: stuckJob.refImages || [],
           reason: errMsg,
           failedAt: getNowTimeStr()
         });
@@ -6790,7 +6986,8 @@ function pumpGlobalDrawQueue() {
       try {
         const exclSet = new Set(job.excludedPoolIds || []);
         const res = await executeChatGptImageBridge(accObj, job.promptText, job.filename, exclSet, {
-          managedByQueue: true
+          managedByQueue: true,
+          refImages: job.refImages || []
         });
         runningDrawJobs.delete(job.id);
 
@@ -6824,6 +7021,7 @@ function pumpGlobalDrawQueue() {
               accountName: accObj.name,
               promptText: job.promptText,
               filename: job.filename,
+              refImages: job.refImages || [],
               reason,
               failedAt: getNowTimeStr()
             });
@@ -6849,21 +7047,24 @@ function pumpGlobalDrawQueue() {
   renderGlobalDrawQueueUI();
 }
 
-function enqueueGlobalDrawTask(account, promptText, filename) {
+function enqueueGlobalDrawTask(account, promptText, filename, refImages = []) {
   const maxC = getMaxDrawConcurrency();
+  const cleanRefs = Array.isArray(refImages) ? refImages.slice(0, 4) : [];
   globalDrawQueue.push({
     id: `dq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     accountId: account.id,
     accountName: account.name,
     promptText,
     filename,
+    refImages: cleanRefs,
     retries: 0,
     excludedPoolIds: [],
     createdAt: Date.now()
   });
   persistDrawQueues();
+  const refTag = cleanRefs.length > 0 ? ` [含${cleanRefs.length}张垫图]` : '';
   appendBridgeLog(
-    `📥 [${account.name}] 任务已进入等待区（当前运行 ${activeDrawWorkers}/${maxC}，排队第 ${globalDrawQueue.length} 位）：${filename}`
+    `📥 [${account.name}] 任务已进入等待区（当前运行 ${activeDrawWorkers}/${maxC}，排队第 ${globalDrawQueue.length} 位）：${filename}${refTag}`
   );
   scheduleDrawQueuePump(150);
 }
@@ -6913,7 +7114,7 @@ function parseAllDrawCommandsFromMessage(incomingMsg, tag, accountName) {
   return tasks;
 }
 
-async function evaluateChatGptBridgeForAccount(account, incomingMsg) {
+async function evaluateChatGptBridgeForAccount(account, incomingMsg, refImages = []) {
   const cfg = state?.chatgptBridge;
   if (!cfg || !cfg.enabled || !incomingMsg) return;
   const tag = (cfg.triggerTag || '[生图]').trim();
@@ -6922,13 +7123,14 @@ async function evaluateChatGptBridgeForAccount(account, incomingMsg) {
   const tasks = parseAllDrawCommandsFromMessage(incomingMsg, tag, account.name);
   if (tasks.length === 0) return;
 
+  const cleanRefs = Array.isArray(refImages) ? refImages.slice(0, 4) : [];
   let enqueuedCount = 0;
   for (const t of tasks) {
     const dedupeKey = `${account.id}:${t.filename}:${t.promptText.slice(0, 40)}`;
     if (processedBridgeKeys.has(dedupeKey)) continue;
     processedBridgeKeys.add(dedupeKey);
 
-    enqueueGlobalDrawTask(account, t.promptText, t.filename);
+    enqueueGlobalDrawTask(account, t.promptText, t.filename, cleanRefs);
     enqueuedCount += 1;
   }
 
@@ -6952,6 +7154,8 @@ openBridgeBtn.addEventListener('click', () => {
   bridgeAutoSubfolderToggle.checked = Boolean(cfg.autoSubfolderByDateGroup);
   bridgeSoundAlertToggle.checked = state.settings?.soundAlerts !== false;
   bridgeAutoPrefixToggle.checked = cfg.autoPrefixPrompt !== false;
+  const refToggleEl = document.getElementById('bridgeAutoRefImageToggle');
+  if (refToggleEl) refToggleEl.checked = cfg.autoRefImageFromChat !== false;
   bridgeAutoReplyToggle.checked = cfg.autoReplyMuse !== false;
   bridgeUseSharedPoolToggle.checked = Boolean(cfg.useSharedPool);
   bridgeReplyTemplateInput.value =
@@ -7006,6 +7210,7 @@ bridgeSaveBtn.addEventListener('click', async () => {
     newChatEveryN: newChatVal,
     autoSubfolderByDateGroup: bridgeAutoSubfolderToggle.checked,
     autoPrefixPrompt: bridgeAutoPrefixToggle.checked,
+    autoRefImageFromChat: document.getElementById('bridgeAutoRefImageToggle') ? document.getElementById('bridgeAutoRefImageToggle').checked : true,
     useSharedPool: bridgeUseSharedPoolToggle.checked,
     pool: Array.isArray(state.chatgptBridge?.pool) ? state.chatgptBridge.pool : [],
     triggerTag: bridgeTriggerTagInput.value.trim() || '[生图]',
@@ -7408,7 +7613,7 @@ flowSelectFolderBtn.addEventListener('click', async () => {
 });
 
 // 页面内脚本：在 Google Flow 页面输入提示词并点击生成
-async function sendFlowPromptInPage(promptText) {
+async function sendFlowPromptInPage(promptText, refImages = []) {
   try {
     const bodyText = (document.body && document.body.innerText) || '';
     const lowerBody = bodyText.toLowerCase();
@@ -7453,6 +7658,61 @@ async function sendFlowPromptInPage(promptText) {
     const inputEl = inputs[0];
     inputEl.scrollIntoView({ block: 'center' });
     inputEl.focus();
+
+    // 🖼️ 若携带聊天框参考垫图，静默注入到 Google Flow 上传框 / 粘贴槽位
+    if (Array.isArray(refImages) && refImages.length > 0) {
+      const buildFlowDt = () => {
+        const dt = new DataTransfer();
+        for (let i = 0; i < refImages.length; i += 1) {
+          const item = refImages[i];
+          if (!item || !item.dataUrl || !item.dataUrl.includes(',')) continue;
+          const b64 = item.dataUrl.split(',')[1];
+          const bin = atob(b64);
+          const arr = new Uint8Array(bin.length);
+          for (let k = 0; k < bin.length; k += 1) arr[k] = bin.charCodeAt(k);
+          const f = new File([arr], item.name || `ref_${i + 1}.png`, { type: item.mimeType || 'image/png' });
+          dt.items.add(f);
+        }
+        return dt;
+      };
+
+      const dt = buildFlowDt();
+      if (dt.files.length > 0) {
+        let fileInput = Array.from(document.querySelectorAll('input[type="file"]')).find(
+          (inp) => !inp.accept || inp.accept.includes('image') || inp.accept === '*'
+        ) || document.querySelector('input[type="file"]');
+
+        // 若页面尚未挂载 file input，尝试点开 Flow 的加号/上传/参考图按钮触发挂载
+        if (!fileInput) {
+          const uploadBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+            const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+            return /upload|add image|add frame|ingredient|reference|参考|上传|添加图片|首帧/.test(t);
+          });
+          if (uploadBtn) {
+            try { uploadBtn.click(); } catch (_) {}
+            await new Promise((r) => setTimeout(r, 800));
+            fileInput = document.querySelector('input[type="file"]');
+          }
+        }
+
+        if (fileInput) {
+          try {
+            fileInput.files = dt.files;
+            fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+            fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+          } catch (_) {}
+        } else {
+          try {
+            const dt2 = buildFlowDt();
+            inputEl.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt2 }));
+          } catch (_) {}
+        }
+        // 等待 Flow 上传并处理参考图缩略图
+        await new Promise((r) => setTimeout(r, 3800));
+      }
+    }
+
+
 
     if (inputEl.tagName === 'TEXTAREA') {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
@@ -7606,7 +7866,7 @@ async function inspectFlowLatestMediaInPage(mediaType, beforeMediaList) {
   }
 }
 
-async function executeFlowBridge(account, mediaType, promptText, filename, excludedPoolIds = new Set()) {
+async function executeFlowBridge(account, mediaType, promptText, filename, excludedPoolIds = new Set(), refImages = []) {
   const saveDir = getEffectiveFlowSaveDir();
   if (!saveDir) {
     appendBridgeLog(`⚠️ [${account.name}] Google Flow 未设置本地保存目录，请先在「🎨 生图/Flow桥接」中配置`);
@@ -7675,7 +7935,12 @@ async function executeFlowBridge(account, mediaType, promptText, filename, exclu
       });
     }
 
-    const sendCode = `(${sendFlowPromptInPage.toString()})(${JSON.stringify(promptText)})`;
+    let resolvedFlowRefs = [];
+    if (Array.isArray(refImages) && refImages.length > 0) {
+      appendBridgeLog(`🖼️ [${runnerLabel}] 检测到 ${refImages.length} 张聊天框垫图，正在提取并上传至 Google Flow...`);
+      resolvedFlowRefs = await resolveBridgeRefImagesForAccount(account, refImages);
+    }
+    const sendCode = `(${sendFlowPromptInPage.toString()})(${JSON.stringify(promptText)}, ${JSON.stringify(resolvedFlowRefs)})`;
     const sendRes = await entry.el.executeJavaScript(sendCode, true);
     if (!sendRes || !sendRes.ok) {
       const errMsg = sendRes?.reason || '发送提示词到 Google Flow 失败';
@@ -7806,7 +8071,7 @@ async function executeFlowBridge(account, mediaType, promptText, filename, exclu
     flowBusyAccounts.delete(account.id);
     if (needFailoverRetry) {
       setTimeout(() => {
-        executeFlowBridge(account, mediaType, promptText, filename, excludedPoolIds);
+        executeFlowBridge(account, mediaType, promptText, filename, excludedPoolIds, refImages);
       }, 1000);
     }
   }
@@ -7894,7 +8159,7 @@ flowTestPromptInput.addEventListener('keydown', (e) => {
   }
 });
 
-async function evaluateFlowBridgeForAccount(account, incomingMsg) {
+async function evaluateFlowBridgeForAccount(account, incomingMsg, refImages = []) {
   const fCfg = state?.flowBridge;
   if (!fCfg || !fCfg.enabled || !incomingMsg) return;
 
@@ -7913,21 +8178,28 @@ async function evaluateFlowBridgeForAccount(account, incomingMsg) {
     return;
   }
 
-  const dedupeKey = `flow:${account.id}:${incomingMsg}`;
+  const escapedTag = matchedTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tagRegex = new RegExp(`(?:^|[\\r\\n]|[:：]\\s*|(?:^|[\\r\\n])\\s*(?:[-*•]|\\d+[.、)])\\s*)${escapedTag}`);
+  const tm = tagRegex.exec(incomingMsg);
+  if (!tm) return;
+
+  const body = incomingMsg.slice(tm.index + tm[0].length).trim();
+  if (!body) return;
+
+  // 与 [生图] 一致：强制要求末尾完整出现 | 文件名.png/.mp4，防流式截断与日常误触发
+  const extPattern = mediaType === 'video' ? '(?:mp4|webm|mov)' : '(?:png|jpg|jpeg|webp)';
+  const pipeMatch = body.match(new RegExp(`([\\s\\S]+?)[|｜]\\s*([^\\r\\n]+?\\.${extPattern})`, 'i'));
+  if (!pipeMatch) return;
+
+  const promptText = (pipeMatch[1] || '').trim();
+  let filename = (pipeMatch[2] || '').trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '_');
+  if (!promptText || promptText.length < 6 || !filename) return;
+
+  const dedupeKey = `flow:${account.id}:${filename}:${promptText.slice(0, 40)}`;
   if (processedBridgeKeys.has(dedupeKey)) return;
   processedBridgeKeys.add(dedupeKey);
 
-  const idx = incomingMsg.indexOf(matchedTag);
-  const body = incomingMsg.slice(idx + matchedTag.length).trim();
-  if (!body) return;
-
-  const parts = body.split(/[|｜]/);
-  const promptText = (parts[0] || '').trim();
-  const ext = mediaType === 'video' ? '.mp4' : '.png';
-  const filename = (parts[1] || '').trim() || `${account.name}_flow_${Date.now()}${ext}`;
-  if (!promptText) return;
-
-  await executeFlowBridge(account, mediaType, promptText, filename);
+  await executeFlowBridge(account, mediaType, promptText, filename, new Set(), Array.isArray(refImages) ? refImages.slice(0, 4) : []);
 }
 
 /* ================= 初始化 ================= */
