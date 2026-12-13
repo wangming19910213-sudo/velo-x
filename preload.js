@@ -52,6 +52,15 @@ contextBridge.exposeInMainWorld('deskAPI', {
   shellShowItemInFolder: (filePath) => ipcRenderer.invoke('shell:showItemInFolder', filePath),
   shellOpenExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   studioPickMediaFile: () => ipcRenderer.invoke('studio:pickMediaFile'),
+  localControlGetConfig: () => ipcRenderer.invoke('localControl:getConfig'),
+  localControlUpdateConfig: (payload) => ipcRenderer.invoke('localControl:updateConfig', payload),
+  onLocalControlExec: (cb) => {
+    const handler = (_event, payload) => cb(payload);
+    ipcRenderer.on('localControl:exec', handler);
+    return () => ipcRenderer.removeListener('localControl:exec', handler);
+  },
+  sendLocalControlResult: (payload) => ipcRenderer.send('localControl:result', payload),
+
   onStudioQueueUpdate: (cb) => {
     const handler = (_event, payload) => cb(payload);
     ipcRenderer.on('studio:queueUpdate', handler);

@@ -2039,7 +2039,11 @@ function scrapeMuseLatestMessageInPage() {
         }
       }
       const latestItem = uniqueFull[uniqueFull.length - 1];
-      const recent5 = uniqueFull.slice(-5).map((it) => ({
+      const recentFull5 = uniqueFull.slice(-5).map((it) => ({
+        text: it.text,
+        time: it.time || ''
+      }));
+      const recent5 = recentFull5.map((it) => ({
         text: it.text.length > 600 ? it.text.slice(0, 600) + '…' : it.text,
         time: it.time || ''
       }));
@@ -2049,7 +2053,8 @@ function scrapeMuseLatestMessageInPage() {
         message: recent5[recent5.length - 1].text,
         messageTime: latestItem.time || '',
         fullMessage: latestItem.text,
-        recent: recent5
+        recent: recent5,
+        recentFull: recentFull5
       };
     }
 
@@ -2079,7 +2084,11 @@ function scrapeMuseLatestMessageInPage() {
         }
       }
       const latestItem = uniqueFull[uniqueFull.length - 1];
-      const recent5 = uniqueFull.slice(-5).map((it) => ({
+      const recentFull5 = uniqueFull.slice(-5).map((it) => ({
+        text: it.text,
+        time: it.time || ''
+      }));
+      const recent5 = recentFull5.map((it) => ({
         text: it.text.length > 600 ? it.text.slice(0, 600) + '…' : it.text,
         time: it.time || ''
       }));
@@ -2089,7 +2098,8 @@ function scrapeMuseLatestMessageInPage() {
         message: recent5[recent5.length - 1].text,
         messageTime: latestItem.time || '',
         fullMessage: latestItem.text,
-        recent: recent5
+        recent: recent5,
+        recentFull: recentFull5
       };
     }
 
@@ -2461,7 +2471,20 @@ async function captureLatestForAccount(account, silent = true) {
           const fullMsg = extracted.fullMessage || extracted.message;
           await evaluateReportLeaderForAccount(account, fullMsg);
           await evaluateAutoFollowUp(account, fullMsg);
-          await evaluateChatGptBridgeForAccount(account, fullMsg);
+          // 扫描最近多条完整未截断气泡（防止长提示词被 600 字截断导致丢文件名，也防止连发漏单）
+          const sourceRecent = Array.isArray(extracted.recentFull) && extracted.recentFull.length > 0
+            ? extracted.recentFull
+            : extracted.recent;
+          const recentTexts = Array.isArray(sourceRecent)
+            ? sourceRecent.map((r) => String(r?.text || '').trim()).filter(Boolean)
+            : [];
+          if (fullMsg && !recentTexts.some((t) => t === fullMsg || fullMsg.startsWith(t.replace(/…$/, '')))) {
+            recentTexts.push(fullMsg);
+          }
+          for (const msgItem of recentTexts) {
+            if (msgItem.startsWith('我：') || msgItem.startsWith('你：')) continue;
+            await evaluateChatGptBridgeForAccount(account, msgItem);
+          }
           await evaluateFlowBridgeForAccount(account, fullMsg);
           await evaluateVideoKitBridgeForAccount(account, fullMsg);
         }
@@ -2603,6 +2626,14 @@ async function sendDirectReplyToAccount(account, text, inputEl = null, btnEl = n
 
     const code = `(${sendReplyInMusePage.toString()})(${JSON.stringify(trimmed)})`;
     let res = await entry.el.executeJavaScript(code, true);
+
+    // 若首次发送因页面未就绪/未检测到输入框而失败（非未登录），先静默刷新等待 4 秒后自动补发 1 次
+    if (res && !res.ok && !res.needLogin && !res.stuckSending && !_isRetryAttempt) {
+      entry.ready = false;
+      try { entry.el.reload(); } catch (_) {}
+      await waitWebviewReady(entry.el, 10000, 4000);
+      res = await entry.el.executeJavaScript(code, true);
+    }
 
     // 若检测到卡在「仍在发送中」，自动刷新页面重连 WebSocket，检查是否已送达；未送达则自动补发 1 次
     if (res && res.stuckSending) {
@@ -5607,8 +5638,8 @@ function renderBridgePoolList() {
       <div class="pool-item-actions" style="flex-wrap:wrap;gap:4px;">
         <input type="text" class="pool-inline-select pool-proxy-input" placeholder="独立代理(选填)" value="${escapeHtml(p.proxy || '')}" style="width:128px;font-size:11px;" title="该槽位独立代理，如 http://127.0.0.1:7890" />
         <span class="badge" style="font-size:11px;">${p.chromeLoggedIn ? '🟢 Chrome已登' : '⚪ 未登Chrome'}</span>
-        <button type="button" class="btn-primary xs-btn pool-chrome-btn" title="用本机真实 Chrome 独立目录打开 ChatGPT 登录（防风控不掉线）">🌐 打开登录窗</button>
-        <button type="button" class="btn-secondary xs-btn pool-open-btn">内置窗</button>
+        <button type="button" class="btn-primary xs-btn pool-open-btn" title="打开内置生图窗口登录或导入Cookie（自动生图直接使用此窗口登录态）">🌐 内置窗登录(生图用)</button>
+        <button type="button" class="btn-ghost xs-btn pool-chrome-btn" title="仅用于本机独立 Chrome 备用打开，不与内置生图窗口共享 Cookie">外部Chrome</button>
         ${inCooldown || p.status === 'auth_needed' ? '<button type="button" class="btn-ghost xs-btn pool-reset-btn">恢复可用</button>' : ''}
         <button type="button" class="btn-ghost xs-btn pool-rename-btn">改名</button>
         <button type="button" class="btn-danger xs-btn pool-del-btn">删除</button>
@@ -6177,23 +6208,16 @@ async function openFreshChatOnEntry(entry) {
   });
 }
 
-async function executeChatGptImageBridge(account, promptText, filename, excludedPoolIds = new Set()) {
+async function executeChatGptImageBridge(account, promptText, filename, excludedPoolIds = new Set(), options = {}) {
+  const managedByQueue = Boolean(options?.managedByQueue);
   const cfg = state.chatgptBridge || {};
+  const failOut = (reason, retryable = false, failedPoolId = '') =>
+    managedByQueue ? { ok: false, retryable, reason, failedPoolId } : false;
+
   if (!cfg.saveDir) {
     appendBridgeLog(`⚠️ [${account.name}] 未设置本地保存目录，请点「🎨 生图桥接」配置`);
     showToast(`⚠️ [${account.name}] 请先在「🎨 生图桥接」选择本地保存目录`, 4000);
-    return false;
-  }
-
-  // 同组员连续 [生图] 自动排队不漏单（首次调用且当前组员正在画图时入队）
-  if (excludedPoolIds.size === 0 && bridgeBusyAccounts.has(account.id)) {
-    const q = bridgeQueues.get(account.id) || [];
-    q.push({ promptText, filename });
-    bridgeQueues.set(account.id, q);
-    appendBridgeLog(`📥 [${account.name}] 上一张图还在生成中，已自动加入排队（当前排队 ${q.length} 张）：${filename}`);
-    showToast(`📥 [${account.name}] 已加入生图队列（第 ${q.length} 顺位）`);
-    renderMiniDashboard();
-    return true;
+    return failOut('未设置本地保存目录', false, '');
   }
 
   bridgeBusyAccounts.add(account.id);
@@ -6209,13 +6233,15 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
     selectedPoolAcc = pickAvailablePoolAccount(excludedPoolIds);
     if (!selectedPoolAcc) {
       bridgeBusyAccounts.delete(account.id);
-      const errMsg = '共享号池暂无可用账号（全部在冷却或需验证），请补充新号或恢复冷却';
-      appendBridgeLog(`❌ [${account.name}] ${errMsg}`);
-      bumpDailyStat('imgFail');
-      triggerSystemAlert(`❌ 共享号池不可用 [${account.name}]`, errMsg, true);
-      showToast(`❌ ${errMsg}`, 4500);
+      const errMsg = '共享号池暂无可用账号（全部在冷却、忙碌或需验证）';
+      if (!managedByQueue) {
+        appendBridgeLog(`❌ [${account.name}] ${errMsg}`);
+        bumpDailyStat('imgFail');
+        triggerSystemAlert(`❌ 共享号池不可用 [${account.name}]`, errMsg, true);
+        showToast(`❌ ${errMsg}`, 4500);
+      }
       renderMiniDashboard();
-      return false;
+      return failOut(errMsg, false, '');
     }
     poolBusyIds.add(selectedPoolAcc.id);
     runnerKey = `pool_${selectedPoolAcc.id}`;
@@ -6228,6 +6254,7 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
   showToast(`🎨 [${runnerLabel}] 正在后台生图：${safeFile}`);
 
   let needFailoverRetry = false;
+  const usedPoolId = selectedPoolAcc ? selectedPoolAcc.id : '';
 
   try {
     const entry = ensureChatGptWebviewByKey(runnerKey, runnerPartition);
@@ -6278,6 +6305,12 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
         selectedPoolAcc.status = 'auth_needed';
         await persist();
         renderBridgePoolList();
+      }
+      if (managedByQueue) {
+        appendBridgeLog(`⚠️ [${runnerLabel}] 发送受阻：${errMsg}`);
+        return failOut(errMsg, true, usedPoolId);
+      }
+      if (selectedPoolAcc && sendRes?.isAuthError) {
         excludedPoolIds.add(selectedPoolAcc.id);
         appendBridgeLog(`⚠️ [${runnerLabel}] ${errMsg}，自动尝试切换下一个共享号...`);
         needFailoverRetry = true;
@@ -6310,13 +6343,18 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
               const cdHours = Math.max(0.5, Number(selectedPoolAcc.cooldownHours ?? 24));
               selectedPoolAcc.status = 'cooldown';
               selectedPoolAcc.cooldownUntil = Date.now() + cdHours * 60 * 60 * 1000;
-              appendBridgeLog(`🔄 [${runnerLabel}] ${pollRes.reason}，自动进入 ${cdHours} 小时冷却并切换下一个可用号重试...`);
+              appendBridgeLog(`🔄 [${runnerLabel}] ${pollRes.reason}，自动进入 ${cdHours} 小时冷却...`);
             } else {
               selectedPoolAcc.status = 'auth_needed';
-              appendBridgeLog(`🔄 [${runnerLabel}] ${pollRes.reason}，标记为需验证并切换下一个可用号重试...`);
+              appendBridgeLog(`🔄 [${runnerLabel}] ${pollRes.reason}，标记为需验证...`);
             }
             await persist();
             renderBridgePoolList();
+          }
+          if (managedByQueue) {
+            return failOut(pollRes.reason || 'ChatGPT 生成报错', true, usedPoolId);
+          }
+          if (selectedPoolAcc && (pollRes.isQuotaError || pollRes.isAuthError)) {
             excludedPoolIds.add(selectedPoolAcc.id);
             needFailoverRetry = true;
             return false;
@@ -6339,7 +6377,12 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
     }
 
     if (!foundResult) {
-      appendBridgeLog(`❌ [${runnerLabel}] 等待出图超时（约 160 秒），可点 🎨 GPT 顶部「⬇️ 保存当前图」补存`);
+      const timeoutMsg = '等待出图超时（约 160 秒）';
+      if (managedByQueue) {
+        appendBridgeLog(`⚠️ [${runnerLabel}] ${timeoutMsg}，准备自动换号重试...`);
+        return failOut(timeoutMsg, true, usedPoolId);
+      }
+      appendBridgeLog(`❌ [${runnerLabel}] ${timeoutMsg}，可点 🎨 GPT 顶部「⬇️ 保存当前图」补存`);
       account.hasUnread = true;
       patchEntityRowDOM(account, false);
       bumpDailyStat('imgFail');
@@ -6364,10 +6407,14 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
     });
 
     if (!saveRes || !saveRes.ok) {
-      appendBridgeLog(`❌ [${runnerLabel}] 保存失败：${saveRes?.message || '未知错误'}`);
+      const saveErr = saveRes?.message || '保存图片失败';
+      if (managedByQueue) {
+        return failOut(saveErr, true, usedPoolId);
+      }
+      appendBridgeLog(`❌ [${runnerLabel}] 保存失败：${saveErr}`);
       bumpDailyStat('imgFail');
-      triggerSystemAlert(`❌ 保存失败 [${account.name}]`, saveRes?.message || '未知错误', true);
-      showToast(`❌ [${account.name}] 保存失败：${saveRes?.message || '未知错误'}`, 4500);
+      triggerSystemAlert(`❌ 保存失败 [${account.name}]`, saveErr, true);
+      showToast(`❌ [${account.name}] 保存失败：${saveErr}`, 4500);
       return false;
     }
 
@@ -6403,28 +6450,23 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
       await sendDirectReplyToAccount(account, replyMsg, null, null, true);
       appendBridgeLog(`📨 [${account.name}] 已自动通知 Muse：${replyMsg}`);
     }
-    return true;
+    return managedByQueue ? { ok: true } : true;
   } catch (err) {
-    appendBridgeLog(`❌ [${runnerLabel}] 桥接异常：${err.message || err}`);
+    const errTxt = err.message || String(err);
+    if (managedByQueue) {
+      appendBridgeLog(`⚠️ [${runnerLabel}] 桥接异常：${errTxt}`);
+      return failOut(errTxt, true, usedPoolId);
+    }
+    appendBridgeLog(`❌ [${runnerLabel}] 桥接异常：${errTxt}`);
     bumpDailyStat('imgFail');
     return false;
   } finally {
     if (selectedPoolAcc) poolBusyIds.delete(selectedPoolAcc.id);
-    if (needFailoverRetry) {
-      bridgeBusyAccounts.delete(account.id);
+    bridgeBusyAccounts.delete(account.id);
+    if (!managedByQueue && needFailoverRetry) {
       setTimeout(() => {
         executeChatGptImageBridge(account, promptText, filename, excludedPoolIds);
       }, 1000);
-    } else {
-      bridgeBusyAccounts.delete(account.id);
-      const q = bridgeQueues.get(account.id);
-      if (q && q.length > 0) {
-        const nextJob = q.shift();
-        appendBridgeLog(`▶️ [${account.name}] 自动开始队列下一张：${nextJob.filename}（剩余 ${q.length} 张）`);
-        setTimeout(() => {
-          executeChatGptImageBridge(account, nextJob.promptText, nextJob.filename);
-        }, 1200);
-      }
     }
     renderMiniDashboard();
   }
@@ -6476,26 +6518,399 @@ chatgptGrabLatestBtn.addEventListener('click', async () => {
   }
 });
 
+// 🌐 全局生图等待区 + 自动换号重试(Auto-Failover) + 持久化 + 失败重跑（v0.16.13）
+const globalDrawQueue = []; // Array<{ id, accountId, accountName, promptText, filename, retries, excludedPoolIds, createdAt }>
+const runningDrawJobs = new Map(); // jobId -> job
+const failedDrawTasks = []; // Array<{ id, accountId, accountName, promptText, filename, reason, failedAt }>
+let activeDrawWorkers = 0;
+let drawSchedulerTimer = null;
+const MAX_DRAW_AUTO_RETRIES = 2;
+
+function resolveAccountForDrawJob(job) {
+  if (!job) return null;
+  if (job.account && job.account.id) return job.account;
+  const found = (state?.accounts || []).find(
+    (a) => a.id === job.accountId || a.name === job.accountName
+  );
+  if (found) return found;
+  return { id: job.accountId || 'unknown', name: job.accountName || '未知组员', groupId: 'ops-a' };
+}
+
+function serializeDrawJob(job) {
+  return {
+    id: job.id,
+    accountId: job.accountId || job.account?.id || '',
+    accountName: job.accountName || job.account?.name || '未知组员',
+    promptText: job.promptText || '',
+    filename: job.filename || '',
+    retries: Number(job.retries || 0),
+    excludedPoolIds: Array.isArray(job.excludedPoolIds) ? job.excludedPoolIds : [],
+    createdAt: job.createdAt || Date.now()
+  };
+}
+
+function persistDrawQueues() {
+  try {
+    if (!state) return;
+    state.chatgptBridge = state.chatgptBridge || {};
+    // 运行中的任务也一并持久化，防止崩溃/重启时丢单
+    const allPending = [
+      ...Array.from(runningDrawJobs.values()).map(serializeDrawJob),
+      ...globalDrawQueue.map(serializeDrawJob)
+    ];
+    state.chatgptBridge.pendingQueue = allPending;
+    state.chatgptBridge.failedTasks = failedDrawTasks.slice(0, 100);
+    if (typeof persist === 'function') persist();
+  } catch (_) {}
+}
+
+function restorePersistedDrawQueues() {
+  try {
+    const cfg = state?.chatgptBridge || {};
+    if (Array.isArray(cfg.failedTasks) && cfg.failedTasks.length > 0) {
+      failedDrawTasks.length = 0;
+      cfg.failedTasks.forEach((f) => failedDrawTasks.push(f));
+    }
+    if (Array.isArray(cfg.pendingQueue) && cfg.pendingQueue.length > 0) {
+      globalDrawQueue.length = 0;
+      cfg.pendingQueue.forEach((p) => {
+        if (!p || !p.promptText) return;
+        globalDrawQueue.push({
+          ...serializeDrawJob(p),
+          retries: 0,
+          excludedPoolIds: []
+        });
+      });
+      if (globalDrawQueue.length > 0) {
+        appendBridgeLog(`🔄 检测到上次未完成的 ${globalDrawQueue.length} 个生图任务，已自动恢复到等待区`);
+        showToast(`🔄 已恢复 ${globalDrawQueue.length} 个未完成的生图任务，即将自动继续生成`, 4200);
+        scheduleDrawQueuePump(3000);
+      }
+    }
+    renderGlobalDrawQueueUI();
+  } catch (_) {}
+}
+
+function getMaxDrawConcurrency() {
+  const n = Number(state?.chatgptBridge?.maxConcurrency ?? 3);
+  return Math.max(1, Math.min(20, Number.isFinite(n) ? Math.floor(n) : 3));
+}
+
+function renderGlobalDrawQueueUI() {
+  const titleEl = document.getElementById('bridgeGlobalQueueTitle');
+  const listEl = document.getElementById('bridgeGlobalQueueList');
+  const failTitleEl = document.getElementById('bridgeFailedQueueTitle');
+  const failListEl = document.getElementById('bridgeFailedQueueList');
+  const retryAllBtn = document.getElementById('bridgeRetryAllFailedBtn');
+  const maxC = getMaxDrawConcurrency();
+
+  if (titleEl) {
+    titleEl.textContent = `⏳ 全局生图等待区（已持久化）：运行中 ${activeDrawWorkers} / ${maxC} · 排队中 ${globalDrawQueue.length}`;
+  }
+  if (listEl) {
+    if (globalDrawQueue.length === 0) {
+      listEl.innerHTML = `<span class="muted">当前等待区空闲（并发上限 ${maxC} 个 ChatGPT 同时生图）</span>`;
+    } else {
+      listEl.innerHTML = globalDrawQueue
+        .map((job, idx) => {
+          const retryBadge = job.retries > 0 ? `<span style="color:#fbbf24;margin-left:4px;">[换号重试#${job.retries}]</span>` : '';
+          return `<div style="padding:2px 0;border-bottom:1px dashed rgba(148,163,184,0.15);">#${idx + 1} <b>[${escapeHtml(job.accountName || job.account?.name || '')}]</b> ${escapeHtml(job.filename)}${retryBadge} — <span class="muted">${escapeHtml(job.promptText.slice(0, 34))}...</span></div>`;
+        })
+        .join('');
+    }
+  }
+
+  if (failTitleEl) {
+    failTitleEl.textContent = `❌ 失败任务区：${failedDrawTasks.length} 条`;
+  }
+  if (retryAllBtn) {
+    retryAllBtn.disabled = failedDrawTasks.length === 0;
+  }
+  if (failListEl) {
+    if (failedDrawTasks.length === 0) {
+      failListEl.innerHTML = `<span class="muted">暂无失败任务</span>`;
+    } else {
+      failListEl.innerHTML = '';
+      failedDrawTasks.forEach((ft) => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 0;border-bottom:1px dashed rgba(248,113,113,0.22);';
+        row.innerHTML = `
+          <div style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(ft.reason || '')}">
+            <b>[${escapeHtml(ft.accountName || '')}]</b> ${escapeHtml(ft.filename || '')}
+            <span style="color:#fca5a5;">— ${escapeHtml(ft.reason || '生成失败')}</span>
+          </div>
+          <div style="display:flex;gap:4px;flex-shrink:0;">
+            <button type="button" class="btn-secondary xs-btn failed-retry-one-btn" style="padding:1px 6px;font-size:11px;">🔁 重跑</button>
+            <button type="button" class="btn-ghost xs-btn failed-del-one-btn" style="padding:1px 5px;font-size:11px;">✕</button>
+          </div>
+        `;
+        row.querySelector('.failed-retry-one-btn')?.addEventListener('click', () => {
+          retrySingleFailedDrawTask(ft.id);
+        });
+        row.querySelector('.failed-del-one-btn')?.addEventListener('click', () => {
+          const i = failedDrawTasks.findIndex((x) => x.id === ft.id);
+          if (i !== -1) failedDrawTasks.splice(i, 1);
+          persistDrawQueues();
+          renderGlobalDrawQueueUI();
+        });
+        failListEl.appendChild(row);
+      });
+    }
+  }
+}
+
+function retrySingleFailedDrawTask(taskId) {
+  const idx = failedDrawTasks.findIndex((x) => x.id === taskId);
+  if (idx === -1) return;
+  const ft = failedDrawTasks.splice(idx, 1)[0];
+  globalDrawQueue.push({
+    id: `dq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    accountId: ft.accountId,
+    accountName: ft.accountName,
+    promptText: ft.promptText,
+    filename: ft.filename,
+    retries: 0,
+    excludedPoolIds: [],
+    createdAt: Date.now()
+  });
+  persistDrawQueues();
+  appendBridgeLog(`🔁 [${ft.accountName}] 手动重跑失败任务：${ft.filename}`);
+  showToast(`🔁 已将「${ft.filename}」重新加入等待区`);
+  scheduleDrawQueuePump(150);
+}
+
+function retryAllFailedDrawTasks() {
+  if (failedDrawTasks.length === 0) {
+    showToast('当前没有失败任务需要重跑');
+    return;
+  }
+  const count = failedDrawTasks.length;
+  while (failedDrawTasks.length > 0) {
+    const ft = failedDrawTasks.shift();
+    globalDrawQueue.push({
+      id: `dq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      accountId: ft.accountId,
+      accountName: ft.accountName,
+      promptText: ft.promptText,
+      filename: ft.filename,
+      retries: 0,
+      excludedPoolIds: [],
+      createdAt: Date.now()
+    });
+  }
+  persistDrawQueues();
+  appendBridgeLog(`🔁 已一键将 ${count} 个失败任务重新放回等待区`);
+  showToast(`🔁 已重跑 ${count} 个失败任务`, 3500);
+  scheduleDrawQueuePump(150);
+}
+
+function scheduleDrawQueuePump(delayMs = 150) {
+  renderGlobalDrawQueueUI();
+  if (drawSchedulerTimer) return;
+  drawSchedulerTimer = setTimeout(() => {
+    drawSchedulerTimer = null;
+    pumpGlobalDrawQueue();
+  }, delayMs);
+}
+
+function pumpGlobalDrawQueue() {
+  const cfg = state?.chatgptBridge || {};
+  const maxC = getMaxDrawConcurrency();
+  const usePool = Boolean(cfg.useSharedPool) && Array.isArray(cfg.pool) && cfg.pool.length > 0;
+
+  while (activeDrawWorkers < maxC && globalDrawQueue.length > 0) {
+    // 找一个当前有可用号池账号（且未全部排除）的任务
+    let pickIdx = -1;
+    if (usePool) {
+      pickIdx = globalDrawQueue.findIndex((j) => {
+        const excl = new Set(j.excludedPoolIds || []);
+        return !bridgeBusyAccounts.has(j.accountId) && Boolean(pickAvailablePoolAccount(excl));
+      });
+      if (pickIdx === -1) {
+        pickIdx = globalDrawQueue.findIndex((j) => {
+          const excl = new Set(j.excludedPoolIds || []);
+          return Boolean(pickAvailablePoolAccount(excl));
+        });
+      }
+      if (pickIdx === -1) {
+        // 如果当前所有号池槽位都在忙，等待当前运行中的释放后再调度；若根本没有空闲且没有运行中的任务，说明全部号池都已不可用，弹出队首记入失败区
+        if (activeDrawWorkers > 0) break;
+        const stuckJob = globalDrawQueue.shift();
+        const accObj = resolveAccountForDrawJob(stuckJob);
+        const errMsg = '共享号池所有账号均不可用（冷却中或需登录验证）';
+        failedDrawTasks.unshift({
+          id: stuckJob.id,
+          accountId: accObj.id,
+          accountName: accObj.name,
+          promptText: stuckJob.promptText,
+          filename: stuckJob.filename,
+          reason: errMsg,
+          failedAt: getNowTimeStr()
+        });
+        bumpDailyStat('imgFail');
+        appendBridgeLog(`❌ [${accObj.name}] ${stuckJob.filename} 最终失败：${errMsg}`);
+        persistDrawQueues();
+        continue;
+      }
+    } else {
+      pickIdx = globalDrawQueue.findIndex((j) => !bridgeBusyAccounts.has(j.accountId));
+      if (pickIdx === -1) pickIdx = 0;
+    }
+
+    const job = globalDrawQueue.splice(pickIdx, 1)[0];
+    if (!job) break;
+
+    const accObj = resolveAccountForDrawJob(job);
+    activeDrawWorkers += 1;
+    runningDrawJobs.set(job.id, job);
+    persistDrawQueues();
+    renderGlobalDrawQueueUI();
+
+    (async () => {
+      try {
+        const exclSet = new Set(job.excludedPoolIds || []);
+        const res = await executeChatGptImageBridge(accObj, job.promptText, job.filename, exclSet, {
+          managedByQueue: true
+        });
+        runningDrawJobs.delete(job.id);
+
+        if (!res || !res.ok) {
+          const reason = res?.reason || '生图失败';
+          if (res?.failedPoolId && !job.excludedPoolIds.includes(res.failedPoolId)) {
+            job.excludedPoolIds.push(res.failedPoolId);
+          }
+
+          // Auto-Failover：若可重试且未超过重试上限，且还有其他可用号（或非号池模式允许重试1次），自动换号放回队首重试
+          const hasAltPool = usePool
+            ? (cfg.pool || []).some(
+                (p) =>
+                  !job.excludedPoolIds.includes(p.id) &&
+                  p.status !== 'auth_needed' &&
+                  !(p.cooldownUntil && p.cooldownUntil > Date.now())
+              )
+            : job.retries < 1;
+
+          if (res?.retryable && job.retries < MAX_DRAW_AUTO_RETRIES && hasAltPool) {
+            job.retries += 1;
+            globalDrawQueue.unshift(job);
+            appendBridgeLog(
+              `🔄 [${accObj.name}] 自动换号重试（第 ${job.retries}/${MAX_DRAW_AUTO_RETRIES} 次）：${job.filename}（上次原因：${reason}）`
+            );
+            showToast(`🔄 [${accObj.name}] 正在自动换号重试：${job.filename}`, 3200);
+          } else {
+            failedDrawTasks.unshift({
+              id: job.id,
+              accountId: accObj.id,
+              accountName: accObj.name,
+              promptText: job.promptText,
+              filename: job.filename,
+              reason,
+              failedAt: getNowTimeStr()
+            });
+            accObj.hasUnread = true;
+            if (typeof patchEntityRowDOM === 'function') patchEntityRowDOM(accObj, false);
+            bumpDailyStat('imgFail');
+            appendBridgeLog(`❌ [${accObj.name}] 最终失败（已转入失败任务区可一键重跑）：${job.filename} — ${reason}`);
+            triggerSystemAlert(`❌ 生图失败 [${accObj.name}]`, `${job.filename}：${reason}`, true);
+            showToast(`❌ [${accObj.name}] ${job.filename} 失败，可在桥接弹窗一键重跑`, 4500);
+          }
+        }
+      } finally {
+        runningDrawJobs.delete(job.id);
+        activeDrawWorkers = Math.max(0, activeDrawWorkers - 1);
+        persistDrawQueues();
+        renderGlobalDrawQueueUI();
+        if (globalDrawQueue.length > 0) {
+          scheduleDrawQueuePump(1500);
+        }
+      }
+    })();
+  }
+  renderGlobalDrawQueueUI();
+}
+
+function enqueueGlobalDrawTask(account, promptText, filename) {
+  const maxC = getMaxDrawConcurrency();
+  globalDrawQueue.push({
+    id: `dq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    accountId: account.id,
+    accountName: account.name,
+    promptText,
+    filename,
+    retries: 0,
+    excludedPoolIds: [],
+    createdAt: Date.now()
+  });
+  persistDrawQueues();
+  appendBridgeLog(
+    `📥 [${account.name}] 任务已进入等待区（当前运行 ${activeDrawWorkers}/${maxC}，排队第 ${globalDrawQueue.length} 位）：${filename}`
+  );
+  scheduleDrawQueuePump(150);
+}
+
+function parseAllDrawCommandsFromMessage(incomingMsg, tag, accountName) {
+  const text = String(incomingMsg || '');
+  if (!tag || !text.includes(tag)) return [];
+
+  const segments = text.split(tag).slice(1);
+  const tasks = [];
+  const baseTs = Date.now();
+
+  for (let i = 0; i < segments.length; i += 1) {
+    let seg = segments[i].trim();
+    if (!seg) continue;
+
+    const lines = seg.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length > 1) {
+      const pipeLineIdx = lines.findIndex((l) => l.includes('|') || l.includes('｜'));
+      if (pipeLineIdx !== -1) {
+        seg = lines.slice(0, pipeLineIdx + 1).join(' ');
+      } else {
+        seg = lines[0];
+      }
+    }
+
+    const parts = seg.split(/[|｜]/);
+    const promptText = (parts[0] || '').trim();
+    if (!promptText) continue;
+
+    let rawFn = (parts[1] || '').trim();
+    rawFn = rawFn.split(/\s+(?:这|请|已|下|另|注|完成|同步)/)[0].trim();
+    rawFn = rawFn.replace(/[\\/:*?"<>|]/g, '_');
+    if (rawFn) {
+      rawFn = rawFn.replace(/\s+\.(png|jpg|jpeg|webp)$/i, '.$1').replace(/\s+/g, '_').replace(/[. ]+$/, '');
+      if (!/\.(png|jpg|jpeg|webp)$/i.test(rawFn)) {
+        rawFn += '.png';
+      }
+    }
+    const filename = rawFn || `${accountName}_${baseTs}_${i + 1}.png`;
+    tasks.push({ promptText, filename });
+  }
+  return tasks;
+}
+
 async function evaluateChatGptBridgeForAccount(account, incomingMsg) {
   const cfg = state?.chatgptBridge;
   if (!cfg || !cfg.enabled || !incomingMsg) return;
   const tag = (cfg.triggerTag || '[生图]').trim();
   if (!tag || !incomingMsg.includes(tag)) return;
 
-  const dedupeKey = `${account.id}:${incomingMsg}`;
-  if (processedBridgeKeys.has(dedupeKey)) return;
-  processedBridgeKeys.add(dedupeKey);
+  const tasks = parseAllDrawCommandsFromMessage(incomingMsg, tag, account.name);
+  if (tasks.length === 0) return;
 
-  const idx = incomingMsg.indexOf(tag);
-  const body = incomingMsg.slice(idx + tag.length).trim();
-  if (!body) return;
+  let enqueuedCount = 0;
+  for (const t of tasks) {
+    const dedupeKey = `${account.id}:${t.filename}:${t.promptText.slice(0, 40)}`;
+    if (processedBridgeKeys.has(dedupeKey)) continue;
+    processedBridgeKeys.add(dedupeKey);
 
-  const parts = body.split(/[|｜]/);
-  const promptText = (parts[0] || '').trim();
-  const filename = (parts[1] || '').trim() || `${account.name}_${Date.now()}.png`;
-  if (!promptText) return;
+    enqueueGlobalDrawTask(account, t.promptText, t.filename);
+    enqueuedCount += 1;
+  }
 
-  await executeChatGptImageBridge(account, promptText, filename);
+  if (enqueuedCount > 1) {
+    showToast(`📥 [${account.name}] 一次识别到 ${enqueuedCount} 个生图任务，已全部加入等待区并行调度`, 4000);
+  }
 }
 
 // 桥接设置弹窗事件
@@ -6507,6 +6922,9 @@ openBridgeBtn.addEventListener('click', () => {
   bridgeSyncDelayInput.value = String(cfg.syncDelaySeconds ?? 15);
   bridgeNewChatEveryNInput.value = String(cfg.newChatEveryN ?? 5);
   bridgeTriggerTagInput.value = cfg.triggerTag || '[生图]';
+  const maxConcEl = document.getElementById('bridgeMaxConcurrencyInput');
+  if (maxConcEl) maxConcEl.value = String(cfg.maxConcurrency ?? 3);
+  renderGlobalDrawQueueUI();
   bridgeAutoSubfolderToggle.checked = Boolean(cfg.autoSubfolderByDateGroup);
   bridgeSoundAlertToggle.checked = state.settings?.soundAlerts !== false;
   bridgeAutoPrefixToggle.checked = cfg.autoPrefixPrompt !== false;
@@ -6567,6 +6985,7 @@ bridgeSaveBtn.addEventListener('click', async () => {
     useSharedPool: bridgeUseSharedPoolToggle.checked,
     pool: Array.isArray(state.chatgptBridge?.pool) ? state.chatgptBridge.pool : [],
     triggerTag: bridgeTriggerTagInput.value.trim() || '[生图]',
+    maxConcurrency: Math.max(1, Math.min(20, parseInt(document.getElementById('bridgeMaxConcurrencyInput')?.value, 10) || 3)),
     autoReplyMuse: bridgeAutoReplyToggle.checked,
     replyTemplate:
       bridgeReplyTemplateInput.value.trim() ||
@@ -7590,6 +8009,7 @@ rollingWakeIntervalInput.addEventListener('change', async () => {
   state.settings.rollingWakeIntervalMinutes = v;
   await persist();
   restartRollingWakeScheduler();
+  restorePersistedDrawQueues();
   showToast(
     v === 0
       ? '已关闭定时分批轮巡唤醒'
@@ -10228,5 +10648,369 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     document.addEventListener('DOMContentLoaded', () => setTimeout(setupAll, 900));
   } else {
     setTimeout(setupAll, 900);
+  }
+})();
+
+
+/* ============================================================================
+ * 🎨 Velo X v0.16.10: 共享号池开关即时保存 + 一键下发 [生图] 规范给组员
+ * ============================================================================ */
+(function initV1610DrawRuleBroadcast() {
+  function buildDrawRuleMessage() {
+    const cfg = state?.chatgptBridge || {};
+    const tag = (cfg.triggerTag || '[生图]').trim() || '[生图]';
+    const driveLink = (cfg.driveFolderLink || '').trim();
+    const lines = [
+      '【🎨 自动生图协作规范】',
+      '以后需要生成图片时，请不要自己去网页手动生图，直接在回复中严格按以下格式单独输出一行：',
+      `${tag} 英文生图提示词（写清画面构图、比例、文字内容） | 文件名.png`,
+      '',
+      '示例：',
+      `${tag} Prayer poster, vertical 9:16, warm golden light, clean typography... | A8_001.png`,
+      '',
+      '注意事项：',
+      '1. 必须包含竖线 | 分隔提示词和文件名；',
+      '2. 文件名必须带 .png 后缀，且 .png 前面不要加空格；',
+      '3. 发出后请稍等，系统会自动调用号池生图并同步到云端，完成后会自动回复通知你。'
+    ];
+    if (driveLink) {
+      lines.push(`4. 生图成品云端目录：${driveLink}`);
+    }
+    return lines.join('\n');
+  }
+
+  async function broadcastDrawRule(allMembers = false) {
+    if (!state?.accounts || state.accounts.length === 0) {
+      if (typeof showToast === 'function') showToast('当前没有组员');
+      return;
+    }
+    const targets = allMembers || activeGroupId === 'all'
+      ? [...state.accounts]
+      : state.accounts.filter((a) => a.groupId === activeGroupId);
+
+    if (targets.length === 0) {
+      if (typeof showToast === 'function') showToast('当前分组没有组员');
+      return;
+    }
+
+    const msg = buildDrawRuleMessage();
+    if (typeof showToast === 'function') {
+      showToast(`📨 正在向 ${targets.length} 名组员下发 [生图] 规范...`, 3000);
+    }
+    if (typeof dispatchToTargets === 'function') {
+      await dispatchToTargets(targets, msg, null);
+    }
+  }
+
+  function wireV1610() {
+    // 勾选「优先使用共享号池」后立刻保存，避免漏点底部保存按钮导致不生效
+    const poolToggle = document.getElementById('bridgeUseSharedPoolToggle');
+    poolToggle?.addEventListener('change', async () => {
+      state.chatgptBridge = state.chatgptBridge || {};
+      state.chatgptBridge.useSharedPool = Boolean(poolToggle.checked);
+      if (typeof persist === 'function') await persist();
+      if (typeof showToast === 'function') {
+        showToast(poolToggle.checked ? '✅ 已开启「优先使用共享号池」并保存' : '已关闭共享号池（将使用组员各自独立 GPT）', 2800);
+      }
+    });
+
+    document.getElementById('broadcastDrawRuleBtn')?.addEventListener('click', () => {
+      broadcastDrawRule(false);
+    });
+
+    document.getElementById('bridgeBroadcastDrawRuleBtn')?.addEventListener('click', () => {
+      broadcastDrawRule(true);
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1610, 1000));
+  } else {
+    setTimeout(wireV1610, 1000);
+  }
+})();
+
+
+/* ============================================================================
+ * 🤖 Velo X v0.16.11: 号池健康检测/清空 + Antigravity 本地控制接口桥接
+ * ============================================================================ */
+(function initV1611AutomationAndPoolTools() {
+  async function runPoolHealthCheck() {
+    const pool = state?.chatgptBridge?.pool || [];
+    if (pool.length === 0) {
+      if (typeof showToast === 'function') showToast('共享号池为空，请先添加或导入账号');
+      return;
+    }
+    const now = Date.now();
+    let recovered = 0;
+    let cooling = 0;
+    let needAuth = 0;
+    let avail = 0;
+
+    for (const p of pool) {
+      if (p.status === 'cooldown' && (!p.cooldownUntil || p.cooldownUntil <= now)) {
+        p.status = 'available';
+        p.cooldownUntil = 0;
+        recovered += 1;
+      }
+      if (p.cooldownUntil && p.cooldownUntil > now) cooling += 1;
+      else if (p.status === 'auth_needed') needAuth += 1;
+      else avail += 1;
+    }
+
+    if (recovered > 0 && typeof persist === 'function') await persist();
+    if (typeof renderBridgePoolList === 'function') renderBridgePoolList();
+    if (typeof showToast === 'function') {
+      showToast(`🩺 号池检测完成：可用 ${avail} 个，冷却中 ${cooling} 个，需验证 ${needAuth} 个（刚恢复 ${recovered} 个）`, 4500);
+    }
+  }
+
+  async function clearAllPoolAccounts() {
+    const pool = state?.chatgptBridge?.pool || [];
+    if (pool.length === 0) {
+      if (typeof showToast === 'function') showToast('号池已经是空的');
+      return;
+    }
+    for (const p of pool) {
+      const key = `pool_${p.id}`;
+      if (typeof chatgptWebviewMap !== 'undefined' && chatgptWebviewMap.has(key)) {
+        const entry = chatgptWebviewMap.get(key);
+        if (entry?.el?.parentNode) entry.el.parentNode.removeChild(entry.el);
+        chatgptWebviewMap.delete(key);
+      }
+    }
+    state.chatgptBridge.pool = [];
+    if (typeof persist === 'function') await persist();
+    if (typeof renderBridgePoolList === 'function') renderBridgePoolList();
+    if (typeof showToast === 'function') showToast('🧹 已清空全部共享号池槽位', 3000);
+  }
+
+  function buildAntigravityGuidePrompt(port, token) {
+    return [
+      `你现在可以通过本机 Velo X 本地控制接口（http://127.0.0.1:${port}）直接协助我管理和操作团队任务，所有请求请在 Header 中携带：X-Velo-Token: ${token}`,
+      '',
+      '可用接口清单：',
+      `1. GET http://127.0.0.1:${port}/api/status`,
+      '   - 获取全部组员名称(name)、所属分组(groupName)、是否未读红框(hasUnread)、是否休息中(resting)、最新消息(latestMessage)与时间(latestTime)，以及组长最新消息和 ChatGPT 号池状态。',
+      `2. POST http://127.0.0.1:${port}/api/send`,
+      '   - 给指定组员、分组或组长发送消息（内置真送达校验与断线重连补发）。',
+      '   - JSON 参数示例：{"target": "A8", "text": "收到，请继续"} 或 {"group": "A组", "text": "统一通知..."} 或 {"target": "leader", "text": "汇报..."}',
+      `3. POST http://127.0.0.1:${port}/api/broadcast-draw-rule`,
+      '   - 一键群发 [生图] 格式规范给全部或指定分组组员（{"all": true} 或 {"groupId": "ops-a"}）。',
+      `4. POST http://127.0.0.1:${port}/api/pool/action`,
+      '   - 恢复号池冷却到期账号：{"action": "reset_expired"} 或全部恢复 {"action": "reset_all"}。',
+      `5. POST http://127.0.0.1:${port}/api/studio/render`,
+      '   - 将本地素材推入视频压制队列：{"preset": "预设名", "inputPath": "/完整路径/图片或视频.png", "lang": "uk"}。',
+      '',
+      '每次巡检或执行任务时，请先调用 /api/status 检查当前实时状态，按规则执行后再二次调用 /api/status 确认结果。'
+    ].join('\n');
+  }
+
+  async function handleLocalControlCommand(action, payload = {}) {
+    try {
+      if (action === 'send') {
+        const text = String(payload.text || '').trim();
+        if (!text) return { ok: false, error: 'text 不能为空' };
+
+        // 支持发给组长
+        if (payload.target === 'leader' || payload.targetId === state?.leader?.id) {
+          const res = await sendDirectReplyToAccount(state.leader, text, null, null, true);
+          return { ok: Boolean(res?.ok), target: state.leader?.name || '组长 Muse', reason: res?.reason || '' };
+        }
+
+        // 支持按分组群发
+        if (payload.group || payload.groupId) {
+          const grp = (state.groups || []).find(
+            (g) => g.id === payload.groupId || g.name === payload.group
+          );
+          if (!grp) return { ok: false, error: `未找到分组: ${payload.group || payload.groupId}` };
+          const targets = (state.accounts || []).filter((a) => a.groupId === grp.id && !a.resting);
+          if (!targets.length) return { ok: false, error: `分组「${grp.name}」没有活跃组员` };
+          const results = [];
+          for (let i = 0; i < targets.length; i += 1) {
+            if (i > 0) await new Promise((r) => setTimeout(r, 1800));
+            const r = await sendDirectReplyToAccount(targets[i], text, null, null, true);
+            results.push({ name: targets[i].name, ok: Boolean(r?.ok), reason: r?.reason || '' });
+          }
+          return { ok: results.some((x) => x.ok), group: grp.name, results };
+        }
+
+        // 支持按组员名或 ID 单发
+        const targetKey = String(payload.target || payload.targetId || payload.name || '').trim();
+        if (!targetKey) return { ok: false, error: '请提供 target（组员名称/ID）或 group（分组名称）' };
+        const acc = (state.accounts || []).find(
+          (a) => a.id === targetKey || a.name.toLowerCase() === targetKey.toLowerCase()
+        );
+        if (!acc) return { ok: false, error: `未找到组员: ${targetKey}` };
+        const res = await sendDirectReplyToAccount(acc, text, null, null, true);
+        return { ok: Boolean(res?.ok), target: acc.name, reason: res?.reason || '' };
+      }
+
+      if (action === 'broadcastDrawRule') {
+        const btnId = payload.all === false ? 'broadcastDrawRuleBtn' : 'bridgeBroadcastDrawRuleBtn';
+        document.getElementById(btnId)?.click();
+        return { ok: true, message: '已触发 [生图] 格式规范下发' };
+      }
+
+      if (action === 'poolAction') {
+        const act = String(payload.action || 'reset_expired');
+        const pool = state?.chatgptBridge?.pool || [];
+        const now = Date.now();
+        let count = 0;
+        for (const p of pool) {
+          if (act === 'reset_all' || (p.status === 'cooldown' && (!p.cooldownUntil || p.cooldownUntil <= now))) {
+            p.status = 'available';
+            p.cooldownUntil = 0;
+            count += 1;
+          }
+        }
+        if (typeof persist === 'function') await persist();
+        if (typeof renderBridgePoolList === 'function') renderBridgePoolList();
+        return { ok: true, updated: count, total: pool.length };
+      }
+
+      if (action === 'studioRender') {
+        const inputPath = String(payload.inputPath || '').trim();
+        const preset = String(payload.preset || '').trim();
+        const lang = String(payload.lang || 'uk').trim();
+        if (!inputPath) return { ok: false, error: '请提供 inputPath' };
+        if (window.deskAPI?.studioEnqueueJob) {
+          const res = await window.deskAPI.studioEnqueueJob({ inputPath, preset, lang });
+          return res || { ok: true };
+        }
+        return { ok: false, error: 'studioEnqueueJob 接口不可用' };
+      }
+
+      return { ok: false, error: `未知操作: ${action}` };
+    } catch (err) {
+      return { ok: false, error: err.message || String(err) };
+    }
+  }
+
+  function wireV1611() {
+    document.getElementById('poolHealthCheckBtn')?.addEventListener('click', runPoolHealthCheck);
+    document.getElementById('poolClearAllBtn')?.addEventListener('click', clearAllPoolAccounts);
+
+    const openLcBtn = document.getElementById('openLocalControlBtn');
+    const lcModal = document.getElementById('localControlModal');
+    const lcCloseBtn = document.getElementById('lcCloseBtn');
+    const lcEnabledToggle = document.getElementById('lcEnabledToggle');
+    const lcPortInput = document.getElementById('lcPortInput');
+    const lcTokenInput = document.getElementById('lcTokenInput');
+    const lcCopyTokenBtn = document.getElementById('lcCopyTokenBtn');
+    const lcRegenTokenBtn = document.getElementById('lcRegenTokenBtn');
+    const lcCopyPromptBtn = document.getElementById('lcCopyPromptBtn');
+    const lcSaveBtn = document.getElementById('lcSaveBtn');
+
+    async function refreshLcModal() {
+      if (!window.deskAPI?.localControlGetConfig) return;
+      const cfg = await window.deskAPI.localControlGetConfig();
+      if (cfg && cfg.ok) {
+        if (lcEnabledToggle) lcEnabledToggle.checked = cfg.enabled !== false;
+        if (lcPortInput) lcPortInput.value = String(cfg.port || 17890);
+        if (lcTokenInput) lcTokenInput.value = cfg.token || '';
+      }
+    }
+
+    openLcBtn?.addEventListener('click', async () => {
+      document.getElementById('v165SettingsDropdownMenu')?.classList.add('hidden');
+      await refreshLcModal();
+      lcModal?.classList.remove('hidden');
+    });
+
+    lcCloseBtn?.addEventListener('click', () => lcModal?.classList.add('hidden'));
+
+    lcCopyTokenBtn?.addEventListener('click', async () => {
+      const val = lcTokenInput?.value || '';
+      if (!val) return;
+      await navigator.clipboard.writeText(val).catch(() => {});
+      if (typeof showToast === 'function') showToast('📋 已复制本地控制 Token');
+    });
+
+    lcRegenTokenBtn?.addEventListener('click', async () => {
+      if (!window.deskAPI?.localControlUpdateConfig) return;
+      const cfg = await window.deskAPI.localControlUpdateConfig({ regenerateToken: true });
+      if (cfg && cfg.ok && lcTokenInput) {
+        lcTokenInput.value = cfg.token;
+        if (typeof showToast === 'function') showToast('🔄 已生成新的安全 Token');
+      }
+    });
+
+    lcCopyPromptBtn?.addEventListener('click', async () => {
+      const port = Number(lcPortInput?.value) || 17890;
+      const token = lcTokenInput?.value || '';
+      const guide = buildAntigravityGuidePrompt(port, token);
+      await navigator.clipboard.writeText(guide).catch(() => {});
+      if (typeof showToast === 'function') showToast('📋 已复制 Antigravity 接入指令，可直接粘贴给 Antigravity 使用', 4000);
+    });
+
+    lcSaveBtn?.addEventListener('click', async () => {
+      if (!window.deskAPI?.localControlUpdateConfig) return;
+      const enabled = Boolean(lcEnabledToggle?.checked);
+      const port = Math.max(1024, Math.min(65535, Number(lcPortInput?.value) || 17890));
+      const cfg = await window.deskAPI.localControlUpdateConfig({ enabled, port });
+      if (cfg && cfg.ok) {
+        lcModal?.classList.add('hidden');
+        if (typeof showToast === 'function') {
+          showToast(enabled ? `✅ 本地控制接口已启动（127.0.0.1:${cfg.port}）` : '已关闭本地控制接口', 3500);
+        }
+      }
+    });
+
+    if (window.deskAPI?.onLocalControlExec && window.deskAPI?.sendLocalControlResult) {
+      window.deskAPI.onLocalControlExec(async ({ reqId, action, payload }) => {
+        const result = await handleLocalControlCommand(action, payload);
+        window.deskAPI.sendLocalControlResult({ reqId, result });
+      });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1611, 1200));
+  } else {
+    setTimeout(wireV1611, 1200);
+  }
+})();
+
+
+/* ============================================================================
+ * ⚡ Velo X v0.16.12: 最大并发生图数量即时生效 + 清空等待区
+ * ============================================================================ */
+(function initV1612ConcurrencyControls() {
+  function wireV1612() {
+    const maxConcInput = document.getElementById('bridgeMaxConcurrencyInput');
+    maxConcInput?.addEventListener('change', async () => {
+      const val = Math.max(1, Math.min(20, parseInt(maxConcInput.value, 10) || 3));
+      maxConcInput.value = String(val);
+      state.chatgptBridge = state.chatgptBridge || {};
+      state.chatgptBridge.maxConcurrency = val;
+      if (typeof persist === 'function') await persist();
+      if (typeof scheduleDrawQueuePump === 'function') scheduleDrawQueuePump(100);
+      if (typeof showToast === 'function') showToast(`⚡ 已将最大同时生图数量设为 ${val} 个`);
+    });
+
+    document.getElementById('bridgeClearQueueBtn')?.addEventListener('click', () => {
+      if (Array.isArray(globalDrawQueue)) globalDrawQueue.length = 0;
+      if (typeof persistDrawQueues === 'function') persistDrawQueues();
+      if (typeof renderGlobalDrawQueueUI === 'function') renderGlobalDrawQueueUI();
+      if (typeof showToast === 'function') showToast('🧹 已清空生图等待区');
+    });
+
+    document.getElementById('bridgeRetryAllFailedBtn')?.addEventListener('click', () => {
+      if (typeof retryAllFailedDrawTasks === 'function') retryAllFailedDrawTasks();
+    });
+
+    document.getElementById('bridgeClearFailedBtn')?.addEventListener('click', () => {
+      if (Array.isArray(failedDrawTasks)) failedDrawTasks.length = 0;
+      if (typeof persistDrawQueues === 'function') persistDrawQueues();
+      if (typeof renderGlobalDrawQueueUI === 'function') renderGlobalDrawQueueUI();
+      if (typeof showToast === 'function') showToast('🧹 已清空失败任务区');
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1612, 1300));
+  } else {
+    setTimeout(wireV1612, 1300);
   }
 })();

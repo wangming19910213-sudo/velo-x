@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, session, dialog, shell, powerSaveBlocker, N
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const http = require('http');
 
 if (!app.isPackaged) {
   app.setName('Velo X');
@@ -2962,7 +2963,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.9)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.13)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3571,7 +3572,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.9 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.13 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -3630,4 +3631,261 @@ ipcMain.handle('studio:pickMediaFile', async () => {
   } catch (err) {
     return { ok: false, error: err.message };
   }
+});
+
+
+/* ============================================================================
+ * 🤖 Velo X v0.16.13: 本地自动化控制接口（127.0.0.1 HTTP API + Token 鉴权）
+ * 供 Antigravity / 本地定时脚本读取全员状态、发送消息、下发任务与触发压制
+ * ============================================================================ */
+let localControlServer = null;
+let localControlConfig = {
+  enabled: true,
+  port: 17890,
+  token: ''
+};
+const pendingBridgeCommands = new Map();
+
+function ensureLocalControlConfig() {
+  try {
+    const st = loadState();
+    const lc = st?.localControl || {};
+    let token = String(lc.token || '').trim();
+    if (!token) {
+      token = 'vx_' + cryptoRandomHex(16);
+      st.localControl = {
+        enabled: lc.enabled !== false,
+        port: Number(lc.port) || 17890,
+        token
+      };
+      saveState(st);
+    }
+    localControlConfig = {
+      enabled: lc.enabled !== false,
+      port: Math.max(1024, Math.min(65535, Number(lc.port) || 17890)),
+      token
+    };
+  } catch (_) {
+    if (!localControlConfig.token) {
+      localControlConfig.token = 'vx_' + cryptoRandomHex(16);
+    }
+  }
+  return localControlConfig;
+}
+
+function cryptoRandomHex(bytesLen = 16) {
+  try {
+    return require('crypto').randomBytes(bytesLen).toString('hex');
+  } catch (_) {
+    return Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+}
+
+function sendRendererBridgeCommand(action, payload = {}, timeoutMs = 45000) {
+  return new Promise((resolve) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      resolve({ ok: false, error: 'Velo X 主窗口未就绪' });
+      return;
+    }
+    const reqId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const timer = setTimeout(() => {
+      pendingBridgeCommands.delete(reqId);
+      resolve({ ok: false, error: '执行超时（主界面未响应）' });
+    }, timeoutMs);
+
+    pendingBridgeCommands.set(reqId, (result) => {
+      clearTimeout(timer);
+      pendingBridgeCommands.delete(reqId);
+      resolve(result || { ok: true });
+    });
+
+    mainWindow.webContents.send('localControl:exec', { reqId, action, payload });
+  });
+}
+
+ipcMain.on('localControl:result', (_event, data = {}) => {
+  const cb = pendingBridgeCommands.get(data.reqId);
+  if (cb) cb(data.result);
+});
+
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 2 * 1024 * 1024) req.destroy();
+    });
+    req.on('end', () => {
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (_) {
+        resolve({});
+      }
+    });
+    req.on('error', () => resolve({}));
+  });
+}
+
+function sendJsonRes(res, statusCode, obj) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*'
+  });
+  res.end(JSON.stringify(obj, null, 2));
+}
+
+function startLocalControlServer() {
+  const cfg = ensureLocalControlConfig();
+  if (localControlServer) {
+    try { localControlServer.close(); } catch (_) {}
+    localControlServer = null;
+  }
+  if (!cfg.enabled) return;
+
+  localControlServer = http.createServer(async (req, res) => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Velo-Token',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
+      });
+      res.end();
+      return;
+    }
+
+    const urlObj = new URL(req.url || '/', `http://127.0.0.1:${cfg.port}`);
+    const pathname = urlObj.pathname;
+
+    // 鉴权检查（支持 Header: X-Velo-Token / Authorization: Bearer xxx 或 query ?token=xxx）
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+    const providedToken = String(
+      req.headers['x-velo-token'] || bearer || urlObj.searchParams.get('token') || ''
+    ).trim();
+
+    if (providedToken !== cfg.token) {
+      return sendJsonRes(res, 401, {
+        ok: false,
+        error: 'Unauthorized: 缺少或无效的 X-Velo-Token'
+      });
+    }
+
+    try {
+      if (req.method === 'GET' && pathname === '/api/health') {
+        return sendJsonRes(res, 200, { ok: true, service: 'Velo X Local Control', version: '0.16.13', port: cfg.port });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/status') {
+        const st = loadState();
+        const groups = st.groups || [];
+        const groupMap = Object.fromEntries(groups.map((g) => [g.id, g.name]));
+        const now = Date.now();
+        const accounts = (st.accounts || []).map((a) => ({
+          id: a.id,
+          name: a.name,
+          groupId: a.groupId,
+          groupName: groupMap[a.groupId] || a.groupId,
+          status: a.status || 'idle',
+          resting: Boolean(a.resting),
+          hasUnread: Boolean(a.hasUnread),
+          latestMessage: a.latestMessage || '',
+          latestTime: a.latestTime || '',
+          latestDate: a.latestDate || ''
+        }));
+        const pool = (st.chatgptBridge?.pool || []).map((p) => ({
+          id: p.id,
+          name: p.name,
+          category: p.category || '免费号',
+          status: p.cooldownUntil && p.cooldownUntil > now ? 'cooldown' : (p.status || 'available'),
+          cooldownUntil: p.cooldownUntil || 0,
+          usedCount: Number(p.usedCount || 0)
+        }));
+        return sendJsonRes(res, 200, {
+          ok: true,
+          timestamp: new Date().toISOString(),
+          summary: {
+            totalMembers: accounts.length,
+            unreadCount: accounts.filter((a) => a.hasUnread && !a.resting).length,
+            restingCount: accounts.filter((a) => a.resting).length,
+            poolTotal: pool.length,
+            poolAvailable: pool.filter((p) => p.status === 'available').length
+          },
+          leader: {
+            id: st.leader?.id || 'leader-main',
+            name: st.leader?.name || '组长 Muse',
+            latestMessage: st.leader?.latestMessage || '',
+            latestTime: st.leader?.latestTime || ''
+          },
+          groups,
+          accounts,
+          chatgptPool: pool
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/send') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('send', body, 60000);
+        return sendJsonRes(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/broadcast-draw-rule') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('broadcastDrawRule', body, 60000);
+        return sendJsonRes(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/pool/action') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('poolAction', body, 30000);
+        return sendJsonRes(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/studio/render') {
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('studioRender', body, 30000);
+        return sendJsonRes(res, result.ok ? 200 : 400, result);
+      }
+
+      return sendJsonRes(res, 404, {
+        ok: false,
+        error: `未知接口: ${req.method} ${pathname}`,
+        endpoints: [
+          'GET  /api/health',
+          'GET  /api/status',
+          'POST /api/send',
+          'POST /api/broadcast-draw-rule',
+          'POST /api/pool/action',
+          'POST /api/studio/render'
+        ]
+      });
+    } catch (err) {
+      return sendJsonRes(res, 500, { ok: false, error: err.message || String(err) });
+    }
+  });
+
+  localControlServer.on('error', (err) => {
+    console.warn('[Velo X LocalControl] Server error:', err.message);
+  });
+  localControlServer.listen(cfg.port, '127.0.0.1');
+}
+
+ipcMain.handle('localControl:getConfig', () => {
+  return { ok: true, ...ensureLocalControlConfig() };
+});
+
+ipcMain.handle('localControl:updateConfig', (_event, payload = {}) => {
+  const st = loadState();
+  const cur = ensureLocalControlConfig();
+  const nextEnabled = payload.enabled !== undefined ? Boolean(payload.enabled) : cur.enabled;
+  const nextPort = payload.port ? Math.max(1024, Math.min(65535, Number(payload.port) || 17890)) : cur.port;
+  const nextToken = payload.regenerateToken ? ('vx_' + cryptoRandomHex(16)) : cur.token;
+  st.localControl = { enabled: nextEnabled, port: nextPort, token: nextToken };
+  saveState(st);
+  startLocalControlServer();
+  return { ok: true, ...st.localControl };
+});
+
+app.whenReady().then(() => {
+  setTimeout(startLocalControlServer, 800);
 });

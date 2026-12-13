@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Velo X v0.16.9</title>
+  <title>Velo X v0.16.11</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -19,7 +19,7 @@
     <div class="top-menubar-brand">
       <img src="vx-icon.png" class="top-menubar-logo" alt="Velo X" />
       <span class="top-menubar-name">Velo X</span>
-      <span class="top-menubar-ver">v0.16.9</span>
+      <span class="top-menubar-ver">v0.16.11</span>
     </div>
     <div class="top-menubar-actions">
       <button id="quickLaunchVkChromeBtn" type="button" class="btn-secondary top-menu-btn" title="一键确保 5080 本地服务启动，并贴边弹出专属独立 Chrome 剪辑窗">🚀 专属剪辑窗</button>
@@ -29,6 +29,7 @@
       <button id="openApproverBtn" type="button" class="btn-ghost top-menu-btn">🛡️ 审批与自动回复</button>
       <button id="openGlobalCloudBtn" type="button" class="btn-ghost top-menu-btn">☁️ 云端与表格库</button>
       <button id="broadcastCloudBtn" type="button" class="btn-ghost top-menu-btn" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
+      <button id="broadcastDrawRuleBtn" type="button" class="btn-ghost top-menu-btn" title="一键向当前分组（或全部）组员下发 [生图] 格式规范">🎨 下发生图规范</button>
       <button id="syncAllBtn" type="button" class="btn-ghost top-menu-btn">⟳ 同步已唤醒</button>
       <div class="top-settings-dropdown-wrap">
         <button id="v165SettingsDropdownBtn" type="button" class="btn-ghost top-menu-btn">⚙️ 设置 ▾</button>
@@ -38,6 +39,7 @@
           <button id="openThemeBtn" type="button" class="dropdown-item">🎨 主题与装饰</button>
           <button id="openBackupBtn" type="button" class="dropdown-item">💾 备份与恢复</button>
           <button id="openTableImportBtn" type="button" class="dropdown-item">📊 表格批量导入</button>
+          <button id="openLocalControlBtn" type="button" class="dropdown-item">🤖 本地接口 / Antigravity</button>
           <button id="batchImportChromeBtn" type="button" class="dropdown-item" style="display:none;">📥 Chrome名单</button>
         </div>
       </div>
@@ -529,7 +531,7 @@
 
   <!-- 后台保活 webview 池 -->
   
-    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.9） -->
+    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.11） -->
     
 
     <!-- 📥 选择性导入工程/预设弹窗 -->
@@ -1113,6 +1115,9 @@
           <span>🌐 ChatGPT 共享账号池（按单号独立冷却 · 限流自动切号）</span>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
             <button id="openPoolImportBtn" type="button" class="btn-secondary xs-btn">📊 批量导入号池</button>
+              <button id="bridgeBroadcastDrawRuleBtn" type="button" class="btn-secondary xs-btn" title="一键把 [生图] 触发格式发给全部组员">📨 群发生图规范</button>
+              <button id="poolHealthCheckBtn" type="button" class="btn-secondary xs-btn" title="检查号池冷却到期状态与登录态">🩺 检测号池</button>
+              <button id="poolClearAllBtn" type="button" class="btn-danger xs-btn" title="一键清空当前号池槽位（清理错误导入用）">🧹 清空号池</button>
             <label class="switch-label">
               <input id="bridgeUseSharedPoolToggle" type="checkbox" />
               <span><b>优先使用共享号池</b></span>
@@ -1124,6 +1129,23 @@
         </p>
         <div id="bridgePoolList" class="batch-list" style="max-height: 175px;">
           <div class="muted">暂无共享池账号，可在下方单条添加或点「📊 批量导入号池」。</div>
+        </div>
+        <div id="bridgeGlobalQueueBox" style="margin-top:10px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.5);border:1px solid rgba(148,163,184,0.22);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;flex-wrap:wrap;">
+            <span id="bridgeGlobalQueueTitle" style="font-size:12px;font-weight:600;">⏳ 全局生图等待区（已持久化）：运行中 0 / 3 · 排队中 0</span>
+            <button id="bridgeClearQueueBtn" type="button" class="btn-ghost xs-btn">清空等待区</button>
+          </div>
+          <div id="bridgeGlobalQueueList" class="muted" style="font-size:11px;max-height:110px;overflow-y:auto;">当前等待区空闲</div>
+          <div id="bridgeFailedQueueSection" style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(148,163,184,0.18);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;flex-wrap:wrap;">
+              <span id="bridgeFailedQueueTitle" style="font-size:12px;font-weight:600;color:#fca5a5;">❌ 失败任务区：0 条</span>
+              <div style="display:flex;gap:6px;">
+                <button id="bridgeRetryAllFailedBtn" type="button" class="btn-primary xs-btn">🔁 一键重跑失败项</button>
+                <button id="bridgeClearFailedBtn" type="button" class="btn-ghost xs-btn">清空失败</button>
+              </div>
+            </div>
+            <div id="bridgeFailedQueueList" class="muted" style="font-size:11px;max-height:120px;overflow-y:auto;">暂无失败任务</div>
+          </div>
         </div>
         <div class="pool-add-row">
           <input id="bridgePoolNewNameInput" type="text" placeholder="备注（如：免费-01）" style="width: 120px;" />
@@ -1332,7 +1354,7 @@
     <div id="videokitModal" class="modal hidden">
       <div class="modal-card" style="max-width: 780px; width: 94vw; max-height: 90vh; overflow-y: auto;">
         <div class="modal-header">
-          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.9 · 自动对齐人声与文案）</h3>
+          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.11 · 自动对齐人声与文案）</h3>
           <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
         </div>
         <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
@@ -1548,5 +1570,49 @@
     </div>
   </div>
 
+
+  <!-- 🤖 本地控制接口 / Antigravity 接入弹窗 (v0.16.11) -->
+  <div id="localControlModal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width:640px;">
+      <div class="modal-header">
+        <h3>🤖 本地控制接口（Antigravity / 自动化脚本接入）</h3>
+        <button id="lcCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <p class="hint-text">
+          开启后，Velo X 仅在本机 <code>127.0.0.1</code> 开放安全接口，可让 <b>Antigravity</b> 或本地定时脚本直接巡检组员状态、催单重发、下发任务与触发压制，无需模拟鼠标点击。
+        </p>
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+          <label class="switch-label">
+            <input id="lcEnabledToggle" type="checkbox" checked />
+            <span><b>启用本机控制接口</b></span>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+            <span>监听端口</span>
+            <input id="lcPortInput" type="number" min="1024" max="65535" value="17890" style="width:90px;" />
+          </label>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-size:13px;">安全 Token：</span>
+          <input id="lcTokenInput" type="text" readonly style="flex:1;min-width:220px;font-family:monospace;font-size:12px;" />
+          <button id="lcCopyTokenBtn" type="button" class="btn-secondary xs-btn">📋 复制密钥</button>
+          <button id="lcRegenTokenBtn" type="button" class="btn-ghost xs-btn">🔄 重置密钥</button>
+        </div>
+        <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:8px;padding:10px;font-size:12px;line-height:1.6;">
+          <div style="font-weight:600;margin-bottom:4px;">可用控制接口（请求头携带 <code>X-Velo-Token</code>）：</div>
+          <div>• <code>GET  http://127.0.0.1:17890/api/status</code> — 获取全员消息、未读异常与号池状态</div>
+          <div>• <code>POST http://127.0.0.1:17890/api/send</code> — 向指定组员/分组/组长发消息（支持 <code>{"target":"A8","text":"..."}</code> 或 <code>{"group":"A组","text":"..."}</code>）</div>
+          <div>• <code>POST http://127.0.0.1:17890/api/broadcast-draw-rule</code> — 一键群发 <code>[生图]</code> 规范</div>
+          <div>• <code>POST http://127.0.0.1:17890/api/pool/action</code> — 恢复号池冷却（<code>{"action":"reset_expired"}</code>）</div>
+          <div>• <code>POST http://127.0.0.1:17890/api/studio/render</code> — 推入压制任务（<code>{"preset":"...","inputPath":"...","lang":"uk"}</code>）</div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button id="lcCopyPromptBtn" type="button" class="btn-secondary">📋 复制 Antigravity 接入指令</button>
+          <button id="lcSaveBtn" type="button" class="btn-primary">保存配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
 </body>
+
 </html>
