@@ -80,6 +80,26 @@ contextBridge.exposeInMainWorld('deskAPI', {
     ipcRenderer.on('system:focusAccount', handler);
     return () => ipcRenderer.removeListener('system:focusAccount', handler);
   },
+  updaterGetConfig: () => ipcRenderer.invoke('updater:getConfig'),
+  updaterSaveConfig: (payload) => ipcRenderer.invoke('updater:saveConfig', payload),
+  updaterCheck: (payload) => ipcRenderer.invoke('updater:check', payload),
+  updaterDownloadAndOpen: (payload) => ipcRenderer.invoke('updater:downloadAndOpen', payload),
+  updaterRevealFile: (filePath) => ipcRenderer.invoke('updater:revealFile', filePath),
+  extensionsGetList: () => ipcRenderer.invoke('extensions:getList'),
+  extensionsPickAndAdd: (payload) => ipcRenderer.invoke('extensions:pickAndAdd', payload),
+  extensionsUpdateItem: (payload) => ipcRenderer.invoke('extensions:updateItem', payload),
+  extensionsRemove: (id) => ipcRenderer.invoke('extensions:remove', id),
+  batchGetConfig: () => ipcRenderer.invoke('batch:getConfig'),
+  batchSaveConfig: (payload) => ipcRenderer.invoke('batch:saveConfig', payload),
+  batchFetchCloudSheet: (payload) => ipcRenderer.invoke('batch:fetchCloudSheet', payload),
+  batchUpdateCloudStatus: (payload) => ipcRenderer.invoke('batch:updateCloudStatus', payload),
+  batchReadLocalRefImage: (filePath) => ipcRenderer.invoke('batch:readLocalRefImage', filePath),
+  onUpdaterDownloadProgress: (cb) => {
+    const handler = (_event, payload) => cb(payload);
+    ipcRenderer.on('updater:downloadProgress', handler);
+    return () => ipcRenderer.removeListener('updater:downloadProgress', handler);
+  },
+
   onVkLog: (cb) => {
     const handler = (_event, entry) => cb(entry);
     ipcRenderer.on('videokit:log', handler);

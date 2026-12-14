@@ -2966,7 +2966,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.19)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.22)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3575,7 +3575,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.19 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.22 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -3638,7 +3638,7 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.19: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 🤖 Velo X v0.16.22: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
  * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
@@ -3919,7 +3919,7 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           service: 'Velo X Local Control',
-          version: '0.16.19',
+          version: '0.16.22',
           port: cfg.port,
           paused: Boolean(localControlConfig.paused)
         });
@@ -4196,7 +4196,7 @@ app.whenReady().then(() => {
 });
 
 /* ============================================================================
- * 🖼️ Velo X v0.16.19: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
+ * 🖼️ Velo X v0.16.22: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
  * ============================================================================ */
 ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
   try {
@@ -4260,5 +4260,651 @@ ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
     return { ok: true, images: results };
   } catch (err) {
     return { ok: false, error: err.message || String(err), images: [] };
+  }
+});
+
+/* ============================================================================
+ * 🔄 Velo X v0.16.22: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
+ * ============================================================================ */
+function getUpdaterConfigFile() {
+  return path.join(app.getPath('userData'), 'updater-config.json');
+}
+
+function loadUpdaterConfig() {
+  const defaults = { repo: '', token: '', autoCheckOnStart: true };
+  try {
+    const fp = getUpdaterConfigFile();
+    if (fs.existsSync(fp)) {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      return {
+        repo: String(parsed?.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, ''),
+        token: String(parsed?.token || '').trim(),
+        autoCheckOnStart: parsed?.autoCheckOnStart !== false
+      };
+    }
+  } catch (_) {}
+  return defaults;
+}
+
+function saveUpdaterConfig(cfg = {}) {
+  const next = {
+    repo: String(cfg.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, ''),
+    token: String(cfg.token || '').trim(),
+    autoCheckOnStart: cfg.autoCheckOnStart !== false
+  };
+  try {
+    fs.writeFileSync(getUpdaterConfigFile(), JSON.stringify(next, null, 2), 'utf8');
+  } catch (_) {}
+  return next;
+}
+
+function compareSemver(v1, v2) {
+  const p1 = String(v1 || '0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const p2 = String(v2 || '0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(p1.length, p2.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const a = p1[i] || 0;
+    const b = p2[i] || 0;
+    if (a > b) return 1;
+    if (a < b) return -1;
+  }
+  return 0;
+}
+
+function pickBestReleaseAsset(assets = []) {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  const plat = process.platform;
+  const arch = process.arch;
+  const scored = assets.map((a) => {
+    const name = String(a?.name || '').toLowerCase();
+    let score = 0;
+    if (plat === 'darwin') {
+      if (name.endsWith('.dmg')) score += 50;
+      else if (name.includes('mac') && name.endsWith('.zip')) score += 40;
+      else if (name.endsWith('.zip')) score += 20;
+      if (arch === 'arm64' && (name.includes('arm64') || name.includes('apple'))) score += 15;
+      if (name.endsWith('.exe') || name.includes('win')) score -= 100;
+    } else if (plat === 'win32') {
+      if (name.endsWith('.exe')) score += 50;
+      else if (name.includes('win') && name.endsWith('.zip')) score += 40;
+      else if (name.endsWith('.zip')) score += 20;
+      if (name.endsWith('.dmg') || name.includes('mac')) score -= 100;
+    } else {
+      if (name.endsWith('.appimage') || name.endsWith('.deb') || name.endsWith('.zip')) score += 20;
+    }
+    return { asset: a, score };
+  });
+  scored.sort((x, y) => y.score - x.score);
+  const best = scored[0]?.asset || assets[0];
+  return best
+    ? {
+        name: best.name,
+        size: Number(best.size || 0),
+        downloadUrl: best.browser_download_url || '',
+        apiUrl: best.url || ''
+      }
+    : null;
+}
+
+ipcMain.handle('updater:getConfig', () => {
+  return {
+    ok: true,
+    currentVersion: app.getVersion(),
+    platform: process.platform,
+    ...loadUpdaterConfig()
+  };
+});
+
+ipcMain.handle('updater:saveConfig', (_event, payload = {}) => {
+  const saved = saveUpdaterConfig(payload);
+  return {
+    ok: true,
+    currentVersion: app.getVersion(),
+    platform: process.platform,
+    ...saved
+  };
+});
+
+ipcMain.handle('updater:check', async (_event, override = {}) => {
+  const cfg = { ...loadUpdaterConfig(), ...(override || {}) };
+  const repo = String(cfg.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+  if (!repo || !repo.includes('/')) {
+    return { ok: false, error: '请先填写 GitHub 仓库名（格式：用户名/仓库名）' };
+  }
+  const currentVersion = app.getVersion();
+  const headers = {
+    'User-Agent': `Velo-X/${currentVersion}`,
+    Accept: 'application/vnd.github+json'
+  };
+  if (cfg.token) {
+    headers.Authorization = `Bearer ${cfg.token}`;
+  }
+
+  try {
+    const resp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers });
+    if (resp.status === 404) {
+      return { ok: false, error: '未找到仓库或暂无 Release（若为私有仓库，请填写 GitHub Token）' };
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      return { ok: false, error: `GitHub 鉴权失败或触发频控 (HTTP ${resp.status})，请检查 Token` };
+    }
+    if (!resp.ok) {
+      return { ok: false, error: `检查更新失败 (HTTP ${resp.status})` };
+    }
+    const rel = await resp.json();
+    const latestVersion = String(rel.tag_name || rel.name || '').replace(/^v/i, '').trim();
+    const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+    const asset = pickBestReleaseAsset(rel.assets || []);
+
+    return {
+      ok: true,
+      hasUpdate,
+      currentVersion,
+      latestVersion,
+      releaseName: rel.name || rel.tag_name || '',
+      body: String(rel.body || '').slice(0, 8000),
+      publishedAt: rel.published_at || '',
+      htmlUrl: rel.html_url || `https://github.com/${repo}/releases`,
+      asset
+    };
+  } catch (err) {
+    return { ok: false, error: `网络连接失败：${err.message || err}` };
+  }
+});
+
+ipcMain.handle('updater:downloadAndOpen', async (_event, payload = {}) => {
+  const cfg = loadUpdaterConfig();
+  const token = String(payload.token || cfg.token || '').trim();
+  const assetName = sanitizeFilename(payload.name || `Velo-X-Update-${Date.now()}.zip`);
+  const useApiUrl = Boolean(token && payload.apiUrl);
+  const targetUrl = useApiUrl ? String(payload.apiUrl) : String(payload.downloadUrl || '');
+  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+    return { ok: false, error: '缺少有效的安装包下载地址' };
+  }
+
+  const destPath = path.join(app.getPath('downloads'), assetName);
+  const headers = {
+    'User-Agent': `Velo-X/${app.getVersion()}`,
+    Accept: useApiUrl ? 'application/octet-stream' : '*/*'
+  };
+  if (useApiUrl) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  try {
+    const resp = await fetch(targetUrl, { headers, redirect: 'follow' });
+    if (!resp.ok || !resp.body) {
+      return { ok: false, error: `下载失败 (HTTP ${resp.status})` };
+    }
+    const totalBytes = Number(resp.headers.get('content-length') || payload.size || 0);
+    let receivedBytes = 0;
+    const outStream = fs.createWriteStream(destPath);
+    const reader = resp.body.getReader();
+
+    let lastEmit = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      outStream.write(Buffer.from(value));
+      receivedBytes += value.length;
+      const now = Date.now();
+      if (now - lastEmit > 150) {
+        lastEmit = now;
+        const percent = totalBytes > 0 ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : 0;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('updater:downloadProgress', {
+            percent,
+            receivedBytes,
+            totalBytes
+          });
+        }
+      }
+    }
+    await new Promise((resolve, reject) => {
+      outStream.end(() => resolve());
+      outStream.on('error', reject);
+    });
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('updater:downloadProgress', {
+        percent: 100,
+        receivedBytes,
+        totalBytes: totalBytes || receivedBytes
+      });
+    }
+
+    await shell.openPath(destPath);
+    return { ok: true, filePath: destPath, bytes: receivedBytes };
+  } catch (err) {
+    return { ok: false, error: `下载出错：${err.message || err}` };
+  }
+});
+
+ipcMain.handle('updater:revealFile', (_event, filePath) => {
+  if (filePath && fs.existsSync(filePath)) {
+    shell.showItemInFolder(filePath);
+    return { ok: true };
+  }
+  return { ok: false };
+});
+
+/* ============================================================================
+ * 🧩 Velo X v0.16.22: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
+ * ============================================================================ */
+const loadedExtBySession = new WeakMap(); // Session -> Set<extPath>
+
+function getExtensionsConfigFile() {
+  return path.join(app.getPath('userData'), 'extensions-config.json');
+}
+
+function loadExtensionsConfig() {
+  try {
+    const fp = getExtensionsConfigFile();
+    if (fs.existsSync(fp)) {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (_) {}
+  return [];
+}
+
+function saveExtensionsConfig(list = []) {
+  try {
+    fs.writeFileSync(getExtensionsConfigFile(), JSON.stringify(list, null, 2), 'utf8');
+  } catch (_) {}
+  return list;
+}
+
+function doesScopeMatchPartition(scope, partitionName) {
+  const s = String(scope || 'all').toLowerCase();
+  const p = String(partitionName || '').toLowerCase();
+  if (s === 'all') return true;
+  if (s === 'chatgpt') return p.includes('chatgpt');
+  if (s === 'flow') return p.includes('flow');
+  if (s === 'muse') return !p.includes('chatgpt') && !p.includes('flow');
+  return true;
+}
+
+async function applyExtensionsToSession(ses, partitionName = '') {
+  if (!ses || typeof ses.loadExtension !== 'function') return;
+  const list = loadExtensionsConfig().filter((x) => x && x.enabled !== false && x.path);
+  if (list.length === 0) return;
+
+  let loadedSet = loadedExtBySession.get(ses);
+  if (!loadedSet) {
+    loadedSet = new Set();
+    loadedExtBySession.set(ses, loadedSet);
+  }
+
+  for (const ext of list) {
+    if (!doesScopeMatchPartition(ext.scope, partitionName)) continue;
+    if (loadedSet.has(ext.path)) continue;
+    if (!fs.existsSync(path.join(ext.path, 'manifest.json'))) continue;
+    try {
+      await ses.loadExtension(ext.path, { allowFileAccess: true });
+      loadedSet.add(ext.path);
+    } catch (err) {
+      console.warn('[Velo X Extensions] Failed to load:', ext.path, err.message || err);
+    }
+  }
+}
+
+app.on('web-contents-created', (_event, contents) => {
+  try {
+    if (!contents || !contents.session) return;
+    const ses = contents.session;
+    // Try to infer partition name from storagePath if available
+    const sp = typeof ses.getStoragePath === 'function' ? String(ses.getStoragePath() || '') : '';
+    const partName = sp ? path.basename(sp) : '';
+    applyExtensionsToSession(ses, partName);
+  } catch (_) {}
+});
+
+ipcMain.handle('extensions:getList', () => {
+  return { ok: true, extensions: loadExtensionsConfig() };
+});
+
+ipcMain.handle('extensions:pickAndAdd', async (_event, payload = {}) => {
+  try {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择本地解压版 Chrome 插件文件夹（需包含 manifest.json）',
+      properties: ['openDirectory']
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { ok: false, canceled: true };
+    }
+    const dirPath = res.filePaths[0];
+    const manifestPath = path.join(dirPath, 'manifest.json');
+    if (!fs.existsSync(manifestPath)) {
+      return { ok: false, error: '所选文件夹内未找到 manifest.json，请选择解压后的 Chrome 插件根目录' };
+    }
+    let manifest = {};
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } catch (_) {
+      return { ok: false, error: 'manifest.json 格式无效，无法解析' };
+    }
+
+    const list = loadExtensionsConfig();
+    if (list.some((x) => x.path === dirPath)) {
+      return { ok: false, error: '该插件已在列表中' };
+    }
+
+    const item = {
+      id: `ext_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: String(manifest.name || path.basename(dirPath)),
+      version: String(manifest.version || '1.0'),
+      description: String(manifest.description || '').slice(0, 120),
+      path: dirPath,
+      scope: String(payload.scope || 'all'),
+      enabled: true,
+      addedAt: new Date().toLocaleString('zh-CN', { hour12: false })
+    };
+    list.push(item);
+    saveExtensionsConfig(list);
+    await applyExtensionsToSession(session.defaultSession, '');
+    return { ok: true, item, extensions: list };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('extensions:updateItem', (_event, payload = {}) => {
+  const list = loadExtensionsConfig();
+  const idx = list.findIndex((x) => x.id === payload.id);
+  if (idx === -1) return { ok: false, error: '未找到该插件' };
+  if (payload.enabled !== undefined) list[idx].enabled = Boolean(payload.enabled);
+  if (payload.scope !== undefined) list[idx].scope = String(payload.scope || 'all');
+  saveExtensionsConfig(list);
+  return { ok: true, extensions: list };
+});
+
+ipcMain.handle('extensions:remove', (_event, id) => {
+  const list = loadExtensionsConfig().filter((x) => x.id !== id);
+  saveExtensionsConfig(list);
+  return { ok: true, extensions: list };
+});
+
+/* ============================================================================
+ * 📦 Velo X v0.16.22: 批量任务引擎 & 云端表格同步（待制作 / 制作中 / 已完成）
+ * ============================================================================ */
+function getBatchEngineFile() {
+  return path.join(app.getPath('userData'), 'batch-engine.json');
+}
+
+function loadBatchEngineData() {
+  const defaults = {
+    cloudSheetUrl: '',
+    appsScriptUrl: '',
+    autoPollCloud: false,
+    autoRunPending: false,
+    pollIntervalSec: 30,
+    defaultEngine: 'chatgpt',
+    defaultRatio: '9:16',
+    tasks: []
+  };
+  try {
+    const fp = getBatchEngineFile();
+    if (fs.existsSync(fp)) {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      return {
+        ...defaults,
+        ...(parsed || {}),
+        tasks: Array.isArray(parsed?.tasks) ? parsed.tasks : []
+      };
+    }
+  } catch (_) {}
+  return defaults;
+}
+
+function saveBatchEngineData(data = {}) {
+  const cur = loadBatchEngineData();
+  const next = {
+    ...cur,
+    ...(data || {}),
+    tasks: Array.isArray(data?.tasks) ? data.tasks : cur.tasks
+  };
+  try {
+    fs.writeFileSync(getBatchEngineFile(), JSON.stringify(next, null, 2), 'utf8');
+  } catch (_) {}
+  return next;
+}
+
+function parseCsvRows(csvText) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  const text = String(csvText || '').replace(/^\uFEFF/, '');
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' && next === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+      i += 1;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function normalizeBatchStatus(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s || s === '待制作' || s === 'pending' || s === 'todo' || s === '排队' || s === '未开始' || s === '待处理') return 'pending';
+  if (s === '制作中' || s === 'running' || s === 'processing' || s === '进行中' || s === '生成中') return 'running';
+  if (s === '已完成' || s === 'done' || s === 'completed' || s === 'finished' || s === '完成' || s === 'ok') return 'done';
+  if (s === '失败' || s === 'failed' || s === 'error' || s === '出错') return 'failed';
+  return 'pending';
+}
+
+function normalizeBatchEngine(raw, fallback = 'chatgpt') {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return fallback;
+  if (s.includes('video') || s.includes('视频')) return 'flow_video';
+  if (s.includes('flow')) return 'flow_image';
+  if (s.includes('gpt') || s.includes('chat')) return 'chatgpt';
+  return fallback;
+}
+
+function buildGoogleSheetCsvUrl(rawUrl) {
+  const u = String(rawUrl || '').trim();
+  if (!u) return '';
+  if (u.includes('output=csv') || u.includes('format=csv')) return u;
+  const m = u.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (m) {
+    const id = m[1];
+    const gidMatch = u.match(/[?&#]gid=(\d+)/);
+    const gid = gidMatch ? gidMatch[1] : '0';
+    return `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=${gid}`;
+  }
+  return u;
+}
+
+ipcMain.handle('batch:getConfig', () => {
+  return { ok: true, ...loadBatchEngineData() };
+});
+
+ipcMain.handle('batch:saveConfig', (_event, payload = {}) => {
+  const saved = saveBatchEngineData(payload);
+  return { ok: true, ...saved };
+});
+
+ipcMain.handle('batch:fetchCloudSheet', async (_event, payload = {}) => {
+  const cloudSheetUrl = String(payload.cloudSheetUrl || '').trim();
+  const appsScriptUrl = String(payload.appsScriptUrl || '').trim();
+  const defaultEngine = payload.defaultEngine || 'chatgpt';
+  const defaultRatio = payload.defaultRatio || '9:16';
+
+  if (!cloudSheetUrl && !appsScriptUrl) {
+    return { ok: false, error: '请先填写 Google 表格链接或 Apps Script 接口链接' };
+  }
+
+  try {
+    // 1. 优先支持 Apps Script JSON 接口拉取（双向同步最佳）
+    if (appsScriptUrl && (!cloudSheetUrl || payload.preferAppsScript)) {
+      const parsed = new URL(appsScriptUrl);
+      if (parsed.protocol !== 'https:' || !['script.google.com', 'script.googleusercontent.com'].includes(parsed.hostname.toLowerCase())) {
+        return { ok: false, error: 'Apps Script 链接必须为 https://script.google.com/...' };
+      }
+      const resp = await fetch(appsScriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'listBatchTasks' })
+      });
+      if (!resp.ok) return { ok: false, error: `Apps Script 请求失败 (HTTP ${resp.status})` };
+      const data = await resp.json();
+      const rawList = Array.isArray(data?.tasks) ? data.tasks : (Array.isArray(data) ? data : []);
+      const tasks = rawList
+        .map((r, i) => ({
+          cloudKey: String(r.id || r.rowNumber || `row_${i + 2}`),
+          rowNumber: Number(r.rowNumber || i + 2),
+          prompt: String(r.prompt || r.提示词 || '').trim(),
+          filename: String(r.filename || r.文件名 || '').trim(),
+          engine: normalizeBatchEngine(r.engine || r.引擎, defaultEngine),
+          ratio: String(r.ratio || r.比例 || defaultRatio).trim(),
+          status: normalizeBatchStatus(r.status || r.状态),
+          refPath: String(r.refPath || r.垫图 || r.参考图 || '').trim(),
+          source: 'cloud'
+        }))
+        .filter((t) => t.prompt);
+      return { ok: true, mode: 'apps_script', tasks };
+    }
+
+    // 2. 通过 Google Sheets CSV 导出链接拉取
+    const csvUrl = buildGoogleSheetCsvUrl(cloudSheetUrl);
+    const parsedCsv = new URL(csvUrl);
+    if (parsedCsv.protocol !== 'https:') {
+      return { ok: false, error: '仅支持 HTTPS 云端表格链接' };
+    }
+    const resp = await fetch(csvUrl, {
+      redirect: 'follow',
+      headers: { 'User-Agent': `Velo-X/${app.getVersion()}` }
+    });
+    if (!resp.ok) {
+      return { ok: false, error: `拉取云端表格失败 (HTTP ${resp.status})，请确认表格已开启「知道链接的任何人可查看」` };
+    }
+    const text = await resp.text();
+    if (text.trim().startsWith('<!DOCTYPE html') || text.trim().startsWith('<html')) {
+      return { ok: false, error: '表格需要登录权限，请将 Google 表格共享权限设为「知道链接的任何人可查看」，或使用 Apps Script 接口' };
+    }
+
+    const rows = parseCsvRows(text).filter((r) => r.some((c) => String(c || '').trim() !== ''));
+    if (rows.length < 2) {
+      return { ok: true, mode: 'csv', tasks: [] };
+    }
+
+    const headers = rows[0].map((h) => String(h || '').trim().toLowerCase());
+    const findCol = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
+
+    const idxId = findCol(['单号', '编号', '序号', 'id']);
+    const idxPrompt = findCol(['提示词', 'prompt', '文案', '描述', '指令']);
+    const idxFn = findCol(['文件名', 'filename', '输出名', '名称', 'name']);
+    const idxEngine = findCol(['引擎', 'engine', '平台']);
+    const idxRatio = findCol(['比例', 'ratio', '尺寸']);
+    const idxStatus = findCol(['状态', 'status', '进度']);
+    const idxRef = findCol(['垫图', '参考图', 'ref']);
+
+    const tasks = [];
+    for (let i = 1; i < rows.length; i += 1) {
+      const cols = rows[i];
+      const prompt = String((idxPrompt >= 0 ? cols[idxPrompt] : cols[1] || cols[0]) || '').trim();
+      if (!prompt) continue;
+      const rowNum = i + 1;
+      const rawId = idxId >= 0 ? String(cols[idxId] || '').trim() : '';
+      const cloudKey = rawId || `row_${rowNum}`;
+      const filename = idxFn >= 0 ? String(cols[idxFn] || '').trim() : '';
+      const engine = normalizeBatchEngine(idxEngine >= 0 ? cols[idxEngine] : '', defaultEngine);
+      const ratio = String((idxRatio >= 0 ? cols[idxRatio] : '') || defaultRatio).trim();
+      const status = normalizeBatchStatus(idxStatus >= 0 ? cols[idxStatus] : '待制作');
+      const refPath = idxRef >= 0 ? String(cols[idxRef] || '').trim() : '';
+
+      tasks.push({
+        cloudKey,
+        rowNumber: rowNum,
+        prompt,
+        filename,
+        engine,
+        ratio,
+        status,
+        refPath,
+        source: 'cloud'
+      });
+    }
+    return { ok: true, mode: 'csv', tasks };
+  } catch (err) {
+    return { ok: false, error: `云端同步出错：${err.message || err}` };
+  }
+});
+
+ipcMain.handle('batch:updateCloudStatus', async (_event, payload = {}) => {
+  const appsScriptUrl = String(payload.appsScriptUrl || '').trim();
+  if (!appsScriptUrl) return { ok: false, skipped: true };
+  try {
+    const statusMap = { pending: '待制作', running: '制作中', done: '已完成', failed: '失败' };
+    const statusText = statusMap[payload.status] || String(payload.status || '待制作');
+    return await callAppsScriptBridge({
+      url: appsScriptUrl,
+      action: 'updateBatchStatus',
+      payload: {
+        rowNumber: payload.rowNumber || 0,
+        id: payload.cloudKey || payload.id || '',
+        status: statusText,
+        filename: payload.filename || '',
+        filePath: payload.filePath || '',
+        note: payload.note || '',
+        updatedAt: new Date().toLocaleString('zh-CN', { hour12: false })
+      }
+    });
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('batch:readLocalRefImage', async (_event, filePath) => {
+  try {
+    const p = String(filePath || '').trim();
+    if (!p || !fs.existsSync(p)) return { ok: false };
+    const stat = fs.statSync(p);
+    if (!stat.isFile() || stat.size > 20 * 1024 * 1024) return { ok: false };
+    const ext = path.extname(p).toLowerCase();
+    const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png';
+    const b64 = fs.readFileSync(p).toString('base64');
+    return {
+      ok: true,
+      image: {
+        name: path.basename(p),
+        mimeType: mime,
+        dataUrl: `data:${mime};base64,${b64}`
+      }
+    };
+  } catch (_) {
+    return { ok: false };
   }
 });

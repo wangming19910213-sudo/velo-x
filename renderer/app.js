@@ -1802,12 +1802,26 @@ async function evaluateAutoFollowUp(account, incomingMsg) {
 /* ================= 视图切换 ================= */
 function switchView(view) {
   currentView = view;
+  const viewWorkbenchEl = document.getElementById('viewWorkbench');
+  const viewBatchEngineEl = document.getElementById('viewBatchEngine');
+  const viewComputePoolEl = document.getElementById('viewComputePool');
+  const navWorkbenchBtnEl = document.getElementById('navWorkbenchBtn');
+  const navBatchEngineBtnEl = document.getElementById('navBatchEngineBtn');
+  const navComputePoolBtnEl = document.getElementById('navComputePoolBtn');
+
   viewCommander.classList.toggle('hidden', view !== 'commander');
   viewLeader.classList.toggle('hidden', view !== 'leader');
   if (viewStudio) viewStudio.classList.toggle('hidden', view !== 'studio');
+  if (viewWorkbenchEl) viewWorkbenchEl.classList.toggle('hidden', view !== 'workbench');
+  if (viewBatchEngineEl) viewBatchEngineEl.classList.toggle('hidden', view !== 'batchEngine');
+  if (viewComputePoolEl) viewComputePoolEl.classList.toggle('hidden', view !== 'computePool');
+
   navCommanderBtn.classList.toggle('active', view === 'commander');
   navLeaderBtn.classList.toggle('active', view === 'leader');
   if (navStudioBtn) navStudioBtn.classList.toggle('active', view === 'studio');
+  if (navWorkbenchBtnEl) navWorkbenchBtnEl.classList.toggle('active', view === 'workbench');
+  if (navBatchEngineBtnEl) navBatchEngineBtnEl.classList.toggle('active', view === 'batchEngine');
+  if (navComputePoolBtnEl) navComputePoolBtnEl.classList.toggle('active', view === 'computePool');
 
   if (view === 'leader') {
     if (webviewMap.has(state.leader.id)) mountLeaderWebview();
@@ -1815,6 +1829,12 @@ function switchView(view) {
     renderLeaderPanel();
   } else if (view === 'studio') {
     if (typeof renderStudioMemberChips === 'function') renderStudioMemberChips();
+  } else if (view === 'computePool') {
+    if (typeof window.renderVeloComputePoolView === 'function') window.renderVeloComputePoolView();
+  } else if (view === 'workbench') {
+    if (typeof window.refreshVeloWorkbenchHint === 'function') window.refreshVeloWorkbenchHint();
+  } else if (view === 'batchEngine') {
+    if (typeof window.renderVeloBatchEngineView === 'function') window.renderVeloBatchEngineView();
   } else {
     renderCmdPresetPills();
     renderCommanderFeed();
@@ -6159,6 +6179,7 @@ function pickAvailablePoolAccount(excludeIds = new Set()) {
     .filter((p) => {
       if (excludeIds.has(p.id)) return false;
       if (poolBusyIds.has(p.id)) return false;
+      if (p.disabled) return false;
       if (p.status === 'auth_needed') return false;
       if (p.cooldownUntil && p.cooldownUntil > now) return false;
       return true;
@@ -6642,7 +6663,24 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
     appendBridgeLog(`✅ [${runnerLabel}] 已静默保存${kb}：${saveRes.filePath}`);
     showToast(`✅ [${account.name}] 已保存 ${saveRes.relativePath || saveRes.filename}`, 4200);
 
-    if (cfg.autoReplyMuse !== false) {
+    if (account?.isBatchEngine) {
+      if (typeof window.onVeloBatchTaskStatus === 'function') {
+        window.onVeloBatchTaskStatus(account.batchTaskId, 'done', {
+          filename: saveRes.filename,
+          filePath: saveRes.filePath
+        });
+      }
+    } else if (account?.isStudioWorkbench) {
+      if (typeof window.onVeloWorkbenchResult === 'function') {
+        window.onVeloWorkbenchResult({
+          engine: 'ChatGPT',
+          filename: saveRes.filename,
+          filePath: saveRes.filePath,
+          prompt: promptText,
+          time: new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        });
+      }
+    } else if (cfg.autoReplyMuse !== false) {
       const delaySec = Math.max(0, Math.min(120, Number(cfg.syncDelaySeconds ?? 15)));
       if (delaySec > 0) {
         appendBridgeLog(`⏳ [${account.name}] 等待 ${delaySec} 秒让 Google Drive 完成云端同步...`);
@@ -6739,6 +6777,12 @@ let drawSchedulerTimer = null;
 const MAX_DRAW_AUTO_RETRIES = 2;
 
 function resolveAccountForDrawJob(job) {
+  if (job?.accountId === 'studio-workbench') {
+    return { id: 'studio-workbench', name: '自由创作台', groupId: 'studio', isStudioWorkbench: true };
+  }
+  if (job?.accountId === 'batch-engine') {
+    return { id: 'batch-engine', name: '批量引擎', groupId: 'batch', isBatchEngine: true, batchTaskId: job.batchTaskId || '' };
+  }
   if (!job) return null;
   if (job.account && job.account.id) return job.account;
   const found = (state?.accounts || []).find(
@@ -6758,6 +6802,7 @@ function serializeDrawJob(job) {
     retries: Number(job.retries || 0),
     excludedPoolIds: Array.isArray(job.excludedPoolIds) ? job.excludedPoolIds : [],
     refImages: Array.isArray(job.refImages) ? job.refImages.map((r) => ({ url: r.url || '', dataUrl: r.dataUrl || '' })) : [],
+    batchTaskId: job.batchTaskId || '',
     createdAt: job.createdAt || Date.now()
   };
 }
@@ -6965,6 +7010,7 @@ function pumpGlobalDrawQueue() {
         });
         bumpDailyStat('imgFail');
         appendBridgeLog(`❌ [${accObj.name}] ${stuckJob.filename} 最终失败：${errMsg}`);
+        if (stuckJob.batchTaskId && typeof window.onVeloBatchTaskStatus === 'function') window.onVeloBatchTaskStatus(stuckJob.batchTaskId, 'failed', { note: errMsg });
         persistDrawQueues();
         continue;
       }
@@ -7029,6 +7075,7 @@ function pumpGlobalDrawQueue() {
             if (typeof patchEntityRowDOM === 'function') patchEntityRowDOM(accObj, false);
             bumpDailyStat('imgFail');
             appendBridgeLog(`❌ [${accObj.name}] 最终失败（已转入失败任务区可一键重跑）：${job.filename} — ${reason}`);
+            if (job.batchTaskId && typeof window.onVeloBatchTaskStatus === 'function') window.onVeloBatchTaskStatus(job.batchTaskId, 'failed', { note: reason });
             triggerSystemAlert(`❌ 生图失败 [${accObj.name}]`, `${job.filename}：${reason}`, true);
             showToast(`❌ [${accObj.name}] ${job.filename} 失败，可在桥接弹窗一键重跑`, 4500);
           }
@@ -7047,7 +7094,7 @@ function pumpGlobalDrawQueue() {
   renderGlobalDrawQueueUI();
 }
 
-function enqueueGlobalDrawTask(account, promptText, filename, refImages = []) {
+function enqueueGlobalDrawTask(account, promptText, filename, refImages = [], extra = {}) {
   const maxC = getMaxDrawConcurrency();
   const cleanRefs = Array.isArray(refImages) ? refImages.slice(0, 4) : [];
   globalDrawQueue.push({
@@ -7057,6 +7104,7 @@ function enqueueGlobalDrawTask(account, promptText, filename, refImages = []) {
     promptText,
     filename,
     refImages: cleanRefs,
+    batchTaskId: extra?.batchTaskId || account?.batchTaskId || '',
     retries: 0,
     excludedPoolIds: [],
     createdAt: Date.now()
@@ -7582,6 +7630,7 @@ function pickAvailableFlowPoolAccount(excludeIds = new Set()) {
     .filter((p) => {
       if (excludeIds.has(p.id)) return false;
       if (flowPoolBusyIds.has(p.id)) return false;
+      if (p.disabled) return false;
       if (p.status === 'auth_needed') return false;
       if (p.cooldownUntil && p.cooldownUntil > now) return false;
       return true;
@@ -8043,7 +8092,24 @@ async function executeFlowBridge(account, mediaType, promptText, filename, exclu
     appendBridgeLog(`✅ [${runnerLabel}] Google Flow ${mediaLabel}已静默保存${kb}：${saveRes.filePath}`);
     showToast(`✅ [${account.name}] Flow ${mediaLabel}已保存：${saveRes.relativePath || saveRes.filename}`, 4200);
 
-    if (fCfg.autoReplyMuse !== false) {
+    if (account?.isBatchEngine) {
+      if (typeof window.onVeloBatchTaskStatus === 'function') {
+        window.onVeloBatchTaskStatus(account.batchTaskId, 'done', {
+          filename: saveRes.filename,
+          filePath: saveRes.filePath
+        });
+      }
+    } else if (account?.isStudioWorkbench) {
+      if (typeof window.onVeloWorkbenchResult === 'function') {
+        window.onVeloWorkbenchResult({
+          engine: isVideo ? 'Flow 视频' : 'Flow 图片',
+          filename: saveRes.filename,
+          filePath: saveRes.filePath,
+          prompt: promptText,
+          time: new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        });
+      }
+    } else if (fCfg.autoReplyMuse !== false) {
       const delaySec = Math.max(0, Math.min(120, Number(fCfg.syncDelaySeconds ?? 15)));
       if (delaySec > 0) {
         appendBridgeLog(`⏳ [${account.name}] 等待 ${delaySec} 秒让云端同步...`);
@@ -11714,5 +11780,1136 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1612, 1300));
   } else {
     setTimeout(wireV1612, 1300);
+  }
+})();
+
+/* ============================================================================
+ * 🔄 Velo X v0.16.20: GitHub Releases 联网检查更新前端模块
+ * ============================================================================ */
+(function initV1620OnlineUpdater() {
+  let latestReleaseData = null;
+  let lastDownloadedPath = '';
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return '';
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function wireUpdater() {
+    const openBtn = document.getElementById('openUpdaterBtn');
+    const modal = document.getElementById('updaterModal');
+    const closeBtn = document.getElementById('updaterCloseBtn');
+    const verBadge = document.getElementById('updaterCurrentVerBadge');
+    const repoInput = document.getElementById('updaterRepoInput');
+    const tokenInput = document.getElementById('updaterTokenInput');
+    const autoCheckToggle = document.getElementById('updaterAutoCheckToggle');
+    const saveBtn = document.getElementById('updaterSaveBtn');
+    const checkNowBtn = document.getElementById('updaterCheckNowBtn');
+    const statusBox = document.getElementById('updaterStatusBox');
+    const notesWrap = document.getElementById('updaterNotesWrap');
+    const notesPre = document.getElementById('updaterNotesPre');
+    const progWrap = document.getElementById('updaterProgressWrap');
+    const progText = document.getElementById('updaterProgressText');
+    const progPct = document.getElementById('updaterProgressPct');
+    const progBar = document.getElementById('updaterProgressBar');
+    const openRelBtn = document.getElementById('updaterOpenReleaseBtn');
+    const revealBtn = document.getElementById('updaterRevealBtn');
+    const downloadBtn = document.getElementById('updaterDownloadBtn');
+
+    async function loadCfg() {
+      if (!window.deskAPI?.updaterGetConfig) return null;
+      const cfg = await window.deskAPI.updaterGetConfig();
+      if (cfg && cfg.ok) {
+        if (verBadge) verBadge.textContent = `当前 v${cfg.currentVersion || '0.16.20'}`;
+        if (repoInput) repoInput.value = cfg.repo || '';
+        if (tokenInput) tokenInput.value = cfg.token || '';
+        if (autoCheckToggle) autoCheckToggle.checked = cfg.autoCheckOnStart !== false;
+      }
+      return cfg;
+    }
+
+    async function runCheck(silentIfNoUpdate = false) {
+      if (!window.deskAPI?.updaterCheck) return;
+      const repo = (repoInput?.value || '').trim();
+      const token = (tokenInput?.value || '').trim();
+      if (!repo) {
+        if (!silentIfNoUpdate && statusBox) {
+          statusBox.innerHTML = '<span style="color:#fbbf24;">⚠️ 请先填写 GitHub 仓库名（例如 <code>用户名/Velo-X</code>）并点击保存。</span>';
+        }
+        return;
+      }
+
+      if (!silentIfNoUpdate && statusBox) {
+        statusBox.textContent = '⏳ 正在连接 GitHub Releases 检查最新版本...';
+      }
+      if (checkNowBtn) checkNowBtn.disabled = true;
+
+      const res = await window.deskAPI.updaterCheck({ repo, token });
+      if (checkNowBtn) checkNowBtn.disabled = false;
+
+      if (!res || !res.ok) {
+        if (!silentIfNoUpdate && statusBox) {
+          statusBox.innerHTML = `<span style="color:#fca5a5;">❌ ${escapeHtml(res?.error || '检查更新失败')}</span>`;
+        }
+        return;
+      }
+
+      latestReleaseData = res;
+      if (openRelBtn && res.htmlUrl) openRelBtn.classList.remove('hidden');
+
+      if (res.hasUpdate) {
+        const assetInfo = res.asset ? `（安装包：${res.asset.name} · ${formatBytes(res.asset.size)}）` : '';
+        if (statusBox) {
+          statusBox.innerHTML = `<span style="color:#4ade80;font-weight:600;">🎉 发现新版本 v${escapeHtml(res.latestVersion)}</span>（当前 v${escapeHtml(res.currentVersion)}）${escapeHtml(assetInfo)}`;
+        }
+        if (notesWrap && notesPre) {
+          notesPre.textContent = res.body || '暂无更新说明';
+          notesWrap.classList.remove('hidden');
+        }
+        if (downloadBtn && res.asset && (res.asset.downloadUrl || res.asset.apiUrl)) {
+          downloadBtn.classList.remove('hidden');
+          downloadBtn.disabled = false;
+          downloadBtn.textContent = `⬇️ 一键下载 ${res.asset.name}`;
+        }
+        if (silentIfNoUpdate) {
+          if (typeof showToast === 'function') {
+            showToast(`🎉 发现 Velo X 新版本 v${res.latestVersion}，可在「设置 → 检查联网更新」一键下载`, 6000);
+          }
+          if (openBtn) openBtn.textContent = `🔄 发现新版本 v${res.latestVersion}`;
+        }
+      } else {
+        if (!silentIfNoUpdate && statusBox) {
+          statusBox.innerHTML = `<span style="color:#4ade80;">✅ 当前已是最新版本（v${escapeHtml(res.currentVersion)}）</span>`;
+        }
+        if (notesWrap) notesWrap.classList.add('hidden');
+        if (downloadBtn) downloadBtn.classList.add('hidden');
+      }
+    }
+
+    openBtn?.addEventListener('click', async () => {
+      document.getElementById('v165SettingsDropdownMenu')?.classList.add('hidden');
+      await loadCfg();
+      modal?.classList.remove('hidden');
+      if (repoInput?.value?.trim()) runCheck(false);
+    });
+
+    closeBtn?.addEventListener('click', () => modal?.classList.add('hidden'));
+
+    saveBtn?.addEventListener('click', async () => {
+      if (!window.deskAPI?.updaterSaveConfig) return;
+      await window.deskAPI.updaterSaveConfig({
+        repo: repoInput?.value || '',
+        token: tokenInput?.value || '',
+        autoCheckOnStart: Boolean(autoCheckToggle?.checked)
+      });
+      if (typeof showToast === 'function') showToast('✅ 更新仓库设置已保存');
+    });
+
+    checkNowBtn?.addEventListener('click', async () => {
+      await window.deskAPI?.updaterSaveConfig?.({
+        repo: repoInput?.value || '',
+        token: tokenInput?.value || '',
+        autoCheckOnStart: Boolean(autoCheckToggle?.checked)
+      });
+      await runCheck(false);
+    });
+
+    openRelBtn?.addEventListener('click', () => {
+      if (latestReleaseData?.htmlUrl) {
+        window.deskAPI?.openExternal?.(latestReleaseData.htmlUrl);
+      }
+    });
+
+    revealBtn?.addEventListener('click', () => {
+      if (lastDownloadedPath) {
+        window.deskAPI?.updaterRevealFile?.(lastDownloadedPath);
+      }
+    });
+
+    downloadBtn?.addEventListener('click', async () => {
+      if (!latestReleaseData?.asset || !window.deskAPI?.updaterDownloadAndOpen) return;
+      downloadBtn.disabled = true;
+      downloadBtn.textContent = '⏳ 正在下载安装包...';
+      if (progWrap) progWrap.classList.remove('hidden');
+      if (progBar) progBar.style.width = '0%';
+      if (progPct) progPct.textContent = '0%';
+      if (progText) progText.textContent = `正在下载 ${latestReleaseData.asset.name}...`;
+
+      const res = await window.deskAPI.updaterDownloadAndOpen({
+        ...latestReleaseData.asset,
+        token: (tokenInput?.value || '').trim()
+      });
+
+      downloadBtn.disabled = false;
+      if (res && res.ok) {
+        lastDownloadedPath = res.filePath || '';
+        downloadBtn.textContent = '✅ 已下载并打开';
+        if (revealBtn && lastDownloadedPath) revealBtn.classList.remove('hidden');
+        if (statusBox) {
+          statusBox.innerHTML = `<span style="color:#4ade80;">✅ 安装包已下载到下载目录并自动打开：<code>${escapeHtml(lastDownloadedPath)}</code></span>`;
+        }
+        if (typeof showToast === 'function') showToast('✅ 新版本已下载并打开，请按提示完成安装/解压', 4500);
+      } else {
+        downloadBtn.textContent = '⬇️ 重试下载';
+        if (statusBox) {
+          statusBox.innerHTML = `<span style="color:#fca5a5;">❌ ${escapeHtml(res?.error || '下载失败')}</span>`;
+        }
+      }
+    });
+
+    window.deskAPI?.onUpdaterDownloadProgress?.((p) => {
+      if (!p) return;
+      const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+      if (progBar) progBar.style.width = `${pct}%`;
+      if (progPct) progPct.textContent = `${pct}%`;
+      if (progText) {
+        progText.textContent = `已下载 ${formatBytes(p.receivedBytes)}${p.totalBytes ? ' / ' + formatBytes(p.totalBytes) : ''}`;
+      }
+    });
+
+    // 启动 5 秒后若已配置仓库且开启自动检查，静默检测一次新版本
+    setTimeout(async () => {
+      const cfg = await loadCfg();
+      if (cfg && cfg.ok && cfg.repo && cfg.autoCheckOnStart !== false) {
+        runCheck(true);
+      }
+    }, 5000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireUpdater, 1400));
+  } else {
+    setTimeout(wireUpdater, 1400);
+  }
+})();
+
+/* ============================================================================
+ * 🎨⚡🧩 Velo X v0.16.21: 自由创作台 + 账号算力池大屏 + 本地 Chrome 插件管理
+ * ============================================================================ */
+(function initV1621WorkbenchPoolAndExtensions() {
+  let wbRefImages = []; // [{ name, mimeType, dataUrl }]
+  let wbResults = [];
+  let cpActiveTab = 'chatgpt'; // 'chatgpt' | 'flow'
+
+  function renderWbRefZone() {
+    const zone = document.getElementById('wbRefDropZone');
+    if (!zone) return;
+    if (wbRefImages.length === 0) {
+      zone.innerHTML = '<span class="muted" style="font-size:12px;">点击或将多张参考图拖入此处（不选则走纯提示词生图）</span>';
+      return;
+    }
+    zone.innerHTML = wbRefImages
+      .map(
+        (img, idx) => `
+      <div style="position:relative;width:72px;height:72px;border-radius:8px;overflow:hidden;border:1px solid rgba(148,163,184,0.35);">
+        <img src="${img.dataUrl}" style="width:100%;height:100%;object-fit:cover;" title="${escapeHtml(img.name)}" />
+        <button type="button" data-wb-del="${idx}" style="position:absolute;top:2px;right:2px;width:18px;height:18px;border:none;border-radius:50%;background:rgba(0,0,0,0.75);color:#fff;font-size:11px;cursor:pointer;line-height:1;">×</button>
+      </div>`
+      )
+      .join('');
+    zone.querySelectorAll('[data-wb-del]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const i = Number(btn.getAttribute('data-wb-del'));
+        wbRefImages.splice(i, 1);
+        renderWbRefZone();
+      });
+    });
+  }
+
+  function addFilesToWbRefs(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith('image/'));
+    for (const f of files) {
+      if (wbRefImages.length >= 8) break;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (wbRefImages.length < 8 && typeof reader.result === 'string') {
+          wbRefImages.push({
+            name: f.name || `ref_${Date.now()}.png`,
+            mimeType: f.type || 'image/png',
+            dataUrl: reader.result
+          });
+          renderWbRefZone();
+        }
+      };
+      reader.readAsDataURL(f);
+    }
+  }
+
+  function renderWbResults() {
+    const listEl = document.getElementById('wbResultList');
+    if (!listEl) return;
+    if (wbResults.length === 0) {
+      listEl.innerHTML = '<div class="muted" style="font-size:12px;padding:16px 0;text-align:center;">暂无成片记录，在左侧提交任务后将实时显示在这里</div>';
+      return;
+    }
+    listEl.innerHTML = wbResults
+      .map(
+        (item, idx) => `
+      <div style="padding:8px 10px;border-radius:8px;background:rgba(30,41,59,0.65);border:1px solid rgba(148,163,184,0.2);font-size:12px;display:flex;flex-direction:column;gap:4px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span><b>[${escapeHtml(item.engine)}]</b> ${escapeHtml(item.filename)}</span>
+          <span class="muted" style="font-size:11px;">${escapeHtml(item.time)}</span>
+        </div>
+        <div class="muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(item.prompt || '')}</div>
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="button" class="btn-ghost xs-btn" data-wb-reveal="${idx}">📂 打开所在文件夹</button>
+        </div>
+      </div>`
+      )
+      .join('');
+    listEl.querySelectorAll('[data-wb-reveal]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const it = wbResults[Number(btn.getAttribute('data-wb-reveal'))];
+        if (it?.filePath) window.deskAPI?.updaterRevealFile?.(it.filePath);
+      });
+    });
+  }
+
+  window.onVeloWorkbenchResult = (item) => {
+    wbResults.unshift(item);
+    if (wbResults.length > 50) wbResults.length = 50;
+    renderWbResults();
+    window.refreshVeloWorkbenchHint?.();
+  };
+
+  window.refreshVeloWorkbenchHint = () => {
+    const hint = document.getElementById('wbQueueHint');
+    if (!hint) return;
+    const running = typeof activeDrawWorkers === 'number' ? activeDrawWorkers : 0;
+    const waiting = Array.isArray(globalDrawQueue) ? globalDrawQueue.length : 0;
+    const maxC = typeof getMaxDrawConcurrency === 'function' ? getMaxDrawConcurrency() : 3;
+    hint.textContent = `当前算力池运行 ${running}/${maxC}，等待区排队 ${waiting} 项`;
+  };
+
+  // ===== ⚡ 账号算力池大屏渲染 =====
+  function renderComputePoolView() {
+    const isGpt = cpActiveTab === 'chatgpt';
+    const pool = isGpt ? (state?.chatgptBridge?.pool || []) : (state?.flowBridge?.pool || []);
+    const busySet = isGpt ? poolBusyIds : flowPoolBusyIds;
+    const now = Date.now();
+
+    let avail = 0;
+    let busy = 0;
+    let blocked = 0;
+    let totalUsed = 0;
+
+    for (const p of pool) {
+      totalUsed += Number(p.usedCount || 0);
+      if (busySet.has(p.id)) busy += 1;
+      else if (p.disabled || p.status === 'auth_needed' || (p.cooldownUntil && p.cooldownUntil > now)) blocked += 1;
+      else avail += 1;
+    }
+
+    const waitingCnt = Array.isArray(globalDrawQueue) ? globalDrawQueue.length : 0;
+    const elTotal = document.getElementById('cpStatTotal');
+    const elAvail = document.getElementById('cpStatAvail');
+    const elBlocked = document.getElementById('cpStatBlocked');
+    const elUsage = document.getElementById('cpStatUsage');
+    if (elTotal) elTotal.textContent = String(pool.length);
+    if (elAvail) elAvail.textContent = `${avail} / ${busy}`;
+    if (elBlocked) elBlocked.textContent = String(blocked);
+    if (elUsage) elUsage.textContent = `${totalUsed} / ${waitingCnt}`;
+
+    const tabGpt = document.getElementById('cpTabGptBtn');
+    const tabFlow = document.getElementById('cpTabFlowBtn');
+    if (tabGpt && tabFlow) {
+      tabGpt.className = isGpt ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
+      tabFlow.className = !isGpt ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
+    }
+
+    const listEl = document.getElementById('cpAccountList');
+    if (!listEl) return;
+    if (pool.length === 0) {
+      listEl.innerHTML = `<div class="muted" style="font-size:12.5px;padding:24px;text-align:center;">当前 ${isGpt ? 'ChatGPT' : 'Google Flow'} 号池为空，点击上方「＋ 添加独立槽位」或「📋 批量导入 Cookie」开始配置</div>`;
+      return;
+    }
+
+    listEl.innerHTML = pool
+      .map((p, idx) => {
+        const isBusy = busySet.has(p.id);
+        const isCooling = p.cooldownUntil && p.cooldownUntil > now;
+        let badgeHtml = '<span style="color:#4ade80;font-weight:600;">🟢 可用</span>';
+        if (isBusy) badgeHtml = '<span style="color:#38bdf8;font-weight:600;">🔵 生成中</span>';
+        else if (p.disabled) badgeHtml = '<span style="color:#94a3b8;font-weight:600;">⏸️ 已停用</span>';
+        else if (p.status === 'auth_needed') badgeHtml = '<span style="color:#f87171;font-weight:600;">🔐 需验证/登录</span>';
+        else if (isCooling) {
+          const mins = Math.max(1, Math.ceil((p.cooldownUntil - now) / 60000));
+          badgeHtml = `<span style="color:#fbbf24;font-weight:600;">⏳ 冷却中 (${mins}分)</span>`;
+        }
+        return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:10px;background:rgba(15,23,42,0.58);border:1px solid rgba(148,163,184,0.2);flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:12px;min-width:240px;">
+            <span class="muted" style="font-size:12px;width:24px;">#${idx + 1}</span>
+            <div>
+              <div style="font-weight:600;font-size:13.5px;">${escapeHtml(p.name || '未命名槽位')} <span class="badge" style="font-size:10.5px;margin-left:4px;">${escapeHtml(p.category || '免费号')}</span></div>
+              <div class="muted" style="font-size:11.5px;margin-top:2px;">累计出图：${Number(p.usedCount || 0)} 次</div>
+            </div>
+          </div>
+          <div style="min-width:110px;font-size:12.5px;">${badgeHtml}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn-secondary xs-btn" data-cp-open="${p.id}">🌐 唤醒/登录</button>
+            <button type="button" class="btn-ghost xs-btn" data-cp-reset="${p.id}">🔄 恢复可用</button>
+            <button type="button" class="btn-ghost xs-btn" data-cp-toggle="${p.id}">${p.disabled ? '▶️ 启用' : '⏸️ 停用'}</button>
+            <button type="button" class="btn-ghost xs-btn" style="color:#fca5a5;" data-cp-del="${p.id}">🗑</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-cp-open]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-cp-open');
+        const acc = pool.find((x) => x.id === id);
+        if (!acc) return;
+        if (isGpt && typeof openPoolAccountChatGptWindow === 'function') openPoolAccountChatGptWindow(acc);
+        else if (!isGpt && typeof openFlowPoolAccountWindow === 'function') openFlowPoolAccountWindow(acc);
+      });
+    });
+
+    listEl.querySelectorAll('[data-cp-reset]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-cp-reset');
+        const acc = pool.find((x) => x.id === id);
+        if (!acc) return;
+        acc.status = 'available';
+        acc.cooldownUntil = 0;
+        acc.disabled = false;
+        await persist();
+        renderComputePoolView();
+        if (isGpt && typeof renderBridgePoolList === 'function') renderBridgePoolList();
+        if (!isGpt && typeof renderFlowPoolList === 'function') renderFlowPoolList();
+        if (typeof showToast === 'function') showToast(`✅ 已恢复 ${acc.name} 为可用状态`);
+      });
+    });
+
+    listEl.querySelectorAll('[data-cp-toggle]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-cp-toggle');
+        const acc = pool.find((x) => x.id === id);
+        if (!acc) return;
+        acc.disabled = !acc.disabled;
+        await persist();
+        renderComputePoolView();
+        if (typeof showToast === 'function') showToast(acc.disabled ? `⏸️ 已停用 ${acc.name}` : `▶️ 已启用 ${acc.name}`);
+      });
+    });
+
+    listEl.querySelectorAll('[data-cp-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-cp-del');
+        if (isGpt) {
+          state.chatgptBridge.pool = (state.chatgptBridge.pool || []).filter((x) => x.id !== id);
+        } else {
+          state.flowBridge.pool = (state.flowBridge.pool || []).filter((x) => x.id !== id);
+        }
+        await persist();
+        renderComputePoolView();
+        if (isGpt && typeof renderBridgePoolList === 'function') renderBridgePoolList();
+        if (!isGpt && typeof renderFlowPoolList === 'function') renderFlowPoolList();
+      });
+    });
+  }
+  window.renderVeloComputePoolView = renderComputePoolView;
+
+  // ===== 🧩 本地 Chrome 插件管理 =====
+  async function renderExtensionsList() {
+    const box = document.getElementById('extListContainer');
+    if (!box || !window.deskAPI?.extensionsGetList) return;
+    const res = await window.deskAPI.extensionsGetList();
+    const list = res?.extensions || [];
+    if (list.length === 0) {
+      box.innerHTML = '<div class="muted" style="font-size:12px;padding:12px;text-align:center;">暂未添加本地 Chrome 插件</div>';
+      return;
+    }
+    const scopeLabels = { all: '全部核心分区', muse: '仅 Muse', chatgpt: '仅 ChatGPT', flow: '仅 Flow' };
+    box.innerHTML = list
+      .map(
+        (ext) => `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);flex-wrap:wrap;">
+        <div style="flex:1;min-width:220px;">
+          <div style="font-weight:600;font-size:13px;">🧩 ${escapeHtml(ext.name)} <span class="badge" style="font-size:10.5px;">v${escapeHtml(ext.version)}</span></div>
+          <div class="muted" style="font-size:11px;margin-top:2px;word-break:break-all;">${escapeHtml(ext.path)}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="badge" style="font-size:11px;">${escapeHtml(scopeLabels[ext.scope] || ext.scope)}</span>
+          <label class="switch-label" style="font-size:12px;">
+            <input type="checkbox" data-ext-toggle="${ext.id}" ${ext.enabled !== false ? 'checked' : ''} />
+            <span>启用</span>
+          </label>
+          <button type="button" class="btn-ghost xs-btn" style="color:#fca5a5;" data-ext-del="${ext.id}">移除</button>
+        </div>
+      </div>`
+      )
+      .join('');
+
+    box.querySelectorAll('[data-ext-toggle]').forEach((chk) => {
+      chk.addEventListener('change', async () => {
+        await window.deskAPI.extensionsUpdateItem({ id: chk.getAttribute('data-ext-toggle'), enabled: chk.checked });
+        if (typeof showToast === 'function') showToast('插件状态已更新（新唤醒窗口或重启后生效）');
+      });
+    });
+
+    box.querySelectorAll('[data-ext-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await window.deskAPI.extensionsRemove(btn.getAttribute('data-ext-del'));
+        await renderExtensionsList();
+        if (typeof showToast === 'function') showToast('已移除该本地插件');
+      });
+    });
+  }
+
+  function wireV1621() {
+    document.getElementById('navWorkbenchBtn')?.addEventListener('click', () => switchView('workbench'));
+    document.getElementById('navComputePoolBtn')?.addEventListener('click', () => switchView('computePool'));
+
+    document.getElementById('wbGoPoolBtn')?.addEventListener('click', () => switchView('computePool'));
+    document.getElementById('wbOpenBridgeBtn')?.addEventListener('click', () => document.getElementById('openBridgeBtn')?.click());
+
+    const refInput = document.getElementById('wbRefFileInput');
+    const refZone = document.getElementById('wbRefDropZone');
+    document.getElementById('wbPickRefBtn')?.addEventListener('click', () => refInput?.click());
+    document.getElementById('wbClearRefBtn')?.addEventListener('click', () => {
+      wbRefImages = [];
+      renderWbRefZone();
+    });
+    refZone?.addEventListener('click', () => refInput?.click());
+    refZone?.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      refZone.style.borderColor = '#38bdf8';
+    });
+    refZone?.addEventListener('dragleave', () => {
+      refZone.style.borderColor = 'rgba(148,163,184,0.35)';
+    });
+    refZone?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      refZone.style.borderColor = 'rgba(148,163,184,0.35)';
+      addFilesToWbRefs(e.dataTransfer?.files);
+    });
+    refInput?.addEventListener('change', () => {
+      addFilesToWbRefs(refInput.files);
+      refInput.value = '';
+    });
+
+    document.getElementById('wbClearHistoryBtn')?.addEventListener('click', () => {
+      wbResults = [];
+      renderWbResults();
+    });
+
+    document.getElementById('wbSubmitBtn')?.addEventListener('click', async () => {
+      const promptRaw = (document.getElementById('wbPromptInput')?.value || '').trim();
+      if (!promptRaw) {
+        if (typeof showToast === 'function') showToast('⚠️ 请先输入提示词');
+        return;
+      }
+      const engine = document.getElementById('wbEngineSelect')?.value || 'chatgpt';
+      const ratio = document.getElementById('wbRatioSelect')?.value || '';
+      const fnPrefix = (document.getElementById('wbFilenameInput')?.value || '').trim().replace(/[\\/:*?"<>|]/g, '_');
+      const count = Math.max(1, Math.min(8, Number(document.getElementById('wbBatchCountInput')?.value) || 1));
+
+      const finalPrompt = ratio && !promptRaw.includes(ratio) ? `${ratio}比例，${promptRaw}` : promptRaw;
+      const studioAcc = { id: 'studio-workbench', name: '自由创作台', groupId: 'studio', isStudioWorkbench: true };
+      const refsCopy = wbRefImages.map((r) => ({ name: r.name, mimeType: r.mimeType, dataUrl: r.dataUrl }));
+      const ts = Date.now();
+
+      if (engine === 'chatgpt') {
+        for (let i = 0; i < count; i += 1) {
+          const suffix = count > 1 ? `_${i + 1}` : '';
+          const fn = fnPrefix ? `${fnPrefix}${suffix}.png` : `studio_${ts}${suffix}.png`;
+          enqueueGlobalDrawTask(studioAcc, finalPrompt, fn, refsCopy);
+        }
+        window.refreshVeloWorkbenchHint?.();
+        if (typeof showToast === 'function') showToast(`🚀 已提交 ${count} 项任务到 ChatGPT 算力池排队`, 3500);
+      } else {
+        const mediaType = engine === 'flow_video' ? 'video' : 'image';
+        const ext = mediaType === 'video' ? '.mp4' : '.png';
+        for (let i = 0; i < count; i += 1) {
+          const suffix = count > 1 ? `_${i + 1}` : '';
+          const fn = fnPrefix ? `${fnPrefix}${suffix}${ext}` : `studio_flow_${ts}${suffix}${ext}`;
+          executeFlowBridge(studioAcc, mediaType, finalPrompt, fn, new Set(), refsCopy);
+        }
+        if (typeof showToast === 'function') showToast(`🌊 已提交 ${count} 项任务到 Google Flow 算力池`, 3500);
+      }
+    });
+
+    document.getElementById('cpTabGptBtn')?.addEventListener('click', () => {
+      cpActiveTab = 'chatgpt';
+      renderComputePoolView();
+    });
+    document.getElementById('cpTabFlowBtn')?.addEventListener('click', () => {
+      cpActiveTab = 'flow';
+      renderComputePoolView();
+    });
+    document.getElementById('cpAddSlotBtn')?.addEventListener('click', async () => {
+      const isGpt = cpActiveTab === 'chatgpt';
+      if (isGpt) {
+        if (!state.chatgptBridge) state.chatgptBridge = { pool: [] };
+        if (!Array.isArray(state.chatgptBridge.pool)) state.chatgptBridge.pool = [];
+        const n = state.chatgptBridge.pool.length + 1;
+        state.chatgptBridge.pool.push({ id: `pool_${Date.now()}`, name: `ChatGPT号#${n}`, category: '免费号', status: 'available', usedCount: 0 });
+      } else {
+        if (!state.flowBridge) state.flowBridge = { pool: [] };
+        if (!Array.isArray(state.flowBridge.pool)) state.flowBridge.pool = [];
+        const n = state.flowBridge.pool.length + 1;
+        state.flowBridge.pool.push({ id: `fpool_${Date.now()}`, name: `Flow号#${n}`, category: 'Google号', status: 'available', usedCount: 0 });
+      }
+      await persist();
+      renderComputePoolView();
+      if (typeof showToast === 'function') showToast('✅ 已新增独立算力槽位');
+    });
+    document.getElementById('cpBatchImportBtn')?.addEventListener('click', () => {
+      document.getElementById('poolBatchImportBtn')?.click();
+    });
+    document.getElementById('cpHealthCheckBtn')?.addEventListener('click', () => {
+      document.getElementById('poolHealthCheckBtn')?.click();
+      setTimeout(renderComputePoolView, 300);
+    });
+    document.getElementById('cpRecoverAllBtn')?.addEventListener('click', async () => {
+      const pool = cpActiveTab === 'chatgpt' ? (state?.chatgptBridge?.pool || []) : (state?.flowBridge?.pool || []);
+      pool.forEach((p) => {
+        p.status = 'available';
+        p.cooldownUntil = 0;
+      });
+      await persist();
+      renderComputePoolView();
+      if (typeof showToast === 'function') showToast('🔄 已恢复当前号池全部冷却账号');
+    });
+    document.getElementById('cpClearAllBtn')?.addEventListener('click', async () => {
+      if (cpActiveTab === 'chatgpt') state.chatgptBridge.pool = [];
+      else state.flowBridge.pool = [];
+      await persist();
+      renderComputePoolView();
+      if (typeof showToast === 'function') showToast('🧹 已清空当前号池');
+    });
+
+    const extModal = document.getElementById('extensionsModal');
+    document.getElementById('openExtensionsBtn')?.addEventListener('click', async () => {
+      document.getElementById('v165SettingsDropdownMenu')?.classList.add('hidden');
+      await renderExtensionsList();
+      extModal?.classList.remove('hidden');
+    });
+    document.getElementById('extCloseBtn')?.addEventListener('click', () => extModal?.classList.add('hidden'));
+    document.getElementById('extPickAddBtn')?.addEventListener('click', async () => {
+      if (!window.deskAPI?.extensionsPickAndAdd) return;
+      const scope = document.getElementById('extDefaultScopeSelect')?.value || 'all';
+      const res = await window.deskAPI.extensionsPickAndAdd({ scope });
+      if (res && res.ok) {
+        await renderExtensionsList();
+        if (typeof showToast === 'function') showToast(`🧩 已添加插件：${res.item.name}（新开窗口或重启生效）`, 4000);
+      } else if (res && !res.canceled) {
+        if (typeof showToast === 'function') showToast(`❌ ${res.error || '添加失败'}`, 4000);
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1621, 1500));
+  } else {
+    setTimeout(wireV1621, 1500);
+  }
+})();
+
+/* ============================================================================
+ * 📦 Velo X v0.16.22: 批量任务引擎 & 云端表格同步前端模块
+ * ============================================================================ */
+(function initV1622BatchEngine() {
+  let batchState = {
+    cloudSheetUrl: '',
+    appsScriptUrl: '',
+    autoPollCloud: false,
+    autoRunPending: false,
+    pollIntervalSec: 30,
+    defaultEngine: 'chatgpt',
+    defaultRatio: '9:16',
+    tasks: []
+  };
+  let activeFilter = 'all';
+  let pollTimer = null;
+
+  const APPS_SCRIPT_TEMPLATE = `// 部署方式：Google 表格 -> 扩展程序 -> Apps Script -> 粘贴保存 -> 部署为 Web 应用（访问权限选“任何人”）
+function doPost(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  var req = JSON.parse(e.postData.contents || '{}');
+  var values = sheet.getDataRange().getValues();
+  if (values.length < 1) return jsonOut({ ok: false, error: '空表格' });
+  var headers = values[0].map(function(h){ return String(h || '').trim().toLowerCase(); });
+  var colOf = function(keys){
+    for (var i = 0; i < headers.length; i++) {
+      for (var k = 0; k < keys.length; k++) if (headers[i].indexOf(keys[k]) !== -1) return i;
+    }
+    return -1;
+  };
+  var cId = colOf(['单号','编号','id']);
+  var cPrompt = colOf(['提示词','prompt','文案']);
+  var cFn = colOf(['文件名','filename']);
+  var cStatus = colOf(['状态','status']);
+  var cRatio = colOf(['比例','ratio']);
+  var cEngine = colOf(['引擎','engine']);
+  var cRef = colOf(['垫图','参考图','ref']);
+
+  if (req.action === 'listBatchTasks') {
+    var tasks = [];
+    for (var r = 1; r < values.length; r++) {
+      var row = values[r];
+      var prompt = cPrompt >= 0 ? String(row[cPrompt] || '').trim() : '';
+      if (!prompt) continue;
+      tasks.push({
+        rowNumber: r + 1,
+        id: cId >= 0 ? String(row[cId] || '').trim() : ('row_' + (r + 1)),
+        prompt: prompt,
+        filename: cFn >= 0 ? String(row[cFn] || '').trim() : '',
+        status: cStatus >= 0 ? String(row[cStatus] || '待制作').trim() : '待制作',
+        ratio: cRatio >= 0 ? String(row[cRatio] || '9:16').trim() : '9:16',
+        engine: cEngine >= 0 ? String(row[cEngine] || 'chatgpt').trim() : 'chatgpt',
+        refPath: cRef >= 0 ? String(row[cRef] || '').trim() : ''
+      });
+    }
+    return jsonOut({ ok: true, tasks: tasks });
+  }
+
+  if (req.action === 'updateBatchStatus' && cStatus >= 0) {
+    var targetRow = Number(req.rowNumber || 0);
+    if (!targetRow && req.id && cId >= 0) {
+      for (var j = 1; j < values.length; j++) {
+        if (String(values[j][cId] || '').trim() === String(req.id)) { targetRow = j + 1; break; }
+      }
+    }
+    if (targetRow >= 2) {
+      sheet.getRange(targetRow, cStatus + 1).setValue(req.status || '已完成');
+      if (req.filename && cFn >= 0 && !String(sheet.getRange(targetRow, cFn + 1).getValue() || '').trim()) {
+        sheet.getRange(targetRow, cFn + 1).setValue(req.filename);
+      }
+      return jsonOut({ ok: true, rowNumber: targetRow });
+    }
+    return jsonOut({ ok: false, error: '未定位到对应行' });
+  }
+  return jsonOut({ ok: false, error: '未知操作' });
+}
+function jsonOut(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}`;
+
+  async function saveBatch() {
+    if (!window.deskAPI?.batchSaveConfig) return;
+    await window.deskAPI.batchSaveConfig(batchState);
+  }
+
+  function statusBadgeHtml(st) {
+    if (st === 'pending') return '<span style="color:#fbbf24;font-weight:600;">🟡 待制作</span>';
+    if (st === 'running') return '<span style="color:#38bdf8;font-weight:600;">🔵 制作中</span>';
+    if (st === 'done') return '<span style="color:#4ade80;font-weight:600;">🟢 已完成</span>';
+    return '<span style="color:#f87171;font-weight:600;">🔴 失败</span>';
+  }
+
+  function engineLabel(eng) {
+    if (eng === 'flow_video') return 'Flow视频';
+    if (eng === 'flow_image') return 'Flow图片';
+    return 'ChatGPT图';
+  }
+
+  function renderBatchView() {
+    const tasks = batchState.tasks || [];
+    const cAll = tasks.length;
+    const cPending = tasks.filter((t) => t.status === 'pending').length;
+    const cRunning = tasks.filter((t) => t.status === 'running').length;
+    const cDone = tasks.filter((t) => t.status === 'done').length;
+    const cFailed = tasks.filter((t) => t.status === 'failed').length;
+
+    const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setTxt('beCountAll', String(cAll));
+    setTxt('beCountPending', String(cPending));
+    setTxt('beCountRunning', String(cRunning));
+    setTxt('beCountDone', `${cDone} / ${cFailed}`);
+
+    const filterNames = { all: '全部', pending: '待制作', running: '制作中', done: '已完成/失败' };
+    setTxt('beTableTitle', `📋 任务队列明细（当前筛选：${filterNames[activeFilter] || '全部'}）`);
+
+    const filtered = tasks.filter((t) => {
+      if (activeFilter === 'all') return true;
+      if (activeFilter === 'done') return t.status === 'done' || t.status === 'failed';
+      return t.status === activeFilter;
+    });
+
+    const listEl = document.getElementById('beTaskList');
+    if (!listEl) return;
+    if (filtered.length === 0) {
+      listEl.innerHTML = '<div class="muted" style="font-size:12px;padding:24px;text-align:center;">当前筛选下暂无任务</div>';
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((t, idx) => {
+        const srcBadge = t.source === 'cloud'
+          ? `<span class="badge" style="font-size:10px;background:rgba(56,189,248,0.18);color:#7dd3fc;">☁️ 云端${t.rowNumber ? ' #' + t.rowNumber : ''}</span>`
+          : '<span class="badge" style="font-size:10px;">✍️ 手动</span>';
+        const fnShow = t.filename || '(自动命名)';
+        const noteHtml = t.note ? `<div style="color:#fca5a5;font-size:11px;margin-top:2px;">⚠️ ${escapeHtml(t.note)}</div>` : '';
+        return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:8px;background:rgba(30,41,59,0.58);border:1px solid rgba(148,163,184,0.18);flex-wrap:wrap;">
+          <div style="flex:1;min-width:280px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="muted" style="font-size:11px;">#${idx + 1}</span>
+              ${srcBadge}
+              <span class="badge" style="font-size:10.5px;">${escapeHtml(engineLabel(t.engine))}${t.ratio ? ' · ' + escapeHtml(t.ratio) : ''}</span>
+              <span style="font-size:12px;font-weight:600;">${escapeHtml(fnShow)}</span>
+            </div>
+            <div class="muted" style="font-size:11.5px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:580px;" title="${escapeHtml(t.prompt)}">${escapeHtml(t.prompt)}</div>
+            ${noteHtml}
+          </div>
+          <div style="min-width:86px;font-size:12.5px;">${statusBadgeHtml(t.status)}</div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            ${t.status === 'pending' || t.status === 'failed' ? `<button type="button" class="btn-primary xs-btn" data-be-run="${t.id}">▶ 制作</button>` : ''}
+            ${t.status !== 'done' ? `<button type="button" class="btn-ghost xs-btn" data-be-done="${t.id}">✓ 标已完成</button>` : ''}
+            ${t.filePath ? `<button type="button" class="btn-secondary xs-btn" data-be-open="${t.id}">📂 文件</button>` : ''}
+            <button type="button" class="btn-ghost xs-btn" style="color:#fca5a5;" data-be-del="${t.id}">🗑</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-be-run]').forEach((btn) => {
+      btn.addEventListener('click', () => dispatchSingleBatchTask(btn.getAttribute('data-be-run')));
+    });
+    listEl.querySelectorAll('[data-be-done]').forEach((btn) => {
+      btn.addEventListener('click', () => window.onVeloBatchTaskStatus(btn.getAttribute('data-be-done'), 'done', {}));
+    });
+    listEl.querySelectorAll('[data-be-open]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = (batchState.tasks || []).find((x) => x.id === btn.getAttribute('data-be-open'));
+        if (t?.filePath) window.deskAPI?.updaterRevealFile?.(t.filePath);
+      });
+    });
+    listEl.querySelectorAll('[data-be-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-be-del');
+        batchState.tasks = (batchState.tasks || []).filter((x) => x.id !== id);
+        await saveBatch();
+        renderBatchView();
+      });
+    });
+  }
+  window.renderVeloBatchEngineView = renderBatchView;
+
+  window.onVeloBatchTaskStatus = async (taskId, nextStatus, meta = {}) => {
+    if (!taskId) return;
+    const t = (batchState.tasks || []).find((x) => x.id === taskId);
+    if (!t) return;
+    t.status = nextStatus;
+    if (meta.filename) t.filename = meta.filename;
+    if (meta.filePath) t.filePath = meta.filePath;
+    t.note = meta.note || '';
+    t.updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    await saveBatch();
+    renderBatchView();
+
+    if (t.source === 'cloud' && batchState.appsScriptUrl && window.deskAPI?.batchUpdateCloudStatus) {
+      window.deskAPI.batchUpdateCloudStatus({
+        appsScriptUrl: batchState.appsScriptUrl,
+        rowNumber: t.rowNumber,
+        cloudKey: t.cloudKey,
+        id: t.id,
+        status: nextStatus,
+        filename: t.filename,
+        filePath: t.filePath,
+        note: t.note
+      }).catch(() => {});
+    }
+  };
+
+  async function dispatchSingleBatchTask(taskId) {
+    const t = (batchState.tasks || []).find((x) => x.id === taskId);
+    if (!t || t.status === 'running') return;
+
+    await window.onVeloBatchTaskStatus(t.id, 'running', { note: '' });
+
+    let refs = [];
+    if (t.refPath) {
+      if (/^https?:\/\//i.test(t.refPath)) {
+        refs = [{ url: t.refPath, dataUrl: '' }];
+      } else if (window.deskAPI?.batchReadLocalRefImage) {
+        const r = await window.deskAPI.batchReadLocalRefImage(t.refPath);
+        if (r && r.ok && r.image) refs = [r.image];
+      }
+    }
+
+    const finalPrompt = t.ratio && !t.prompt.includes(t.ratio) ? `${t.ratio}比例，${t.prompt}` : t.prompt;
+    const ext = t.engine === 'flow_video' ? '.mp4' : '.png';
+    let fn = (t.filename || '').trim().replace(/[\\/:*?"<>|]/g, '_');
+    if (!fn) fn = `batch_${t.cloudKey || Date.now()}${ext}`;
+    else if (!/\.(png|jpg|jpeg|webp|mp4|webm|mov)$/i.test(fn)) fn += ext;
+
+    const batchAcc = {
+      id: 'batch-engine',
+      name: '批量引擎',
+      groupId: 'batch',
+      isBatchEngine: true,
+      batchTaskId: t.id
+    };
+
+    if (t.engine === 'chatgpt') {
+      enqueueGlobalDrawTask(batchAcc, finalPrompt, fn, refs, { batchTaskId: t.id });
+    } else {
+      const mediaType = t.engine === 'flow_video' ? 'video' : 'image';
+      const ok = await executeFlowBridge(batchAcc, mediaType, finalPrompt, fn, new Set(), refs);
+      if (!ok) {
+        await window.onVeloBatchTaskStatus(t.id, 'failed', { note: 'Google Flow 调度失败或号池不可用' });
+      }
+    }
+  }
+
+  async function runAllPendingTasks() {
+    const pending = (batchState.tasks || []).filter((t) => t.status === 'pending');
+    if (pending.length === 0) {
+      if (typeof showToast === 'function') showToast('当前没有「待制作」状态的任务');
+      return;
+    }
+    for (const t of pending) {
+      await dispatchSingleBatchTask(t.id);
+    }
+    if (typeof showToast === 'function') showToast(`🚀 已派发 ${pending.length} 条待制作任务至共享算力池`, 3500);
+  }
+
+  async function syncFromCloud(silent = false) {
+    if (!window.deskAPI?.batchFetchCloudSheet) return;
+    const hintEl = document.getElementById('beCloudStatusHint');
+    if (!batchState.cloudSheetUrl && !batchState.appsScriptUrl) {
+      if (!silent && hintEl) hintEl.textContent = '⚠️ 请先填写云端表格链接';
+      return;
+    }
+    if (!silent && hintEl) hintEl.textContent = '⏳ 正在拉取云端任务...';
+
+    const res = await window.deskAPI.batchFetchCloudSheet({
+      cloudSheetUrl: batchState.cloudSheetUrl,
+      appsScriptUrl: batchState.appsScriptUrl,
+      defaultEngine: batchState.defaultEngine,
+      defaultRatio: batchState.defaultRatio
+    });
+
+    if (!res || !res.ok) {
+      if (hintEl) hintEl.innerHTML = `<span style="color:#fca5a5;">❌ ${escapeHtml(res?.error || '同步失败')}</span>`;
+      return;
+    }
+
+    const incoming = Array.isArray(res.tasks) ? res.tasks : [];
+    let added = 0;
+    let updated = 0;
+
+    for (const item of incoming) {
+      const existing = (batchState.tasks || []).find((x) => x.source === 'cloud' && x.cloudKey === item.cloudKey);
+      if (existing) {
+        existing.prompt = item.prompt;
+        if (item.filename) existing.filename = item.filename;
+        existing.rowNumber = item.rowNumber;
+        existing.engine = item.engine;
+        existing.ratio = item.ratio;
+        existing.refPath = item.refPath;
+        if (existing.status !== 'running' && existing.status !== 'done') {
+          existing.status = item.status;
+        }
+        updated += 1;
+      } else {
+        batchState.tasks.push({
+          id: `bt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          cloudKey: item.cloudKey,
+          rowNumber: item.rowNumber,
+          prompt: item.prompt,
+          filename: item.filename,
+          engine: item.engine,
+          ratio: item.ratio,
+          status: item.status,
+          refPath: item.refPath,
+          source: 'cloud',
+          filePath: '',
+          note: ''
+        });
+        added += 1;
+      }
+    }
+
+    await saveBatch();
+    renderBatchView();
+    const tStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    if (hintEl) {
+      hintEl.innerHTML = `<span style="color:#4ade80;">✅ ${tStr} 已同步云端（新增 ${added}，更新 ${updated}）</span>`;
+    }
+    if (batchState.autoRunPending) {
+      const pendingCnt = (batchState.tasks || []).filter((t) => t.status === 'pending').length;
+      if (pendingCnt > 0) runAllPendingTasks();
+    }
+  }
+
+  function resetPollTimer() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (batchState.autoPollCloud && (batchState.cloudSheetUrl || batchState.appsScriptUrl)) {
+      const sec = Math.max(10, Math.min(600, Number(batchState.pollIntervalSec) || 30));
+      pollTimer = setInterval(() => syncFromCloud(true), sec * 1000);
+    }
+  }
+
+  function parseManualLines(rawText) {
+    const lines = String(rawText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const added = [];
+    for (const line of lines) {
+      const sep = line.includes('|') || line.includes('｜') ? /[|｜]/ : (line.includes('\t') ? /\t/ : null);
+      const parts = sep ? line.split(sep).map((s) => s.trim()) : [line];
+      const prompt = parts[0] || '';
+      if (!prompt) continue;
+      const filename = parts[1] || '';
+      const ratio = parts[2] !== undefined ? parts[2] : batchState.defaultRatio;
+      const engRaw = (parts[3] || '').toLowerCase();
+      let engine = batchState.defaultEngine;
+      if (engRaw.includes('video') || engRaw.includes('视频')) engine = 'flow_video';
+      else if (engRaw.includes('flow')) engine = 'flow_image';
+      else if (engRaw.includes('gpt')) engine = 'chatgpt';
+
+      added.push({
+        id: `bt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        cloudKey: '',
+        rowNumber: 0,
+        prompt,
+        filename,
+        engine,
+        ratio,
+        status: 'pending',
+        refPath: parts[4] || '',
+        source: 'manual',
+        filePath: '',
+        note: ''
+      });
+    }
+    return added;
+  }
+
+  async function wireV1622() {
+    document.getElementById('navBatchEngineBtn')?.addEventListener('click', () => switchView('batchEngine'));
+
+    if (window.deskAPI?.batchGetConfig) {
+      const cfg = await window.deskAPI.batchGetConfig();
+      if (cfg && cfg.ok) {
+        batchState = { ...batchState, ...cfg, tasks: Array.isArray(cfg.tasks) ? cfg.tasks : [] };
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+        const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+        setVal('beCloudSheetUrlInput', batchState.cloudSheetUrl || '');
+        setVal('beAppsScriptUrlInput', batchState.appsScriptUrl || '');
+        setVal('bePollIntervalInput', String(batchState.pollIntervalSec || 30));
+        setVal('beDefaultEngineSelect', batchState.defaultEngine || 'chatgpt');
+        setVal('beDefaultRatioSelect', batchState.defaultRatio || '9:16');
+        setChk('beAutoPollToggle', batchState.autoPollCloud);
+        setChk('beAutoRunToggle', batchState.autoRunPending);
+        renderBatchView();
+        resetPollTimer();
+      }
+    }
+
+    const bindFilter = (id, f) => {
+      document.getElementById(id)?.addEventListener('click', () => {
+        activeFilter = f;
+        renderBatchView();
+      });
+    };
+    bindFilter('beFilterAllCard', 'all');
+    bindFilter('beFilterPendingCard', 'pending');
+    bindFilter('beFilterRunningCard', 'running');
+    bindFilter('beFilterDoneCard', 'done');
+
+    const readCloudInputs = () => {
+      batchState.cloudSheetUrl = (document.getElementById('beCloudSheetUrlInput')?.value || '').trim();
+      batchState.appsScriptUrl = (document.getElementById('beAppsScriptUrlInput')?.value || '').trim();
+      batchState.autoPollCloud = Boolean(document.getElementById('beAutoPollToggle')?.checked);
+      batchState.autoRunPending = Boolean(document.getElementById('beAutoRunToggle')?.checked);
+      batchState.pollIntervalSec = Math.max(10, Math.min(600, Number(document.getElementById('bePollIntervalInput')?.value) || 30));
+      batchState.defaultEngine = document.getElementById('beDefaultEngineSelect')?.value || 'chatgpt';
+      batchState.defaultRatio = document.getElementById('beDefaultRatioSelect')?.value || '';
+    };
+
+    document.getElementById('beSaveCloudBtn')?.addEventListener('click', async () => {
+      readCloudInputs();
+      await saveBatch();
+      resetPollTimer();
+      if (typeof showToast === 'function') showToast('✅ 云端表格同步设置已保存');
+    });
+
+    document.getElementById('beSyncNowBtn')?.addEventListener('click', async () => {
+      readCloudInputs();
+      await saveBatch();
+      resetPollTimer();
+      await syncFromCloud(false);
+    });
+
+    document.getElementById('beCopyAppsScriptBtn')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(APPS_SCRIPT_TEMPLATE);
+        if (typeof showToast === 'function') showToast('📋 已复制 Google Apps Script 双向回写脚本', 3500);
+      } catch (_) {}
+    });
+
+    document.getElementById('beAddManualBtn')?.addEventListener('click', async () => {
+      readCloudInputs();
+      const inputEl = document.getElementById('beManualInput');
+      const items = parseManualLines(inputEl?.value || '');
+      if (items.length === 0) {
+        if (typeof showToast === 'function') showToast('⚠️ 请输入至少一行任务提示词');
+        return;
+      }
+      batchState.tasks.push(...items);
+      if (inputEl) inputEl.value = '';
+      await saveBatch();
+      renderBatchView();
+      if (typeof showToast === 'function') showToast(`✅ 已加入 ${items.length} 条「待制作」任务`);
+    });
+
+    const csvInput = document.getElementById('beCsvFileInput');
+    document.getElementById('beImportFileBtn')?.addEventListener('click', () => csvInput?.click());
+    csvInput?.addEventListener('change', () => {
+      const f = csvInput.files?.[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        readCloudInputs();
+        const items = parseManualLines(String(reader.result || ''));
+        if (items.length > 0) {
+          batchState.tasks.push(...items);
+          await saveBatch();
+          renderBatchView();
+          if (typeof showToast === 'function') showToast(`📂 已从文件导入 ${items.length} 条任务`);
+        }
+      };
+      reader.readAsText(f, 'utf-8');
+      csvInput.value = '';
+    });
+
+    document.getElementById('beRunAllPendingBtn')?.addEventListener('click', () => runAllPendingTasks());
+    document.getElementById('beRetryFailedBtn')?.addEventListener('click', async () => {
+      const failed = (batchState.tasks || []).filter((t) => t.status === 'failed');
+      if (failed.length === 0) {
+        if (typeof showToast === 'function') showToast('当前没有失败任务');
+        return;
+      }
+      for (const t of failed) {
+        await dispatchSingleBatchTask(t.id);
+      }
+      if (typeof showToast === 'function') showToast(`🔁 已重新派发 ${failed.length} 条失败任务`);
+    });
+    document.getElementById('beClearDoneBtn')?.addEventListener('click', async () => {
+      batchState.tasks = (batchState.tasks || []).filter((t) => t.status !== 'done');
+      await saveBatch();
+      renderBatchView();
+    });
+    document.getElementById('beClearAllBtn')?.addEventListener('click', async () => {
+      batchState.tasks = [];
+      await saveBatch();
+      renderBatchView();
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1622, 1600));
+  } else {
+    setTimeout(wireV1622, 1600);
   }
 })();
