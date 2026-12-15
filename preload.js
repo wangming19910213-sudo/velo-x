@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('deskAPI', {
   getState: () => ipcRenderer.invoke('state:get'),
@@ -48,6 +48,31 @@ contextBridge.exposeInMainWorld('deskAPI', {
   studioScanPresetDir: (payload) => ipcRenderer.invoke('studio:scanPresetDir', payload),
   studioRenamePresetFile: (payload) => ipcRenderer.invoke('studio:renamePresetFile', payload),
   studioOpenFolder: (payload) => ipcRenderer.invoke('studio:openFolder', payload),
+  // ===== ☁️ 智能压制工作台（云端样式库 + 按日期目录 + 纯文案字幕 v0.16.31） =====
+  cloudFetchCatalog: (payload) => ipcRenderer.invoke('cloud:fetchCatalog', payload),
+  cloudResolveItem: (payload) => ipcRenderer.invoke('cloud:resolveItem', payload),
+  cloudResolvePlan: (payload) => ipcRenderer.invoke('cloud:resolvePlan', payload),
+  cloudLoadWorkbenchState: () => ipcRenderer.invoke('cloud:loadWorkbenchState'),
+  cloudSaveWorkbenchState: (payload) => ipcRenderer.invoke('cloud:saveWorkbenchState', payload),
+  cloudScanDateFolders: (payload) => ipcRenderer.invoke('cloud:scanDateFolders', payload),
+  cloudPreviewTextSubtitles: (payload) => ipcRenderer.invoke('cloud:previewTextSubtitles', payload),
+  cloudEnqueueSmartJob: (payload) => ipcRenderer.invoke('cloud:enqueueSmartJob', payload),
+  cloudPickWatermarkImage: () => ipcRenderer.invoke('cloud:pickWatermarkImage'),
+  cloudPickAnyFile: (payload) => ipcRenderer.invoke('cloud:pickAnyFile', payload),
+  getPathForFile: (file) => {
+    try {
+      if (webUtils && typeof webUtils.getPathForFile === 'function' && file) {
+        const p = webUtils.getPathForFile(file);
+        if (p) return p;
+      }
+    } catch (_) {}
+    return (file && file.path) ? String(file.path) : '';
+  },
+  onCloudStylePicked: (cb) => {
+    const handler = (_event, payload) => cb(payload);
+    ipcRenderer.on('cloud:stylePicked', handler);
+    return () => ipcRenderer.removeListener('cloud:stylePicked', handler);
+  },
   appSetBadgeCount: (count) => ipcRenderer.invoke('app:setBadgeCount', count),
   shellOpenPath: (filePath) => ipcRenderer.invoke('shell:openPath', filePath),
   shellShowItemInFolder: (filePath) => ipcRenderer.invoke('shell:showItemInFolder', filePath),
@@ -94,6 +119,13 @@ contextBridge.exposeInMainWorld('deskAPI', {
   batchFetchCloudSheet: (payload) => ipcRenderer.invoke('batch:fetchCloudSheet', payload),
   batchUpdateCloudStatus: (payload) => ipcRenderer.invoke('batch:updateCloudStatus', payload),
   batchReadLocalRefImage: (filePath) => ipcRenderer.invoke('batch:readLocalRefImage', filePath),
+  batchPickExcelFile: () => ipcRenderer.invoke('batch:pickExcelFile'),
+  batchCreateExcelTemplate: () => ipcRenderer.invoke('batch:createExcelTemplate'),
+  batchPickServiceAccountKey: () => ipcRenderer.invoke('batch:pickServiceAccountKey'),
+  batchClearServiceAccountKey: () => ipcRenderer.invoke('batch:clearServiceAccountKey'),
+  batchResolveRefImages: (payload) => ipcRenderer.invoke('batch:resolveRefImages', payload),
+  webEditorsGetList: () => ipcRenderer.invoke('webEditors:getList'),
+  webEditorsSaveList: (list) => ipcRenderer.invoke('webEditors:saveList', list),
   onUpdaterDownloadProgress: (cb) => {
     const handler = (_event, payload) => cb(payload);
     ipcRenderer.on('updater:downloadProgress', handler);

@@ -505,6 +505,7 @@ function resolveSingleFontFamily(fontFamilyRaw, taskId = null) {
     const repoRoot = path.resolve(__dirname, '..');
 
     const bundledDirs = [
+        process.env.VELOX_CLOUD_FONTS_DIR || null,
         path.join(repoRoot, 'resources', 'fonts'),
         path.join(repoRoot, 'assets', 'fonts'),
         process.resourcesPath ? path.join(process.resourcesPath, 'fonts') : null,
@@ -1625,7 +1626,12 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
             if (isImg) {
                 inputs.push('-loop', '1', '-framerate', String(fps), '-t', durStr, '-i', ovPath);
             } else {
-                inputs.push('-stream_loop', '-1', '-t', durStr, '-i', ovPath);
+                const isWebm = /\.webm$/i.test(ovPath);
+                if (isWebm) {
+                    inputs.push('-c:v', 'libvpx-vp9', '-stream_loop', '-1', '-t', durStr, '-i', ovPath);
+                } else {
+                    inputs.push('-stream_loop', '-1', '-t', durStr, '-i', ovPath);
+                }
             }
             const ovIdx = inputIdx++;
             ovCounter++;

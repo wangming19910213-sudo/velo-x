@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Velo X" />
+  <meta name="theme-color" content="#0b1120" />
+  <title>Velo X 移动控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%230f172a'/%3E%3Cpath d='M30 34 L64 96 L98 34' stroke='%2338bdf8' stroke-width='14' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #131c31;
+      --card2: #19243e;
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --primary-bg: rgba(56, 189, 248, 0.16);
+      --green: #4ade80;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      padding-top: calc(52px + var(--safe-top));
+      padding-bottom: calc(68px + var(--safe-bottom));
+    }
+    .topbar {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 40;
+      height: calc(52px + var(--safe-top));
+      padding: var(--safe-top) 14px 0;
+      background: rgba(11, 17, 32, 0.92);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.paused { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+    .dot.offline { background: var(--red); box-shadow: 0 0 8px var(--red); }
+    .icon-btn {
+      background: var(--card2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+    }
+    .icon-btn:active { opacity: 0.75; }
+    .container { max-width: 680px; margin: 0 auto; padding: 12px; }
+    .hidden { display: none !important; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 13px; margin-bottom: 12px;
+    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+    .kpi {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 9px 6px; text-align: center;
+    }
+    .kpi-val { font-size: 18px; font-weight: 700; }
+    .kpi-lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .pills { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 8px; }
+    .pill {
+      white-space: nowrap; padding: 6px 12px; border-radius: 999px; font-size: 12px;
+      background: var(--card); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    }
+    .pill.active { background: var(--primary-bg); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+    .member-row {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 11px 12px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 5px; cursor: pointer;
+    }
+    .member-row.unread { border-color: rgba(248, 113, 113, 0.55); background: rgba(248, 113, 113, 0.06); }
+    .member-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .badge {
+      font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+      background: var(--card2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.awake { color: var(--green); border-color: rgba(74, 222, 128, 0.35); }
+    .badge.unread { color: var(--red); border-color: rgba(248, 113, 113, 0.45); font-weight: 600; }
+    .badge.rest { color: var(--amber); border-color: rgba(251, 191, 36, 0.35); }
+    .msg-preview {
+      font-size: 12.5px; color: var(--muted);
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    input, textarea, select {
+      width: 100%; background: #0d1526; color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; font-size: 14px; font-family: inherit; outline: none;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--primary); }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      border: none; border-radius: 10px; padding: 10px 14px; font-size: 13.5px;
+      font-weight: 600; cursor: pointer; width: 100%;
+    }
+    .btn-primary { background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; }
+    .btn-secondary { background: var(--card2); color: var(--text); border: 1px solid var(--border); }
+    .btn-amber { background: rgba(251, 191, 36, 0.16); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.4); }
+    .btn-green { background: rgba(74, 222, 128, 0.16); color: var(--green); border: 1px solid rgba(74, 222, 128, 0.4); }
+    .btn-red { background: rgba(248, 113, 113, 0.16); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.4); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .lbl { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+    .ref-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .ref-thumb {
+      position: relative; width: 68px; height: 68px; border-radius: 10px;
+      overflow: hidden; border: 1px solid var(--border);
+    }
+    .ref-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .ref-del {
+      position: absolute; top: 2px; right: 2px; width: 20px; height: 20px;
+      border-radius: 50%; border: none; background: rgba(0,0,0,0.78); color: #fff; font-size: 12px;
+    }
+    .tabbar {
+      position: fixed; bottom: 0; left: 0; right: 0; z-index: 40;
+      height: calc(60px + var(--safe-bottom));
+      padding-bottom: var(--safe-bottom);
+      background: rgba(11, 17, 32, 0.95);
+      backdrop-filter: blur(12px);
+      border-top: 1px solid var(--border);
+      display: grid; grid-template-columns: repeat(4, 1fr);
+    }
+    .tab-item {
+      background: none; border: none; color: var(--muted);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 2px; font-size: 11px; cursor: pointer;
+    }
+    .tab-item.active { color: var(--primary); font-weight: 600; }
+    .tab-ico { font-size: 18px; }
+    .sheet {
+      position: fixed; inset: 0; z-index: 60; background: var(--bg);
+      display: flex; flex-direction: column;
+      padding-top: var(--safe-top); padding-bottom: var(--safe-bottom);
+    }
+    .sheet-head {
+      padding: 12px 14px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .sheet-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .bubble {
+      padding: 9px 12px; border-radius: 12px; max-width: 88%;
+      background: var(--card2); border: 1px solid var(--border); font-size: 13px; white-space: pre-wrap; word-break: break-word;
+    }
+    .bubble.mine { align-self: flex-end; background: rgba(2, 132, 199, 0.24); border-color: rgba(56, 189, 248, 0.4); }
+    .sheet-foot {
+      padding: 10px 12px; border-top: 1px solid var(--border);
+      display: flex; gap: 8px; align-items: center; background: var(--card);
+    }
+    .toast {
+      position: fixed; top: calc(62px + var(--safe-top)); left: 50%; transform: translateX(-50%);
+      z-index: 90; background: rgba(15, 23, 42, 0.96); border: 1px solid var(--primary);
+      color: #fff; padding: 8px 14px; border-radius: 999px; font-size: 12.5px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45); max-width: 90vw; text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span id="connDot" class="dot"></span>
+      <span>Velo X 移动控制台</span>
+    </div>
+    <div style="display:flex;gap:6px;">
+      <button id="refreshBtn" type="button" class="icon-btn">⟳ 刷新</button>
+      <button id="logoutBtn" type="button" class="icon-btn">退出</button>
+    </div>
+  </div>
+
+  <div id="toastBox" class="toast hidden"></div>
+
+  <!-- 登录验证页 -->
+  <div id="authGate" class="container" style="margin-top:28px;">
+    <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+      <div style="font-size:17px;font-weight:700;">🔐 安全密钥验证</div>
+      <div style="font-size:12.5px;color:var(--muted);">
+        请输入电脑端 Velo X 的 <code>X-Velo-Token</code> 完成配对（验证通过后自动保存在本机浏览器，添加到主屏幕可全屏使用）。
+      </div>
+      <input id="tokenInput" type="password" placeholder="粘贴 vx_ 开头的安全 Token..." />
+      <button id="loginBtn" type="button" class="btn btn-primary">连接工作台</button>
+      <div id="authErr" style="color:var(--red);font-size:12px;" class="hidden"></div>
+    </div>
+  </div>
+
+  <!-- 主工作区 -->
+  <div id="mainApp" class="container hidden">
+    <!-- Tab 1: 团队巡检 -->
+    <section id="paneTeam">
+      <div class="kpi-grid">
+        <div class="kpi"><div id="kpiAwake" class="kpi-val" style="color:var(--green);">0</div><div class="kpi-lbl">已唤醒</div></div>
+        <div class="kpi"><div id="kpiUnread" class="kpi-val" style="color:var(--red);">0</div><div class="kpi-lbl">未读红点</div></div>
+        <div class="kpi"><div id="kpiPool" class="kpi-val" style="color:var(--primary);">0/0</div><div class="kpi-lbl">可用号池</div></div>
+        <div class="kpi"><div id="kpiQueue" class="kpi-val" style="color:var(--amber);">0</div><div class="kpi-lbl">排队中</div></div>
+      </div>
+      <div class="pills" id="memberFilters">
+        <button type="button" class="pill active" data-f="all">全部组员</button>
+        <button type="button" class="pill" data-f="unread">🔴 仅看未读</button>
+        <button type="button" class="pill" data-f="awake">🟢 已唤醒</button>
+        <button type="button" class="pill" data-f="rest">💤 休息中</button>
+      </div>
+      <div id="memberList"></div>
+    </section>
+
+    <!-- Tab 2: 相册垫图生图 -->
+    <section id="paneStudio" class="hidden">
+      <div class="card" style="display:flex;flex-direction:column;gap:11px;">
+        <div style="font-weight:700;font-size:15px;">🎨 手机相册垫图直连算力池</div>
+        <div style="font-size:12px;color:var(--muted);">从手机相册多选参考图（最多 6 张，自动压缩秒传），提交后直接进入电脑端算力池生成，不打扰任何组员。</div>
+        <div>
+          <input id="mobPhotoInput" type="file" accept="image/*" multiple class="hidden" />
+          <button id="mobPickPhotoBtn" type="button" class="btn btn-secondary">🖼️ 从手机相册选择参考图（0/6）</button>
+          <div id="mobRefThumbs" class="ref-grid"></div>
+        </div>
+        <div>
+          <label class="lbl">提示词（Prompt）</label>
+          <textarea id="mobPromptInput" rows="4" placeholder="输入画面描述或修改要求..."></textarea>
+        </div>
+        <div class="grid2">
+          <div>
+            <label class="lbl">执行引擎</label>
+            <select id="mobEngineSel">
+              <option value="chatgpt">🤖 ChatGPT 共享池</option>
+              <option value="flow_image">🌊 Google Flow 图片</option>
+              <option value="flow_video">🎬 Google Flow 视频</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">画面比例</label>
+            <select id="mobRatioSel">
+              <option value="9:16">9:16 竖屏</option>
+              <option value="4:5">4:5 竖图</option>
+              <option value="16:9">16:9 横屏</option>
+              <option value="1:1">1:1 方形</option>
+              <option value="">不附加比例</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2">
+          <div>
+            <label class="lbl">生成张数</label>
+            <select id="mobCountSel">
+              <option value="1">1 张</option>
+              <option value="2">2 张并发</option>
+              <option value="4">4 张抽卡</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">文件名前缀（可选）</label>
+            <input id="mobPrefixInput" type="text" placeholder="如：mob_01" />
+          </div>
+        </div>
+        <button id="mobSubmitDrawBtn" type="button" class="btn btn-primary">🚀 提交至算力池生成</button>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <span style="font-weight:700;">📸 近期成片预览</span>
+          <button id="mobRefreshResBtn" type="button" class="icon-btn">刷新成片</button>
+        </div>
+        <div id="mobResultsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+    </section>
+
+    <!-- Tab 3: 批量与云端表 -->
+    <section id="paneBatch" class="hidden">
+      <div class="kpi-grid">
+        <div class="kpi"><div id="bPending" class="kpi-val" style="color:var(--amber);">0</div><div class="kpi-lbl">待制作</div></div>
+        <div class="kpi"><div id="bRunning" class="kpi-val" style="color:var(--primary);">0</div><div class="kpi-lbl">制作中</div></div>
+        <div class="kpi"><div id="bDone" class="kpi-val" style="color:var(--green);">0</div><div class="kpi-lbl">已完成</div></div>
+        <div class="kpi"><div id="bFailed" class="kpi-val" style="color:var(--red);">0</div><div class="kpi-lbl">失败</div></div>
+      </div>
+      <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="grid2">
+          <button id="bSyncCloudBtn" type="button" class="btn btn-secondary">☁️ 立即拉取云端</button>
+          <button id="bRunPendingBtn" type="button" class="btn btn-primary">🚀 执行全部待制作</button>
+        </div>
+        <button id="bRetryFailedBtn" type="button" class="btn btn-amber">🔁 重跑批量失败项</button>
+      </div>
+      <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+        <div style="font-weight:700;">✍️ 手机快速追加批量任务</div>
+        <textarea id="bQuickLines" rows="3" placeholder="每行一条：提示词 | 文件名.png | 9:16"></textarea>
+        <button id="bAddLinesBtn" type="button" class="btn btn-secondary">➕ 加入待制作队列</button>
+      </div>
+      <div id="bTaskList"></div>
+    </section>
+
+    <!-- Tab 4: 算力池与紧急熔断 -->
+    <section id="panePool" class="hidden">
+      <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+        <div style="font-weight:700;font-size:15px;">🛡️ 紧急熔断与全局调度</div>
+        <div id="pauseStateBanner" style="font-size:12.5px;color:var(--muted);">当前 AI 写操作正常放行中</div>
+        <button id="togglePauseBtn" type="button" class="btn btn-amber">⏸️ 紧急暂停 AI 写操作（只读保护）</button>
+        <div class="grid2">
+          <button id="retryAllDrawBtn" type="button" class="btn btn-secondary">🔁 重跑失败生图</button>
+          <button id="resetPoolBtn" type="button" class="btn btn-green">🔄 恢复号池冷却</button>
+        </div>
+        <button id="syncAllAwakeBtn" type="button" class="btn btn-secondary">⟳ 同步全部已唤醒窗口</button>
+      </div>
+      <div class="card">
+        <div style="font-weight:700;margin-bottom:8px;">⚡ ChatGPT 共享算力池明细</div>
+        <div id="poolDetailList" style="display:flex;flex-direction:column;gap:6px;"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 组员聊天详情抽屉 -->
+  <div id="chatSheet" class="sheet hidden">
+    <div class="sheet-head">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button id="sheetBackBtn" type="button" class="icon-btn">← 返回</button>
+        <div>
+          <div id="sheetName" style="font-weight:700;font-size:15px;">组员</div>
+          <div id="sheetMeta" style="font-size:11px;color:var(--muted);">状态</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:5px;">
+        <button id="sheetWakeBtn" type="button" class="icon-btn">唤醒</button>
+        <button id="sheetSyncBtn" type="button" class="icon-btn">抓消息</button>
+        <button id="sheetRestBtn" type="button" class="icon-btn">切休息</button>
+      </div>
+    </div>
+    <div id="sheetHistory" class="sheet-body"></div>
+    <div class="sheet-foot">
+      <input id="sheetReplyInput" type="text" placeholder="输入回复内容发给该组员..." />
+      <button id="sheetSendBtn" type="button" class="btn btn-primary" style="width:auto;padding:10px 16px;">发送</button>
+    </div>
+  </div>
+
+  <!-- 底部导航栏 -->
+  <nav id="bottomTabbar" class="tabbar hidden">
+    <button type="button" class="tab-item active" data-tab="Team"><span class="tab-ico">👥</span><span>团队巡检</span></button>
+    <button type="button" class="tab-item" data-tab="Studio"><span class="tab-ico">🎨</span><span>相册垫图</span></button>
+    <button type="button" class="tab-item" data-tab="Batch"><span class="tab-ico">📦</span><span>批量云表</span></button>
+    <button type="button" class="tab-item" data-tab="Pool"><span class="tab-ico">⚡</span><span>算力熔断</span></button>
+  </nav>
+
+  <script>
+    (function () {
+      const STORAGE_KEY = 'velox_mobile_token_v1';
+      let token = '';
+      let cachedStatus = null;
+      let memberFilter = 'all';
+      let activeMember = null;
+      let selectedPhotos = []; // [{ name, mimeType, dataUrl }]
+
+      const $ = (id) => document.getElementById(id);
+      const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+      function toast(msg, ms = 2800) {
+        const box = $('toastBox');
+        box.textContent = msg;
+        box.classList.remove('hidden');
+        clearTimeout(box._t);
+        box._t = setTimeout(() => box.classList.add('hidden'), ms);
+      }
+
+      async function api(method, path, body) {
+        const opts = {
+          method,
+          headers: { 'X-Velo-Token': token }
+        };
+        if (body !== undefined) {
+          opts.headers['Content-Type'] = 'application/json';
+          opts.body = JSON.stringify(body);
+        }
+        const resp = await fetch(path, opts);
+        const data = await resp.json().catch(() => ({ ok: false, error: '响应解析失败' }));
+        if (resp.status === 401) {
+          localStorage.removeItem(STORAGE_KEY);
+          showAuth('密钥已失效或被重置，请重新输入');
+          throw new Error('Unauthorized');
+        }
+        return data;
+      }
+
+      function showAuth(errMsg) {
+        $('authGate').classList.remove('hidden');
+        $('mainApp').classList.add('hidden');
+        $('bottomTabbar').classList.add('hidden');
+        $('connDot').className = 'dot offline';
+        if (errMsg) {
+          $('authErr').textContent = errMsg;
+          $('authErr').classList.remove('hidden');
+        } else {
+          $('authErr').classList.add('hidden');
+        }
+      }
+
+      function showMain() {
+        $('authGate').classList.add('hidden');
+        $('mainApp').classList.remove('hidden');
+        $('bottomTabbar').classList.remove('hidden');
+      }
+
+      function renderTeam() {
+        if (!cachedStatus) return;
+        const s = cachedStatus.summary || {};
+        $('kpiAwake').textContent = `${s.awakeCount || 0}/${s.totalMembers || 0}`;
+        $('kpiUnread').textContent = String(s.unreadCount || 0);
+        $('kpiPool').textContent = `${s.poolAvailable || 0}/${s.poolTotal || 0}`;
+        $('kpiQueue').textContent = String((s.drawRunning || 0) + (s.drawWaiting || 0));
+
+        const isPaused = Boolean(cachedStatus.paused);
+        $('connDot').className = isPaused ? 'dot paused' : 'dot';
+        $('pauseStateBanner').textContent = isPaused
+          ? '⚠️ 当前处于【只读保护模式】，所有自动/外部发消息与生图写入已被拦截'
+          : '✅ 当前 AI 写操作正常放行中';
+        $('togglePauseBtn').textContent = isPaused
+          ? '▶️ 恢复 AI 写操作'
+          : '⏸️ 紧急暂停 AI 写操作（只读保护）';
+        $('togglePauseBtn').className = isPaused ? 'btn btn-green' : 'btn btn-amber';
+
+        const list = (cachedStatus.accounts || []).filter((a) => {
+          if (memberFilter === 'unread') return a.hasUnread && !a.resting;
+          if (memberFilter === 'awake') return a.isAwake;
+          if (memberFilter === 'rest') return a.resting;
+          return true;
+        });
+
+        const container = $('memberList');
+        if (list.length === 0) {
+          container.innerHTML = '<div class="card" style="text-align:center;color:var(--muted);">当前筛选下暂无组员</div>';
+        } else {
+          container.innerHTML = list.map((a) => {
+            const badges = [];
+            if (a.hasUnread && !a.resting) badges.push('<span class="badge unread">🔴 未读</span>');
+            if (a.isAwake) badges.push('<span class="badge awake">🟢 在线</span>');
+            if (a.resting) badges.push('<span class="badge rest">💤 休息</span>');
+            badges.push(`<span class="badge">${esc(a.groupName || '')}</span>`);
+            return `
+              <div class="member-row ${a.hasUnread && !a.resting ? 'unread' : ''}" data-acc="${esc(a.id)}">
+                <div class="member-top">
+                  <strong>${esc(a.name)}</strong>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">${badges.join('')}</div>
+                </div>
+                <div class="msg-preview">${esc(a.latestMessage || '暂无消息')}</div>
+                <div style="font-size:11px;color:var(--muted);text-align:right;">${esc(a.latestTime || '')}</div>
+              </div>`;
+          }).join('');
+          container.querySelectorAll('[data-acc]').forEach((el) => {
+            el.addEventListener('click', () => openMemberSheet(el.getAttribute('data-acc')));
+          });
+        }
+
+        // Render pool detail list
+        const pool = cachedStatus.chatgptPool || [];
+        $('poolDetailList').innerHTML = pool.length === 0
+          ? '<div style="color:var(--muted);font-size:12px;">暂无号池账号</div>'
+          : pool.map((p) => {
+              const stMap = {
+                available: '<span style="color:var(--green);">🟢 可用</span>',
+                busy: '<span style="color:var(--primary);">🔵 生成中</span>',
+                cooldown: '<span style="color:var(--amber);">⏳ 冷却中</span>',
+                auth_needed: '<span style="color:var(--red);">🔐 需验证</span>'
+              };
+              return `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:8px;background:var(--card2);">
+                <div><strong>${esc(p.name)}</strong> <span style="font-size:11px;color:var(--muted);">(${esc(p.category)}) · ${p.usedCount || 0}次</span></div>
+                <div style="font-size:12px;font-weight:600;">${stMap[p.status] || esc(p.status)}</div>
+              </div>`;
+            }).join('');
+      }
+
+      async function openMemberSheet(accId) {
+        const acc = (cachedStatus?.accounts || []).find((x) => x.id === accId);
+        if (!acc) return;
+        activeMember = acc;
+        $('sheetName').textContent = acc.name;
+        $('sheetMeta').textContent = `${acc.groupName || ''} · ${acc.isAwake ? '🟢 已唤醒' : '💤 休眠中'} · ${acc.resting ? '休息中' : '工作中'}`;
+        $('sheetHistory').innerHTML = '<div style="color:var(--muted);text-align:center;padding:20px;">加载聊天记录中...</div>';
+        $('chatSheet').classList.remove('hidden');
+
+        try {
+          const res = await api('GET', `/api/account/${encodeURIComponent(acc.id)}/history?limit=20`);
+          if (res && res.ok) {
+            const hist = res.history || [];
+            $('sheetHistory').innerHTML = hist.length === 0
+              ? '<div style="color:var(--muted);text-align:center;padding:20px;">暂无历史消息</div>'
+              : hist.map((m) => {
+                  const t = String(m.text || '');
+                  const mine = t.startsWith('我：') || t.startsWith('你：');
+                  return `<div class="bubble ${mine ? 'mine' : ''}">${esc(t)}<div style="font-size:10px;color:var(--muted);margin-top:4px;text-align:right;">${esc(m.time || '')}</div></div>`;
+                }).join('');
+            const sb = $('sheetHistory');
+            sb.scrollTop = sb.scrollHeight;
+            if (acc.hasUnread) {
+              api('POST', '/api/account/mark-read', { target: acc.id }).catch(() => {});
+            }
+          }
+        } catch (_) {}
+      }
+
+      async function refreshAll() {
+        try {
+          const st = await api('GET', '/api/status');
+          if (st && st.ok) {
+            cachedStatus = st;
+            showMain();
+            renderTeam();
+          }
+        } catch (_) {}
+      }
+
+      async function refreshStudioResults() {
+        try {
+          const res = await api('GET', '/api/mobile/workbench-results');
+          const list = res?.results || [];
+          $('mobResultsList').innerHTML = list.length === 0
+            ? '<div style="color:var(--muted);font-size:12px;text-align:center;padding:12px;">暂无成片，提交后自动显示在此</div>'
+            : list.map((it) => {
+                const fileUrl = it.filePath ? `/api/mobile/file?path=${encodeURIComponent(it.filePath)}&token=${encodeURIComponent(token)}` : '';
+                const isVid = /\.(mp4|webm|mov)$/i.test(it.filename || '');
+                return `<div style="padding:9px;border-radius:10px;background:var(--card2);display:flex;flex-direction:column;gap:6px;">
+                  <div style="display:flex;justify-content:space-between;font-size:12px;">
+                    <strong>[${esc(it.engine)}] ${esc(it.filename)}</strong>
+                    <span style="color:var(--muted);">${esc(it.time || '')}</span>
+                  </div>
+                  ${fileUrl && !isVid ? `<img src="${fileUrl}" style="width:100%;max-height:240px;object-fit:contain;border-radius:8px;background:#000;" />` : ''}
+                  ${fileUrl ? `<a href="${fileUrl}" download="${esc(it.filename)}" class="btn btn-secondary" style="text-decoration:none;padding:7px;font-size:12px;">⬇️ 下载原文件到手机</a>` : ''}
+                </div>`;
+              }).join('');
+        } catch (_) {}
+      }
+
+      async function refreshBatch() {
+        try {
+          const res = await api('GET', '/api/mobile/batch');
+          if (!res || !res.ok) return;
+          const tasks = res.tasks || [];
+          $('bPending').textContent = String(tasks.filter((t) => t.status === 'pending').length);
+          $('bRunning').textContent = String(tasks.filter((t) => t.status === 'running').length);
+          $('bDone').textContent = String(tasks.filter((t) => t.status === 'done').length);
+          $('bFailed').textContent = String(tasks.filter((t) => t.status === 'failed').length);
+
+          const stMap = {
+            pending: '<span style="color:var(--amber);">🟡 待制作</span>',
+            running: '<span style="color:var(--primary);">🔵 制作中</span>',
+            done: '<span style="color:var(--green);">🟢 已完成</span>',
+            failed: '<span style="color:var(--red);">🔴 失败</span>'
+          };
+          $('bTaskList').innerHTML = tasks.slice(0, 40).map((t) => `
+            <div class="card" style="padding:10px;margin-bottom:8px;">
+              <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
+                <strong>${esc(t.filename || '(自动命名)')}</strong>
+                <span>${stMap[t.status] || esc(t.status)}</span>
+              </div>
+              <div style="font-size:12px;color:var(--muted);">${esc(t.prompt)}</div>
+            </div>`).join('');
+        } catch (_) {}
+      }
+
+      function compressImageFile(file) {
+        return new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const img = new Image();
+            img.onload = () => {
+              const maxSide = 1600;
+              let w = img.width;
+              let h = img.height;
+              if (w > maxSide || h > maxSide) {
+                if (w > h) { h = Math.round((h * maxSide) / w); w = maxSide; }
+                else { w = Math.round((w * maxSide) / h); h = maxSide; }
+              }
+              const c = document.createElement('canvas');
+              c.width = w;
+              c.height = h;
+              c.getContext('2d').drawImage(img, 0, 0, w, h);
+              const dataUrl = c.toDataURL('image/jpeg', 0.88);
+              resolve({ name: (file.name || 'ref.jpg').replace(/\.[^.]+$/, '.jpg'), mimeType: 'image/jpeg', dataUrl });
+            };
+            img.onerror = () => resolve(null);
+            img.src = reader.result;
+          };
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(file);
+        });
+      }
+
+      function renderSelectedPhotos() {
+        $('mobPickPhotoBtn').textContent = `🖼️ 从手机相册选择参考图（${selectedPhotos.length}/6）`;
+        $('mobRefThumbs').innerHTML = selectedPhotos.map((p, idx) => `
+          <div class="ref-thumb">
+            <img src="${p.dataUrl}" />
+            <button type="button" class="ref-del" data-del="${idx}">×</button>
+          </div>`).join('');
+        $('mobRefThumbs').querySelectorAll('[data-del]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            selectedPhotos.splice(Number(btn.getAttribute('data-del')), 1);
+            renderSelectedPhotos();
+          });
+        });
+      }
+
+      // Wire events
+      $('loginBtn').addEventListener('click', async () => {
+        const val = ($('tokenInput').value || '').trim();
+        if (!val) return showAuth('请输入 Token');
+        token = val;
+        localStorage.setItem(STORAGE_KEY, token);
+        await refreshAll();
+      });
+
+      $('logoutBtn').addEventListener('click', () => {
+        localStorage.removeItem(STORAGE_KEY);
+        token = '';
+        showAuth('');
+      });
+
+      $('refreshBtn').addEventListener('click', async () => {
+        await refreshAll();
+        toast('已刷新最新状态');
+      });
+
+      document.querySelectorAll('#memberFilters .pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#memberFilters .pill').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          memberFilter = btn.getAttribute('data-f');
+          renderTeam();
+        });
+      });
+
+      document.querySelectorAll('.tab-item').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const t = btn.getAttribute('data-tab');
+          document.querySelectorAll('.tab-item').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          ['Team', 'Studio', 'Batch', 'Pool'].forEach((name) => {
+            $(`pane${name}`).classList.toggle('hidden', name !== t);
+          });
+          if (t === 'Studio') refreshStudioResults();
+          if (t === 'Batch') refreshBatch();
+        });
+      });
+
+      $('sheetBackBtn').addEventListener('click', () => {
+        $('chatSheet').classList.add('hidden');
+        activeMember = null;
+        refreshAll();
+      });
+
+      $('sheetWakeBtn').addEventListener('click', async () => {
+        if (!activeMember) return;
+        const r = await api('POST', '/api/account/wake', { target: activeMember.id });
+        toast(r.ok ? `已唤醒 ${activeMember.name}` : (r.error || '唤醒失败'));
+      });
+
+      $('sheetSyncBtn').addEventListener('click', async () => {
+        if (!activeMember) return;
+        toast('正在抓取最新消息...');
+        const r = await api('POST', '/api/account/sync', { target: activeMember.id });
+        if (r.ok) {
+          toast('抓取完成');
+          openMemberSheet(activeMember.id);
+        } else {
+          toast(r.error || '抓取失败');
+        }
+      });
+
+      $('sheetRestBtn').addEventListener('click', async () => {
+        if (!activeMember) return;
+        const nextRest = !activeMember.resting;
+        const r = await api('POST', '/api/account/rest', { target: activeMember.id, resting: nextRest });
+        if (r.ok) {
+          activeMember.resting = nextRest;
+          toast(nextRest ? '已设为休息中' : '已恢复工作状态');
+          openMemberSheet(activeMember.id);
+        }
+      });
+
+      $('sheetSendBtn').addEventListener('click', async () => {
+        if (!activeMember) return;
+        const text = ($('sheetReplyInput').value || '').trim();
+        if (!text) return;
+        $('sheetSendBtn').disabled = true;
+        const r = await api('POST', '/api/send', { target: activeMember.id, text, force: true });
+        $('sheetSendBtn').disabled = false;
+        if (r.ok) {
+          $('sheetReplyInput').value = '';
+          toast('✅ 发送成功');
+          openMemberSheet(activeMember.id);
+        } else {
+          toast(`❌ ${r.error || r.reason || '发送失败'}`);
+        }
+      });
+
+      // Mobile photo picker
+      $('mobPickPhotoBtn').addEventListener('click', () => $('mobPhotoInput').click());
+      $('mobPhotoInput').addEventListener('change', async (e) => {
+        const files = Array.from(e.target.files || []).filter((f) => f.type.startsWith('image/'));
+        for (const f of files) {
+          if (selectedPhotos.length >= 6) break;
+          const compressed = await compressImageFile(f);
+          if (compressed) selectedPhotos.push(compressed);
+        }
+        $('mobPhotoInput').value = '';
+        renderSelectedPhotos();
+      });
+
+      $('mobSubmitDrawBtn').addEventListener('click', async () => {
+        const prompt = ($('mobPromptInput').value || '').trim();
+        if (!prompt) return toast('⚠️ 请先输入提示词');
+        $('mobSubmitDrawBtn').disabled = true;
+        toast('正在上传并提交至电脑算力池...');
+        const r = await api('POST', '/api/mobile/workbench-submit', {
+          prompt,
+          engine: $('mobEngineSel').value,
+          ratio: $('mobRatioSel').value,
+          count: Number($('mobCountSel').value) || 1,
+          prefix: ($('mobPrefixInput').value || '').trim(),
+          refImages: selectedPhotos
+        });
+        $('mobSubmitDrawBtn').disabled = false;
+        if (r.ok) {
+          toast(`🚀 已提交 ${r.submitted || 1} 项任务到算力池`);
+          $('mobPromptInput').value = '';
+          selectedPhotos = [];
+          renderSelectedPhotos();
+          refreshStudioResults();
+        } else {
+          toast(`❌ ${r.error || '提交失败'}`);
+        }
+      });
+
+      $('mobRefreshResBtn').addEventListener('click', refreshStudioResults);
+
+      // Batch actions
+      $('bSyncCloudBtn').addEventListener('click', async () => {
+        toast('正在拉取云端表格...');
+        const r = await api('POST', '/api/mobile/batch/action', { action: 'syncCloud' });
+        toast(r.ok ? '✅ 云端同步完成' : `❌ ${r.error || '同步失败'}`);
+        refreshBatch();
+      });
+      $('bRunPendingBtn').addEventListener('click', async () => {
+        const r = await api('POST', '/api/mobile/batch/action', { action: 'runPending' });
+        toast(r.ok ? '🚀 已开始执行全部待制作' : `❌ ${r.error || '执行失败'}`);
+        refreshBatch();
+      });
+      $('bRetryFailedBtn').addEventListener('click', async () => {
+        const r = await api('POST', '/api/mobile/batch/action', { action: 'retryFailed' });
+        toast(r.ok ? '🔁 已重跑失败项' : `❌ ${r.error || '操作失败'}`);
+        refreshBatch();
+      });
+      $('bAddLinesBtn').addEventListener('click', async () => {
+        const raw = ($('bQuickLines').value || '').trim();
+        if (!raw) return toast('请输入任务内容');
+        const r = await api('POST', '/api/mobile/batch/action', { action: 'addLines', text: raw });
+        if (r.ok) {
+          $('bQuickLines').value = '';
+          toast(`✅ 已追加 ${r.added || 0} 条待制作任务`);
+          refreshBatch();
+        }
+      });
+
+      // Pool & Emergency controls
+      $('togglePauseBtn').addEventListener('click', async () => {
+        const nextPaused = !cachedStatus?.paused;
+        const r = await api('POST', '/api/mobile/toggle-pause', { paused: nextPaused });
+        if (r.ok) {
+          toast(nextPaused ? '⏸️ 已启用只读保护（暂停写操作）' : '▶️ 已恢复 AI 写操作');
+          refreshAll();
+        }
+      });
+      $('retryAllDrawBtn').addEventListener('click', async () => {
+        const r = await api('POST', '/api/draw/retry-failed', {});
+        toast(r.ok ? `🔁 已重跑 ${r.retried || 0} 条失败任务` : (r.error || '暂无失败任务'));
+      });
+      $('resetPoolBtn').addEventListener('click', async () => {
+        const r = await api('POST', '/api/pool/action', { action: 'reset_all' });
+        toast(r.ok ? `🔄 已恢复 ${r.updated || 0} 个号池账号` : '操作失败');
+        refreshAll();
+      });
+      $('syncAllAwakeBtn').addEventListener('click', async () => {
+        const r = await api('POST', '/api/account/sync', { all: true });
+        toast(r.ok ? `⟳ 已同步 ${r.syncedCount || 0} 个在线窗口` : '同步失败');
+        refreshAll();
+      });
+
+      // Init token from URL query (then wipe query from URL bar) or localStorage
+      const urlParams = new URLSearchParams(window.location.search);
+      const qToken = (urlParams.get('token') || '').trim();
+      if (qToken) {
+        token = qToken;
+        localStorage.setItem(STORAGE_KEY, token);
+        window.history.replaceState({}, document.title, window.location.pathname);
+      } else {
+        token = localStorage.getItem(STORAGE_KEY) || '';
+      }
+
+      if (token) {
+        refreshAll();
+      } else {
+        showAuth('');
+      }
+      setInterval(() => {
+        if (token && !$('mainApp').classList.contains('hidden')) refreshAll();
+      }, 15000);
+    })();
+  </script>
+</body>
+</html>

@@ -259,7 +259,7 @@ body.light-mode .snowflake-dot {
   background: var(--bg-root);
 }
 .view-pane { display: flex; flex-direction: column; height: 100%; overflow: hidden; }
-.view-pane.hidden { display: none; }
+.view-pane.hidden { display: none !important; }
 
 .topbar {
   background: var(--bg-sidebar);
@@ -1168,7 +1168,7 @@ body.light-mode .waiting-leader-badge {
   gap: 12px;
   overflow: hidden;
 }
-#viewStudio.hidden { display: none; }
+#viewStudio.hidden { display: none !important; }
 .studio-topbar {
   display: flex;
   align-items: center;

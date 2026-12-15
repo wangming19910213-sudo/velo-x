@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Velo X v0.16.22</title>
+  <title>Velo X v0.16.33</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -16,25 +16,22 @@
 
   <!-- 顶部深色渐变自定义标题栏 + 全局菜单栏 -->
   <div id="globalTopMenubar" class="global-top-menubar">
-    <div class="top-menubar-brand">
+    <div id="veloBrandStealthTrigger" class="top-menubar-brand">
       <img src="vx-icon.png" class="top-menubar-logo" alt="Velo X" />
       <span class="top-menubar-name">Velo X</span>
-      <span class="top-menubar-ver">v0.16.22</span>
+      <span class="top-menubar-ver">v0.16.33</span>
     </div>
     <div class="top-menubar-actions">
-      <button id="quickLaunchVkChromeBtn" type="button" class="btn-secondary top-menu-btn" title="一键确保 5080 本地服务启动，并贴边弹出专属独立 Chrome 剪辑窗">🚀 专属剪辑窗</button>
       <button id="keepAwakeBtn" type="button" class="btn-ghost top-menu-btn keep-awake-btn" title="开启后防止电脑锁屏休眠，保障后台轮询与自动生图不中断">☕ 防休眠: 关</button>
       <button id="openBridgeBtn" type="button" class="btn-ghost top-menu-btn" title="ChatGPT 与 Google Flow 自动生成桥接设置">🎨 生图/Flow桥接</button>
-      <button id="openVideoKitBtn" type="button" class="btn-ghost top-menu-btn" title="VideoKit 本地网页服务器、Muse 参数桥接与监控文件夹自动压制">🎬 VideoKit剪辑</button>
       <button id="openApproverBtn" type="button" class="btn-ghost top-menu-btn">🛡️ 审批与自动回复</button>
-      <button id="openGlobalCloudBtn" type="button" class="btn-ghost top-menu-btn">☁️ 云端与表格库</button>
-      <button id="broadcastCloudBtn" type="button" class="btn-ghost top-menu-btn" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
-      <button id="broadcastDrawRuleBtn" type="button" class="btn-ghost top-menu-btn" title="一键向当前分组（或全部）组员下发 [生图] 格式规范">🎨 下发生图规范</button>
       <button id="syncAllBtn" type="button" class="btn-ghost top-menu-btn">⟳ 同步已唤醒</button>
       <button id="topbarAiStatusBtn" type="button" class="btn-ghost top-menu-btn" title="本地接口状态与 AI 接管开关（点击管理或暂停）">🟢 AI接口</button>
       <div class="top-settings-dropdown-wrap">
         <button id="v165SettingsDropdownBtn" type="button" class="btn-ghost top-menu-btn">⚙️ 设置 ▾</button>
         <div id="v165SettingsDropdownMenu" class="top-settings-dropdown hidden">
+          <button id="openGlobalCloudBtn" type="button" class="dropdown-item">☁️ 云端与表格库</button>
+          <button id="broadcastCloudBtn" type="button" class="dropdown-item" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
           <button id="v165OpenAlertSettingsBtn" type="button" class="dropdown-item">🔴 红框关键词与提示音</button>
           <button id="modeToggleBtn" type="button" class="dropdown-item">🌙 黑天模式</button>
           <button id="openThemeBtn" type="button" class="dropdown-item">🎨 主题与装饰</button>
@@ -83,26 +80,17 @@
         </div>
       </details>
 
-      <!-- 双核心视图 -->
+      <!-- 三大核心入口（整洁精简） -->
       <div class="nav-section">
         <div class="section-label">核心界面</div>
         <button id="navCommanderBtn" type="button" class="nav-btn active">
           <span>🎯 总指挥中心</span>
         </button>
-        <button id="navLeaderBtn" type="button" class="nav-btn">
-          <span>👑 组长 Muse（AI 统筹）</span>
+        <button id="navCreativeHubBtn" type="button" class="nav-btn">
+          <span>🎨 AI 创作中心</span>
         </button>
         <button id="navStudioBtn" type="button" class="nav-btn">
-          <span>🎬 预设与压制中心</span>
-        </button>
-        <button id="navWorkbenchBtn" type="button" class="nav-btn">
-          <span>🎨 自由创作台（多图垫图）</span>
-        </button>
-        <button id="navBatchEngineBtn" type="button" class="nav-btn">
-          <span>📦 批量任务与云端表</span>
-        </button>
-        <button id="navComputePoolBtn" type="button" class="nav-btn">
-          <span>⚡ 账号算力池</span>
+          <span>🎬 智能压制工作台</span>
         </button>
       </div>
 
@@ -112,6 +100,13 @@
           <span class="sidebar-hint">右键管理 · 可拖拽</span>
           <button id="v165QuickAddGroupBtn" type="button" class="btn-ghost xs-btn" style="padding:1px 6px;font-size:13px;line-height:1.1;" title="新建分组">＋</button>
         </div>
+      </div>
+
+      <!-- 👑 组长 Muse 放在「全部组员」正上方 -->
+      <div style="margin:2px 0 4px;">
+        <button id="navLeaderBtn" type="button" class="nav-btn" style="height:34px;font-size:12.5px;border:1px solid rgba(251,191,36,0.22);background:rgba(251,191,36,0.06);">
+          <span>👑 组长 Muse（AI 统筹）</span>
+        </button>
       </div>
 
       <div id="groupList" class="group-list"></div>
@@ -384,407 +379,490 @@
       </section>
     
     <section id="viewStudio" class="view-pane hidden">
-      <div class="studio-topbar">
-        <div class="studio-title-wrap">
-          <h2>🏭 自动化压制工厂</h2>
-          <span class="badge">Google Drive 投递箱 · 内嵌 VideoKit 1:1 全量引擎（含 191 字体 + 笔刷 + 音效）</span>
+      <!-- 顶部极简表格工作台工具条 (v0.16.33) -->
+      <div class="studio-topbar" style="padding:10px 16px;gap:10px;flex-wrap:wrap;border-bottom:1px solid rgba(148,163,184,0.16);">
+        <div class="studio-title-wrap" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 style="margin:0;font-size:17px;">🎬 智能压制工作台</h2>
+          <span id="swPickStatusBadge" class="badge" style="font-size:11.5px;color:#38bdf8;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.3);">🔗 4 站同源直连 · 勾选多行/全选时，网页选款自动同步到全部勾选行</span>
         </div>
-        <div class="studio-top-actions">
-          <button id="v16OpenOutputBtn" type="button" class="btn-secondary">📂 打开成品文件夹</button>
-          <button id="v16RefreshPresetsBtn" type="button" class="btn-primary">⟳ 刷新预设库</button>
+        <div class="studio-top-actions" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <select id="swCloudSiteSelect" style="font-size:12px;padding:5px 8px;border-radius:7px;background:rgba(15,23,42,0.85);color:#e2e8f0;border:1px solid rgba(148,163,184,0.28);">
+            <option value="https://vn-subtitle-cloud.fb-muse-dad32d.workers.dev/">🇻🇳 越南语资源库 (2110款 · 推荐)</option>
+            <option value="https://mmreels-studio.mmreels-studio.workers.dev/">🇲🇲 缅甸语五库工作室 (2095款)</option>
+            <option value="https://reels-tl-cloud.wheeler2026.workers.dev/">🇵🇭 菲律宾语五库 (2005款 · 备用)</option>
+            <option value="https://tl-subtitle-cloud.wheeler2026.workers.dev/?cat=%E5%8A%A8%E6%80%81%E5%AD%97%E5%B9%95">💬 菲律宾语字幕库 (备用)</option>
+          </select>
+          <button id="swOpenCloudSiteBtn" type="button" class="btn-primary">🌐 打开选款窗 (自动回填)</button>
+          <button id="swBatchRenderCheckedBtn" type="button" class="btn-primary" style="background:linear-gradient(135deg,#10b981,#059669);font-weight:700;">🚀 批量压制勾选行 (0)</button>
+          <button id="v16OpenOutputBtn" type="button" class="btn-secondary">📂 成品目录</button>
         </div>
       </div>
 
-      <div class="studio-grid" style="grid-template-columns: 1.05fr 1fr; gap: 16px; padding: 16px;">
-        <!-- 左栏：1. 共享目录绑定 + 2. 我的 VideoKit 预设清单 -->
-        <div class="studio-col-left" style="display:flex;flex-direction:column;gap:14px;">
-          <div class="studio-card">
-            <div class="studio-card-head">
-              <strong>1. Google Drive 共享目录绑定（配一次永久记住）</strong>
-              <label class="studio-check" style="font-size:12px;">
-                <input id="studioDropboxEnableChk" type="checkbox" checked /> 🟢 投递箱自动监听（每 3 秒）
-              </label>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
-              <div class="studio-row">
-                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">📦 预设库目录</span>
-                <input id="v16PresetDirInput" type="text" placeholder="选 Google Drive/待压制/预设库（放 VideoKit 导出的 .json）" style="flex:1;" />
-                <button id="v16PickPresetDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
-                <button id="v16OpenPresetDirBtn" type="button" class="btn-ghost xs-btn" title="打开预设库文件夹">📂</button>
-              </div>
-              <div class="studio-row">
-                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">📥 任务投递箱</span>
-                <input id="studioDropboxDirInput" type="text" placeholder="选 Google Drive/待压制/待处理任务（Muse 丢 .json 进来自动压制）" style="flex:1;" />
-                <button id="studioPickDropboxDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
-              </div>
-              <div class="studio-row">
-                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">🎞️ 素材库目录</span>
-                <input id="studioAssetRootInput" type="text" placeholder="选 Google Drive/待压制/素材（存放图片/视频/人声/自定义PNG）" style="flex:1;" />
-                <button id="studioPickAssetRootBtn" type="button" class="btn-secondary xs-btn">选目录</button>
-              </div>
-              <div class="studio-row">
-                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">🎵 BGM 曲库</span>
-                <input id="studioBgmDirInput" type="text" placeholder="选 Google Drive/待压制/素材/音频（自动防重抽曲）" style="flex:1;" />
-                <button id="studioPickBgmDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
-                <button id="studioClearBgmLedgerBtn" type="button" class="btn-ghost xs-btn" title="清空已用曲目防重记录">重置防重</button>
-              </div>
-              <div class="studio-row">
-                <span style="width:92px;font-size:12px;opacity:0.8;flex-shrink:0;">🎬 成品输出</span>
-                <input id="studioOutputDirInput" type="text" placeholder="选 Google Drive/待压制/_成品输出" style="flex:1;" />
-                <button id="studioPickOutputDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
-              </div>
+      <!-- 第二行：表格行操作 & 默认输出名规则快捷条 -->
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 16px;background:rgba(15,23,42,0.45);border-bottom:1px solid rgba(148,163,184,0.12);flex-wrap:wrap;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button id="swAddRowBtn" type="button" class="btn-secondary xs-btn">＋ 新增任务行</button>
+          <button id="swImportDateFolderBtn" type="button" class="btn-secondary xs-btn">📁 从日期文件夹导入行</button>
+          <button id="swBulkScriptModalBtn" type="button" class="btn-secondary xs-btn">📋 批量粘贴多段文案建行</button>
+          <button id="swApplyRowToCheckedBtn" type="button" class="btn-ghost xs-btn" title="把当前选中行的字幕/粒子/边框/元素样式复制到所有勾选行">✨ 当前行样式同步到勾选行</button>
+          <span style="font-size:11.5px;opacity:0.8;margin-left:4px;">📝 默认输出名：</span>
+          <select id="swDefaultNameModeSelect" style="font-size:11.5px;padding:3px 7px;border-radius:6px;background:rgba(15,23,42,0.85);color:#e2e8f0;border:1px solid rgba(148,163,184,0.28);" title="设置全部任务行默认的文件名生成方式">
+            <option value="script20">文案前20字（默认）</option>
+            <option value="media">背景素材名称</option>
+            <option value="audio">人声配音名称</option>
+            <option value="custom">自己输入</option>
+          </select>
+          <button id="swClearTableBtn" type="button" class="btn-ghost xs-btn">🗑️ 清空表格</button>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;font-size:11.5px;opacity:0.85;">
+          <span id="swTableSummaryText">共 0 行 · 已选 0 行</span>
+          <span style="opacity:0.65;">💡 支持拖入视频 / 图片 / 人声 / BGM / .txt 到对应格子</span>
+        </div>
+      </div>
 
-              <details style="margin-top:4px;padding:6px 8px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);">
-                <summary style="cursor:pointer;font-size:12px;opacity:0.85;">🔗 绑定云端网页链接（可选，点「发预设名」时自动带给 Muse）</summary>
-                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
-                  <div class="studio-row">
-                    <span style="width:88px;font-size:11px;opacity:0.75;flex-shrink:0;">素材库链接</span>
-                    <input id="v16AssetUrlInput" type="text" placeholder="粘贴 Google Drive 素材文件夹链接（留空则自动用云端相对路径）" style="flex:1;font-size:12px;" />
-                  </div>
-                  <div class="studio-row">
-                    <span style="width:88px;font-size:11px;opacity:0.75;flex-shrink:0;">BGM曲库链接</span>
-                    <input id="v16BgmUrlInput" type="text" placeholder="粘贴 Google Drive BGM 文件夹链接（可选）" style="flex:1;font-size:12px;" />
-                  </div>
-                  <div class="studio-row">
-                    <span style="width:88px;font-size:11px;opacity:0.75;flex-shrink:0;">投递箱链接</span>
-                    <input id="v16DropboxUrlInput" type="text" placeholder="粘贴 Google Drive 待处理任务文件夹链接（可选）" style="flex:1;font-size:12px;" />
-                  </div>
-                </div>
-              </details>
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px;">
-                <label class="studio-check" style="font-size:12px;">
-                  <input id="v165DateSubfolderChk" type="checkbox" checked /> 按日期建子夹
-                </label>
-                <label class="studio-check" style="font-size:12px;">
-                  <input id="v165AntiOverwriteChk" type="checkbox" checked /> 防重名覆盖(_v2)
-                </label>
-                <label class="studio-check" style="font-size:12px;">
-                  <input id="studioLoudnessChk" type="checkbox" checked /> 开启 -15 LUFS 响度自动检测与兜底归一化
-                </label>
-                <span id="studioDropboxStatus" class="muted-hint" style="font-size:11px;">等待配置投递箱目录...</span>
-              </div>
-            </div>
+      <!-- 第三行：⭐ 我的收藏预设（来自云端资源库，支持一键套用、改名、删除） -->
+      <div id="swFavBar" style="display:flex;align-items:center;gap:8px;padding:6px 16px;background:rgba(30,41,59,0.42);border-bottom:1px solid rgba(148,163,184,0.12);flex-wrap:wrap;">
+        <span style="font-size:11.5px;font-weight:600;color:#fbbf24;white-space:nowrap;">⭐ 我的收藏预设：</span>
+        <div id="swFavList" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;flex:1;">
+          <span class="muted" style="font-size:11px;">暂无收藏预设，在下方任务行末尾点「⭐ 存预设」即可保存当前云端样式组合</span>
+        </div>
+      </div>
+
+      <!-- 主体：可横向/纵向滚动的表格任务区 -->
+      <div id="swTableWrap" style="flex:1;overflow:auto;padding:10px 14px;min-height:240px;">
+        <table id="swBatchTable" style="width:100%;min-width:1460px;border-collapse:separate;border-spacing:0 6px;font-size:12px;">
+          <thead>
+            <tr style="text-align:left;font-size:11.5px;color:#94a3b8;position:sticky;top:0;z-index:5;background:#0f172a;">
+              <th style="padding:8px 6px;width:30px;"><input id="swCheckAllRows" type="checkbox" checked /></th>
+              <th style="padding:8px 4px;width:28px;">#</th>
+              <th style="padding:8px 6px;width:116px;">🎬 压制 / 操作</th>
+              <th style="padding:8px 8px;width:160px;">🎬 背景素材（可拖入/选文件）</th>
+              <th style="padding:8px 8px;width:130px;">🎙️ 人声配音</th>
+              <th style="padding:8px 8px;width:205px;">📝 文案 / 字幕（自动生字幕）</th>
+              <th style="padding:8px 6px;width:120px;">💬 字幕样式</th>
+              <th style="padding:8px 6px;width:120px;">✨ 粒子特效</th>
+              <th style="padding:8px 6px;width:120px;">🖼️ 动态边框</th>
+              <th style="padding:8px 6px;width:120px;">🎀 动画元素</th>
+              <th style="padding:8px 6px;width:132px;">🎵 BGM 配乐</th>
+              <th style="padding:8px 6px;width:90px;">💧 水印</th>
+              <th style="padding:8px 8px;width:185px;">📤 输出名 / 状态 / 存预设</th>
+            </tr>
+          </thead>
+          <tbody id="swTableBody"></tbody>
+        </table>
+      </div>
+
+      <!-- 底部精简抽屉区：目录绑定 / 水印方案 / 压制队列 / 投递箱自动监听 -->
+      <div style="border-top:1px solid rgba(148,163,184,0.18);background:rgba(15,23,42,0.68);padding:8px 16px;display:flex;flex-direction:column;gap:8px;max-height:40%;overflow-y:auto;">
+        <!-- 快速目录与全局选项一行 -->
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:12px;">
+          <div style="display:flex;align-items:center;gap:4px;flex:1;min-width:210px;">
+            <span style="opacity:0.75;white-space:nowrap;">🎞️ 素材目录</span>
+            <input id="studioAssetRootInput" type="text" placeholder="选 Google Drive 素材目录（按日期存放）" style="flex:1;font-size:11.5px;padding:4px 6px;" />
+            <button id="studioPickAssetRootBtn" type="button" class="btn-secondary xs-btn">选</button>
           </div>
+          <div style="display:flex;align-items:center;gap:4px;flex:1;min-width:190px;">
+            <span style="opacity:0.75;white-space:nowrap;">🎵 BGM库</span>
+            <input id="studioBgmDirInput" type="text" placeholder="自动防重抽曲目录" style="flex:1;font-size:11.5px;padding:4px 6px;" />
+            <button id="studioPickBgmDirBtn" type="button" class="btn-secondary xs-btn">选</button>
+            <button id="studioClearBgmLedgerBtn" type="button" class="btn-ghost xs-btn" title="重置BGM防重">重置</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:4px;flex:1;min-width:190px;">
+            <span style="opacity:0.75;white-space:nowrap;">🎬 输出目录</span>
+            <input id="studioOutputDirInput" type="text" placeholder="成品输出目录" style="flex:1;font-size:11.5px;padding:4px 6px;" />
+            <button id="studioPickOutputDirBtn" type="button" class="btn-secondary xs-btn">选</button>
+          </div>
+          <label class="studio-check" style="font-size:11.5px;"><input id="v165DateSubfolderChk" type="checkbox" checked /> 按日期建夹</label>
+          <label class="studio-check" style="font-size:11.5px;"><input id="v165AntiOverwriteChk" type="checkbox" checked /> 防覆盖</label>
+          <label class="studio-check" style="font-size:11.5px;"><input id="studioLoudnessChk" type="checkbox" checked /> -15 LUFS</label>
+        </div>
 
-
-          <details class="studio-card" style="padding:10px 14px;">
-            <summary style="cursor:pointer;font-weight:600;font-size:13px;display:flex;justify-content:space-between;align-items:center;list-style:none;">
-              <span>💧 多语言双水印自动注入（按乌语/俄语自动加右上角 + 左下角水印）</span>
-              <label class="studio-check" style="font-size:12px;" onclick="event.stopPropagation();">
-                <input id="v16WatermarkEnableChk" type="checkbox" checked /> 启用自动水印
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <!-- 💧 水印与混音参数（保留，默认折叠） -->
+          <details class="studio-card" style="padding:8px 12px;margin:0;">
+            <summary style="cursor:pointer;font-weight:600;font-size:12px;display:flex;justify-content:space-between;align-items:center;list-style:none;">
+              <span>💧 水印方案（乌语/俄语/自定义/PNG Logo）& 音量</span>
+              <label class="studio-check" style="font-size:11.5px;" onclick="event.stopPropagation();">
+                <input id="v16WatermarkEnableChk" type="checkbox" checked /> 启用文字水印
               </label>
             </summary>
-            <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px;font-size:12px;">
+            <div style="display:flex;flex-direction:column;gap:5px;margin-top:8px;font-size:11.5px;">
               <div class="studio-row">
-                <span style="width:88px;opacity:0.8;flex-shrink:0;">🇺🇦 乌语右上角</span>
-                <input id="v16WmUkTr" type="text" value="Створено ШІ  #CZ# suno elevenlabs.io" style="flex:1;" />
+                <span style="width:74px;opacity:0.8;">🇺🇦 乌右上</span>
+                <input id="v16WmUkTr" type="text" value="Створено ШІ  #CZ# suno elevenlabs.io" style="flex:1;font-size:11.5px;" />
               </div>
               <div class="studio-row">
-                <span style="width:88px;opacity:0.8;flex-shrink:0;">🇺🇦 乌语左下角</span>
-                <input id="v16WmUkBl" type="text" value="Залиште коментар, і ми напишемо вам в особисті, щоб запросити до вивчення слова Божого." style="flex:1;" />
+                <span style="width:74px;opacity:0.8;">🇺🇦 乌左下</span>
+                <input id="v16WmUkBl" type="text" value="Залиште коментар, і ми напишемо вам в особисті, щоб запросити до вивчення слова Божого." style="flex:1;font-size:11.5px;" />
               </div>
               <div class="studio-row">
-                <span style="width:88px;opacity:0.8;flex-shrink:0;">🇷🇺 俄语右上角</span>
-                <input id="v16WmRuTr" type="text" value="Создано ИИ #CZ# suno elevenlabs.io" style="flex:1;" />
+                <span style="width:74px;opacity:0.8;">🇷🇺 俄右上</span>
+                <input id="v16WmRuTr" type="text" value="Создано ИИ #CZ# suno elevenlabs.io" style="flex:1;font-size:11.5px;" />
               </div>
               <div class="studio-row">
-                <span style="width:88px;opacity:0.8;flex-shrink:0;">🇷🇺 俄语左下角</span>
-                <input id="v16WmRuBl" type="text" value="Оставь сообщение, и ты получишь приглашение бесплатно изучать слова Бога." style="flex:1;" />
+                <span style="width:74px;opacity:0.8;">🇷🇺 俄左下</span>
+                <input id="v16WmRuBl" type="text" value="Оставь сообщение, и ты получишь приглашение бесплатно изучать слова Бога." style="flex:1;font-size:11.5px;" />
               </div>
-              <div class="muted-hint" style="font-size:11px;">
-                💡 压制时自动识别任务语言（优先读任务 JSON 的 <code>"lang": "uk"/"ru"</code>，未填则按文案字母自动判别），自动压入对应右上角与左下角双水印。
+              <div class="studio-row">
+                <span style="width:74px;opacity:0.8;">✏️ 自右上</span>
+                <input id="swWmCustomTr" type="text" placeholder="自定义右上角水印" style="flex:1;font-size:11.5px;" />
+              </div>
+              <div class="studio-row">
+                <span style="width:74px;opacity:0.8;">✏️ 自左下</span>
+                <input id="swWmCustomBl" type="text" placeholder="自定义左下角水印" style="flex:1;font-size:11.5px;" />
+              </div>
+              <div class="studio-row">
+                <label class="studio-check" style="width:74px;"><input id="swWmImgEnableChk" type="checkbox" /> PNG</label>
+                <input id="swWmImgPathInput" type="text" placeholder="透明 PNG Logo 路径" style="flex:1;font-size:11.5px;" />
+                <button id="swPickWmImgBtn" type="button" class="btn-secondary xs-btn">选图</button>
+                <select id="swWmImgPosSelect" style="font-size:11px;"><option value="top-right">右上</option><option value="top-left">左上</option><option value="bottom-right">右下</option><option value="bottom-left">左下</option></select>
+              </div>
+              <div class="studio-row">
+                <span style="opacity:0.8;">人声时原声音量：</span>
+                <input id="swBgVolInput" type="number" min="0" max="1" step="0.05" value="0" style="width:54px;font-size:11.5px;" />
+                <span style="opacity:0.8;margin-left:8px;">默认 BGM 音量：</span>
+                <input id="swBgmVolInput" type="number" min="0" max="1" step="0.02" value="0.16" style="width:54px;font-size:11.5px;" />
               </div>
             </div>
           </details>
 
-          <div class="studio-card" style="flex:1;display:flex;flex-direction:column;">
-            <div class="studio-card-head">
-              <strong>2. 我的 VideoKit 预设清单（自动同步预设库文件夹）</strong>
-              <span id="v16PresetCount" class="muted-hint">0 个预设</span>
+          <!-- 📊 后台串行压制队列 -->
+          <details class="studio-card" style="padding:8px 12px;margin:0;" open>
+            <summary style="cursor:pointer;font-weight:600;font-size:12px;display:flex;justify-content:space-between;align-items:center;list-style:none;">
+              <span>📊 后台串行压制队列</span>
+              <button id="studioClearQueueBtn" type="button" class="btn-ghost xs-btn" onclick="event.stopPropagation();">清空已完成</button>
+            </summary>
+            <div id="studioQueueList" class="studio-queue-list" style="margin-top:6px;max-height:130px;overflow-y:auto;">
+              <div class="muted-hint" style="font-size:11.5px;">队列空闲中。在上方表格填好素材与样式后，点单行「🎬 压制」或右上角「🚀 批量压制勾选行」即可开始。</div>
             </div>
-            <div class="studio-row" style="margin-bottom:8px;">
-              <input id="v16PresetSearchInput" type="text" placeholder="🔍 搜索预设名..." style="flex:1;" />
-            </div>
-            <div id="v16PresetList" style="flex:1;overflow-y:auto;max-height:380px;display:flex;flex-direction:column;gap:6px;">
-              <div class="muted-hint" style="padding:16px;text-align:center;">
-                请先在上方选择「📦 预设库目录」，把在 VideoKit 里调好并导出的 .json 预设丢进去，这里会自动批量识别。
-              </div>
-            </div>
-          </div>
+          </details>
         </div>
 
-        <!-- 右栏：3. 后台压制队列 + 极简流程说明 -->
-        <div class="studio-col-right" style="display:flex;flex-direction:column;gap:14px;">
-          <div class="studio-card" style="background:rgba(99,102,241,0.08);border-color:rgba(99,102,241,0.28);">
-            <div class="studio-card-head">
-              <strong>⚡ 极简全自动 3 步闭环（不用再碰复杂参数）</strong>
-            </div>
-            <div style="font-size:12px;line-height:1.7;opacity:0.9;">
-              1️⃣ <strong>做模板</strong>：在独立 VideoKit 里调好字体/粒子/光效，导出 <code>.json</code> 丢进 Google Drive <code>预设库/</code>（自动批量识别、原名一致）。<br/>
-              2️⃣ <strong>发指令</strong>：在左侧预设点「📋 复制派单话术」或在组员卡片点「🎬 发预设名」，告诉 Muse 用哪个预设。<br/>
-              3️⃣ <strong>全自动出片</strong>：Muse 把素材传到 <code>素材/</code> 并往 <code>待处理任务/</code> 丢一个 <code>单号.json</code>，Velo X 3 秒内自动入队 1:1 压制。失败文件自动移入 <code>失败/</code> 并附错误日志，绝不卡死队列。
-            </div>
+        <!-- 📥 投递箱自动监听（精简保留，已移除本地预设库与无用外接项） -->
+        <details class="studio-card" style="padding:6px 12px;margin:0;">
+          <summary style="cursor:pointer;font-weight:600;font-size:11.5px;display:flex;justify-content:space-between;align-items:center;list-style:none;opacity:0.88;">
+            <span style="display:flex;align-items:center;gap:10px;">
+              <span>📥 投递箱自动监听（Muse 丢 JSON 自动入队压制）</span>
+              <label class="studio-check" style="font-size:11.5px;" onclick="event.stopPropagation();">
+                <input id="studioDropboxEnableChk" type="checkbox" checked /> 🟢 开启监听
+              </label>
+            </span>
+            <span id="studioDropboxStatus" class="muted-hint">等待配置投递箱目录...</span>
+          </summary>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:8px;font-size:11.5px;">
+            <span style="white-space:nowrap;opacity:0.8;">📥 投递箱目录</span>
+            <input id="studioDropboxDirInput" type="text" placeholder="选择 Google Drive/待压制/待处理任务 目录" style="flex:1;font-size:11.5px;padding:4px 6px;" />
+            <button id="studioPickDropboxDirBtn" type="button" class="btn-secondary xs-btn">选目录</button>
           </div>
-
-          <div class="studio-card" style="flex:1;display:flex;flex-direction:column;">
-            <div class="studio-card-head">
-              <strong>3. 后台压制队列（串行防撞 · 自动落盘成品目录）</strong>
-              <button id="studioClearQueueBtn" type="button" class="btn-ghost xs-btn">清空已完成</button>
-            </div>
-            <div id="studioQueueList" class="studio-queue-list" style="flex:1;min-height:320px;">
-              <div class="muted-hint">队列空闲中。Muse 往「待处理任务」投递 .json 后将自动开始压制。</div>
-            </div>
-          </div>
-        </div>
+        </details>
       </div>
     </section>
     
-      <!-- 🎨 自由创作台（多图垫图 + 尺寸/引擎/批量张数直连算力池 v0.16.22） -->
-      <section id="viewWorkbench" class="view-pane hidden" style="padding:16px 20px;overflow-y:auto;">
-        <div style="max-width:1120px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-            <div>
-              <h2 style="margin:0;font-size:18px;">🎨 自由创作台（多图垫图 · 直连共享算力池）</h2>
-              <p class="hint-text" style="margin:4px 0 0;">与 Muse 自动抓单共用同一套全局等待区与并发调度，画完直接存至本地目录，不会打扰任何组员。</p>
+      <!-- 🎨 AI 创作中心（合并：自由创作台 | 表格批量与云端流水线 | 账号算力池 v0.16.33） -->
+      <section id="viewCreativeHub" class="view-pane hidden" style="padding:14px 20px;overflow-y:auto;">
+        <div style="max-width:1200px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+          <!-- 顶部统一导航标签条 -->
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding-bottom:10px;border-bottom:1px solid rgba(148,163,184,0.18);">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button id="chTabBatchBtn" type="button" class="btn-primary xs-btn" style="padding:7px 14px;font-size:13px;">📦 表格批量与云端流水线</button>
+              <button id="chTabWorkbenchBtn" type="button" class="btn-ghost xs-btn" style="padding:7px 14px;font-size:13px;">🎨 自由创作台（多图垫图）</button>
+              <button id="chTabPoolBtn" type="button" class="btn-ghost xs-btn" style="padding:7px 14px;font-size:13px;">⚡ 账号算力池</button>
             </div>
-            <div style="display:flex;gap:8px;">
-              <button id="wbGoPoolBtn" type="button" class="btn-secondary xs-btn">⚡ 查看算力池状态</button>
-              <button id="wbOpenBridgeBtn" type="button" class="btn-ghost xs-btn">⚙️ 生图/目录设置</button>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span id="chGlobalQueueBadge" class="badge" style="font-size:11.5px;">算力池空闲</span>
+              <button id="wbOpenBridgeBtn" type="button" class="btn-ghost xs-btn">⚙️ 本地保存目录设置</button>
             </div>
           </div>
 
-          <div style="display:grid;grid-template-columns:1.15fr 0.85fr;gap:14px;align-items:start;">
-            <!-- 左侧：创作下单区 -->
-            <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:12px;">
+          <!-- ==================== 子页 1：📦 表格批量与云端流水线（免脚本双模式） ==================== -->
+          <div id="paneChBatch" style="display:flex;flex-direction:column;gap:13px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
               <div>
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-                  <label class="field-label" style="margin:0;">🖼️ 参考垫图（支持多张拖拽或点击选择，最多 8 张）</label>
-                  <div style="display:flex;gap:6px;">
-                    <button id="wbPickRefBtn" type="button" class="btn-secondary xs-btn">＋ 选择本地图片</button>
-                    <button id="wbClearRefBtn" type="button" class="btn-ghost xs-btn">清空垫图</button>
+                <h2 style="margin:0;font-size:17px;">📦 免脚本表格驱动生图流水线（定时扫描 · 云端垫图 · 按日期/需求者自动分类）</h2>
+                <p class="hint-text" style="margin:3px 0 0;">无需安装 Apps Script 脚本：同时支持「同步盘 Excel (.xlsx)」与「原生 Google 表格 + 服务账号直连」，自动抓提示词与云端垫图、生成归档并回填状态。</p>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button id="beRunAllPendingBtn" type="button" class="btn-primary xs-btn">🚀 执行全部待制作</button>
+                <button id="beRetryFailedBtn" type="button" class="btn-secondary xs-btn">🔁 重跑失败项</button>
+                <button id="beClearDoneBtn" type="button" class="btn-ghost xs-btn">🧹 清理已完成</button>
+                <button id="beClearAllBtn" type="button" class="btn-ghost xs-btn" style="color:#fca5a5;">🗑 清空列表</button>
+              </div>
+            </div>
+
+            <!-- 4 张状态筛选卡片 -->
+            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;">
+              <div id="beFilterAllCard" style="cursor:pointer;background:rgba(15,23,42,0.65);border:1.5px solid rgba(148,163,184,0.45);border-radius:10px;padding:10px 14px;">
+                <div class="muted" style="font-size:11.5px;">📋 全部任务</div>
+                <div id="beCountAll" style="font-size:21px;font-weight:700;margin-top:3px;">0</div>
+              </div>
+              <div id="beFilterPendingCard" style="cursor:pointer;background:rgba(15,23,42,0.65);border:1px solid rgba(251,191,36,0.3);border-radius:10px;padding:10px 14px;">
+                <div class="muted" style="font-size:11.5px;">🟡 待制作</div>
+                <div id="beCountPending" style="font-size:21px;font-weight:700;color:#fbbf24;margin-top:3px;">0</div>
+              </div>
+              <div id="beFilterRunningCard" style="cursor:pointer;background:rgba(15,23,42,0.65);border:1px solid rgba(56,189,248,0.3);border-radius:10px;padding:10px 14px;">
+                <div class="muted" style="font-size:11.5px;">🔵 制作中</div>
+                <div id="beCountRunning" style="font-size:21px;font-weight:700;color:#38bdf8;margin-top:3px;">0</div>
+              </div>
+              <div id="beFilterDoneCard" style="cursor:pointer;background:rgba(15,23,42,0.65);border:1px solid rgba(74,222,128,0.3);border-radius:10px;padding:10px 14px;">
+                <div class="muted" style="font-size:11.5px;">🟢 已完成 / 🔴 失败</div>
+                <div id="beCountDone" style="font-size:21px;font-weight:700;color:#4ade80;margin-top:3px;">0 / 0</div>
+              </div>
+            </div>
+
+            <!-- 双栏配置区：左（表格数据源方案A/B切换） + 右（手动快速批量添加） -->
+            <div style="display:grid;grid-template-columns:1.25fr 0.75fr;gap:12px;align-items:start;">
+              <div style="background:rgba(15,23,42,0.58);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <span style="font-weight:600;font-size:13.5px;">☁️ 表格数据源（免脚本自动扫描与直接回填）</span>
+                  <div style="display:flex;gap:5px;">
+                    <button id="beModeExcelBtn" type="button" class="btn-primary xs-btn">📊 同步盘 Excel</button>
+                    <button id="beModeSaBtn" type="button" class="btn-ghost xs-btn">🔑 原生谷歌表直连</button>
+                    <button id="beModeCsvBtn" type="button" class="btn-ghost xs-btn">🔗 公开CSV</button>
                   </div>
                 </div>
-                <input id="wbRefFileInput" type="file" accept="image/*" multiple style="display:none;" />
-                <div id="wbRefDropZone" style="min-height:84px;border:1.5px dashed rgba(148,163,184,0.35);border-radius:10px;padding:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;cursor:pointer;background:rgba(15,23,42,0.35);">
-                  <span class="muted" style="font-size:12px;">点击或将多张参考图拖入此处（不选则走纯提示词生图）</span>
+
+                <!-- 方案 A：同步盘 Excel (.xlsx) -->
+                <div id="bePanelExcel" style="display:flex;flex-direction:column;gap:8px;">
+                  <div class="muted" style="font-size:11.5px;">
+                    把 <code>.xlsx</code> 任务表放在 Google Drive 同步文件夹内，组员可在谷歌网页端直接在线编辑，软件定时扫描并免脚本直接写回状态。
+                  </div>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <input id="beExcelPathInput" type="text" readonly placeholder="选择同步盘里的 .xlsx 任务表..." style="flex:1;font-size:12px;" />
+                    <button id="bePickExcelBtn" type="button" class="btn-secondary xs-btn">📂 选表格</button>
+                    <button id="beCreateTplBtn" type="button" class="btn-ghost xs-btn" title="一键生成含12个标准表头（使用软件+生成类型+留空状态）的Excel任务表">📄 生成模板</button>
+                  </div>
                 </div>
-              </div>
 
-              <div>
-                <label class="field-label">✍️ 提示词（Prompt）</label>
-                <textarea id="wbPromptInput" rows="5" placeholder="输入生图或视频提示词（支持中/英文）..." style="width:100%;resize:vertical;"></textarea>
-              </div>
+                <!-- 方案 B：原生 Google 表格 + 服务账号直连 -->
+                <div id="bePanelSa" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                  <div class="muted" style="font-size:11.5px;">
+                    无需脚本、多人同时填表零冲突；支持下载私有 Drive 垫图并直接把成片按「日期/需求者」上传到指定 Google Drive 文件夹链接。
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:7px 9px;border-radius:8px;background:rgba(30,41,59,0.65);border:1px solid rgba(148,163,184,0.18);">
+                    <span id="beSaStatusText" style="font-size:11.5px;flex:1;">🔑 未导入 Google 服务账号密钥 (.json)</span>
+                    <button id="beImportSaKeyBtn" type="button" class="btn-secondary xs-btn">导入密钥 .json</button>
+                    <button id="beCopySaEmailBtn" type="button" class="btn-ghost xs-btn hidden">📋 复制邮箱去共享</button>
+                    <button id="beClearSaKeyBtn" type="button" class="btn-ghost xs-btn hidden" style="color:#fca5a5;">移除</button>
+                  </div>
+                  <div class="two-col-grid">
+                    <div>
+                      <label class="field-label">原生 Google 表格链接</label>
+                      <input id="beCloudSheetUrlInput" type="text" placeholder="https://docs.google.com/spreadsheets/d/..." style="font-size:12px;" />
+                    </div>
+                    <div>
+                      <label class="field-label">默认成品上传云端文件夹链接（可选）</label>
+                      <input id="beDefaultDriveOutInput" type="text" placeholder="https://drive.google.com/drive/folders/..." style="font-size:12px;" />
+                    </div>
+                  </div>
+                </div>
 
-              <div class="two-col-grid">
-                <div>
-                  <label class="field-label">⚙️ 执行引擎</label>
-                  <select id="wbEngineSelect">
-                    <option value="chatgpt">🤖 ChatGPT 共享号池（图片）</option>
-                    <option value="flow_image">🌊 Google Flow 号池（图片）</option>
-                    <option value="flow_video">🎬 Google Flow 号池（视频）</option>
+                <!-- 兼容模式：公开 CSV -->
+                <div id="bePanelCsv" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                  <div class="muted" style="font-size:11.5px;">只读拉取已开启「知道链接的任何人可查看」的 Google 表格（需回填状态请切换至上方方案 A 或方案 B）。</div>
+                  <input id="beCsvSheetUrlInput" type="text" placeholder="https://docs.google.com/spreadsheets/d/..." style="font-size:12px;" />
+                </div>
+
+                <!-- 🎛️ 号池与生成类型路由控制 (v0.16.33) -->
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.18);">
+                  <span style="font-size:12px;font-weight:600;">🎛️ 号池调度规则：</span>
+                  <select id="bePoolRouteModeSelect" style="flex:1;min-width:220px;font-size:12px;">
+                    <option value="auto">按表格「使用软件 + 生成类型」列自动分配（留空走右侧默认）</option>
+                    <option value="force_chatgpt_image">强制全部调用 🤖 ChatGPT 号池（生成图片）</option>
+                    <option value="force_flow_image">强制全部调用 🌊 Google Flow 号池（生成图片）</option>
+                    <option value="force_flow_video">强制全部调用 🌊 Google Flow 号池（生成视频）</option>
                   </select>
                 </div>
-                <div>
-                  <label class="field-label">📐 画面比例</label>
-                  <select id="wbRatioSelect">
-                    <option value="9:16">9:16 竖屏（短视频）</option>
-                    <option value="4:5">4:5 竖图（社媒图文）</option>
-                    <option value="16:9">16:9 横屏</option>
-                    <option value="1:1">1:1 方形</option>
-                    <option value="">不自动附加比例</option>
-                  </select>
+
+                <!-- 公共定时巡检与分类归档控制 -->
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:4px;border-top:1px solid rgba(148,163,184,0.14);">
+                  <label class="switch-label" style="font-size:12px;">
+                    <input id="beAutoPollToggle" type="checkbox" />
+                    <span>每</span>
+                  </label>
+                  <input id="bePollIntervalInput" type="number" min="10" max="600" value="30" style="width:58px;padding:3px 6px;font-size:12px;" />
+                  <span style="font-size:12px;">秒扫描</span>
+                  <label class="switch-label" style="font-size:12px;" title="开启后只把表格中状态明确为「待制作」的行抓进列表，未填完留空或历史已完成行不会进队列">
+                    <input id="beOnlyFetchPendingToggle" type="checkbox" checked />
+                    <span>仅抓取「待制作」</span>
+                  </label>
+                  <label class="switch-label" style="font-size:12px;">
+                    <input id="beAutoRunToggle" type="checkbox" />
+                    <span>抓到「待制作」自动开跑</span>
+                  </label>
+                  <label class="switch-label" style="font-size:12px;">
+                    <input id="beClassifyToggle" type="checkbox" checked />
+                    <span>按「日期/需求者」自动分类</span>
+                  </label>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <span id="beCloudStatusHint" class="muted" style="font-size:11.5px;">尚未扫描表格</span>
+                  <div style="display:flex;gap:6px;">
+                    <input id="beSheetTabInput" type="text" placeholder="工作表名(可空)" style="width:110px;font-size:11.5px;padding:4px 7px;" />
+                    <button id="beSaveCloudBtn" type="button" class="btn-secondary xs-btn">保存配置</button>
+                    <button id="beSyncNowBtn" type="button" class="btn-primary xs-btn">🔄 立即扫描表格</button>
+                  </div>
                 </div>
               </div>
 
-              <div class="two-col-grid">
-                <div>
-                  <label class="field-label">📁 输出文件名前缀（可选）</label>
-                  <input id="wbFilenameInput" type="text" placeholder="例如：poster_01（留空自动按时间命名）" />
+              <!-- 右：手动批量追加 -->
+              <div style="background:rgba(15,23,42,0.58);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:9px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <span style="font-weight:600;font-size:13.5px;">✍️ 手动快速批量添加</span>
+                  <div>
+                    <input id="beCsvFileInput" type="file" accept=".csv,.txt,.tsv" style="display:none;" />
+                    <button id="beImportFileBtn" type="button" class="btn-secondary xs-btn">📂 导入 TXT/CSV</button>
+                  </div>
                 </div>
-                <div>
-                  <label class="field-label">🔢 连续生成张数（抽卡并发）</label>
-                  <input id="wbBatchCountInput" type="number" min="1" max="8" value="1" />
+                <textarea id="beManualInput" rows="5" placeholder="每行一条任务（支持简写或竖线分隔）：&#10;提示词 | 文件名.png | 9:16 | chatgpt | 需求者&#10;提示词 | video_01.mp4 | 9:16 | flow_video | A1" style="width:100%;resize:vertical;font-size:12px;"></textarea>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                  <div style="display:flex;gap:5px;">
+                    <select id="beDefaultEngineSelect" style="width:128px;font-size:12px;">
+                      <option value="chatgpt">默认: ChatGPT图</option>
+                      <option value="flow_image">默认: Flow图</option>
+                      <option value="flow_video">默认: Flow视频</option>
+                    </select>
+                    <select id="beDefaultRatioSelect" style="width:82px;font-size:12px;">
+                      <option value="9:16">9:16</option>
+                      <option value="4:5">4:5</option>
+                      <option value="16:9">16:9</option>
+                      <option value="1:1">1:1</option>
+                      <option value="">无比例</option>
+                    </select>
+                  </div>
+                  <button id="beAddManualBtn" type="button" class="btn-primary xs-btn">➕ 加入待制作</button>
                 </div>
-              </div>
-
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:4px;">
-                <span id="wbQueueHint" class="muted" style="font-size:12px;">提交后立即进入共享等待区排队</span>
-                <button id="wbSubmitBtn" type="button" class="btn-primary" style="padding:8px 20px;font-weight:600;">🚀 提交至算力池生成</button>
               </div>
             </div>
 
-            <!-- 右侧：实时队列与成片记录 -->
-            <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;">
-                <span style="font-weight:600;font-size:13.5px;">📸 自由创作台成片记录</span>
-                <button id="wbClearHistoryBtn" type="button" class="btn-ghost xs-btn">清空记录</button>
+            <!-- 批量任务队列明细 -->
+            <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                <span id="beTableTitle" style="font-weight:600;font-size:13.5px;">📋 任务队列明细（当前筛选：全部）</span>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <label class="switch-label" style="font-size:12px;" title="自动清理超过指定小时数的已完成/失败历史记录（不会删除正在制作或排队中的任务）">
+                    <input id="beAutoCleanToggle" type="checkbox" checked />
+                    <span>自动清理超过</span>
+                  </label>
+                  <input id="beAutoCleanHoursInput" type="number" min="0.5" max="720" step="0.5" value="24" style="width:62px;padding:3px 6px;font-size:12px;" title="按小时计算，默认 24 小时（1 天）" />
+                  <span style="font-size:12px;">小时的记录</span>
+                  <button id="beCleanExpiredNowBtn" type="button" class="btn-secondary xs-btn" title="立即按上方小时数清理过期历史任务">🧹 清理过期</button>
+                  <button id="beQuickClearDoneBtn" type="button" class="btn-ghost xs-btn" title="一键清理所有已完成任务">✨ 清理已完成</button>
+                  <button id="beQuickClearAllBtn" type="button" class="btn-ghost xs-btn" style="color:#fca5a5;" title="一键清空队列明细（仅清软件内展示，不删云端表格）">🗑 一键清空</button>
+                </div>
               </div>
-              <div id="wbResultList" style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;">
-                <div class="muted" style="font-size:12px;padding:16px 0;text-align:center;">暂无成片记录，在左侧提交任务后将实时显示在这里</div>
+              <div class="muted" style="font-size:11px;">标准表头：单号 · 日期 · 需求者 · 提示词 · 垫图链接 · 使用软件(ChatGPT/Flow) · 生成类型(图片/视频) · 比例 · 文件名 · 目标目录 · 状态(仅「待制作」会抓取开跑，留空不抓) · 成品备注</div>
+              <div id="beTaskList" style="display:flex;flex-direction:column;gap:7px;max-height:380px;overflow-y:auto;">
+                <div class="muted" style="font-size:12px;padding:24px;text-align:center;">暂无任务，请选择上方同步盘 Excel / 原生谷歌表或手动批量添加</div>
               </div>
             </div>
           </div>
-        </div>
-      </section>
 
-      <!-- ⚡ 账号算力池大屏（ChatGPT / Google Flow 统一可视化调度 v0.16.22） -->
-      <section id="viewComputePool" class="view-pane hidden" style="padding:16px 20px;overflow-y:auto;">
-        <div style="max-width:1160px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <h2 style="margin:0;font-size:18px;">⚡ 账号算力池</h2>
-              <div style="display:flex;gap:6px;">
+          <!-- ==================== 子页 2：🎨 自由创作台（多图垫图） ==================== -->
+          <div id="paneChWorkbench" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+            <div style="display:grid;grid-template-columns:1.15fr 0.85fr;gap:14px;align-items:start;">
+              <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:12px;">
+                <div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+                    <label class="field-label" style="margin:0;">🖼️ 参考垫图（支持多张拖拽或点击选择，最多 8 张）</label>
+                    <div style="display:flex;gap:6px;">
+                      <button id="wbPickRefBtn" type="button" class="btn-secondary xs-btn">＋ 选择本地图片</button>
+                      <button id="wbClearRefBtn" type="button" class="btn-ghost xs-btn">清空垫图</button>
+                    </div>
+                  </div>
+                  <input id="wbRefFileInput" type="file" accept="image/*" multiple style="display:none;" />
+                  <div id="wbRefDropZone" style="min-height:84px;border:1.5px dashed rgba(148,163,184,0.35);border-radius:10px;padding:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;cursor:pointer;background:rgba(15,23,42,0.35);">
+                    <span class="muted" style="font-size:12px;">点击或将多张参考图拖入此处（不选则走纯提示词生图）</span>
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label">✍️ 提示词（Prompt）</label>
+                  <textarea id="wbPromptInput" rows="5" placeholder="输入生图或视频提示词（支持中/英文）..." style="width:100%;resize:vertical;"></textarea>
+                </div>
+                <div class="two-col-grid">
+                  <div>
+                    <label class="field-label">⚙️ 执行引擎</label>
+                    <select id="wbEngineSelect">
+                      <option value="chatgpt">🤖 ChatGPT 共享号池（图片）</option>
+                      <option value="flow_image">🌊 Google Flow 号池（图片）</option>
+                      <option value="flow_video">🎬 Google Flow 号池（视频）</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label">📐 画面比例</label>
+                    <select id="wbRatioSelect">
+                      <option value="9:16">9:16 竖屏（短视频）</option>
+                      <option value="4:5">4:5 竖图（社媒图文）</option>
+                      <option value="16:9">16:9 横屏</option>
+                      <option value="1:1">1:1 方形</option>
+                      <option value="">不自动附加比例</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="two-col-grid">
+                  <div>
+                    <label class="field-label">📁 输出文件名前缀（可选）</label>
+                    <input id="wbFilenameInput" type="text" placeholder="例如：poster_01（留空自动按时间命名）" />
+                  </div>
+                  <div>
+                    <label class="field-label">🔢 连续生成张数（抽卡并发）</label>
+                    <input id="wbBatchCountInput" type="number" min="1" max="8" value="1" />
+                  </div>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:4px;">
+                  <span id="wbQueueHint" class="muted" style="font-size:12px;">提交后立即进入共享等待区排队</span>
+                  <button id="wbSubmitBtn" type="button" class="btn-primary" style="padding:8px 20px;font-weight:600;">🚀 提交至算力池生成</button>
+                </div>
+              </div>
+
+              <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                  <span style="font-weight:600;font-size:13.5px;">📸 自由创作台成片记录</span>
+                  <button id="wbClearHistoryBtn" type="button" class="btn-ghost xs-btn">清空记录</button>
+                </div>
+                <div id="wbResultList" style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;">
+                  <div class="muted" style="font-size:12px;padding:16px 0;text-align:center;">暂无成片记录，在左侧提交任务后将实时显示在这里</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== 子页 3：⚡ 账号算力池大屏 ==================== -->
+          <div id="paneChPool" class="hidden" style="display:flex;flex-direction:column;gap:13px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+              <div style="display:flex;align-items:center;gap:8px;">
                 <button id="cpTabGptBtn" type="button" class="btn-primary xs-btn">🤖 ChatGPT 号池</button>
                 <button id="cpTabFlowBtn" type="button" class="btn-ghost xs-btn">🌊 Google Flow 号池</button>
               </div>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button id="cpAddSlotBtn" type="button" class="btn-primary xs-btn">＋ 添加独立槽位</button>
-              <button id="cpBatchImportBtn" type="button" class="btn-secondary xs-btn">📋 批量导入 Cookie</button>
-              <button id="cpHealthCheckBtn" type="button" class="btn-secondary xs-btn">🩺 检测与刷新状态</button>
-              <button id="cpRecoverAllBtn" type="button" class="btn-ghost xs-btn">🔄 恢复全部冷却</button>
-              <button id="cpClearAllBtn" type="button" class="btn-ghost xs-btn" style="color:#fca5a5;">🧹 清空当前号池</button>
-            </div>
-          </div>
-
-          <!-- 顶部 4 张汇总大屏卡片 -->
-          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;">
-            <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(148,163,184,0.2);border-radius:10px;padding:12px;">
-              <div class="muted" style="font-size:11.5px;">已导入网页账号</div>
-              <div id="cpStatTotal" style="font-size:22px;font-weight:700;margin-top:4px;">0</div>
-            </div>
-            <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(74,222,128,0.28);border-radius:10px;padding:12px;">
-              <div class="muted" style="font-size:11.5px;">可用 / 运行中</div>
-              <div id="cpStatAvail" style="font-size:22px;font-weight:700;color:#4ade80;margin-top:4px;">0 / 0</div>
-            </div>
-            <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(251,191,36,0.28);border-radius:10px;padding:12px;">
-              <div class="muted" style="font-size:11.5px;">冷却 / 需验证 / 已停用</div>
-              <div id="cpStatBlocked" style="font-size:22px;font-weight:700;color:#fbbf24;margin-top:4px;">0</div>
-            </div>
-            <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(56,189,248,0.28);border-radius:10px;padding:12px;">
-              <div class="muted" style="font-size:11.5px;">累计出图 / 当前排队</div>
-              <div id="cpStatUsage" style="font-size:22px;font-weight:700;color:#38bdf8;margin-top:4px;">0 / 0</div>
-            </div>
-          </div>
-
-          <!-- 账号列表 -->
-          <div id="cpAccountList" style="display:flex;flex-direction:column;gap:8px;">
-            <div class="muted" style="font-size:12.5px;padding:20px;text-align:center;">暂无账号，请点击上方「＋ 添加独立槽位」或「📋 批量导入 Cookie」</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 📦 批量任务引擎 & 云端表格状态同步（待制作 / 制作中 / 已完成 v0.16.22） -->
-      <section id="viewBatchEngine" class="view-pane hidden" style="padding:16px 20px;overflow-y:auto;">
-        <div style="max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-            <div>
-              <h2 style="margin:0;font-size:18px;">📦 批量任务引擎 & 云端表格同步</h2>
-              <p class="hint-text" style="margin:4px 0 0;">支持手动批量导入或连接 Google 表格，自动抓取并同步任务状态（待制作 → 制作中 → 已完成），直连共享算力池并发生成。</p>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button id="beRunAllPendingBtn" type="button" class="btn-primary xs-btn">🚀 执行全部待制作</button>
-              <button id="beRetryFailedBtn" type="button" class="btn-secondary xs-btn">🔁 重跑失败项</button>
-              <button id="beClearDoneBtn" type="button" class="btn-ghost xs-btn">🧹 清理已完成</button>
-              <button id="beClearAllBtn" type="button" class="btn-ghost xs-btn" style="color:#fca5a5;">🗑 清空列表</button>
-            </div>
-          </div>
-
-          <!-- 顶部 4 张状态筛选卡片 -->
-          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;">
-            <div id="beFilterAllCard" style="cursor:pointer;background:rgba(15,23,42,0.65);border:1.5px solid rgba(148,163,184,0.45);border-radius:10px;padding:11px 14px;">
-              <div class="muted" style="font-size:11.5px;">📋 全部任务</div>
-              <div id="beCountAll" style="font-size:22px;font-weight:700;margin-top:4px;">0</div>
-            </div>
-            <div id="beFilterPendingCard" style="cursor:pointer;background:rgba(15,23,42,0.65);border:1px solid rgba(251,191,36,0.3);border-radius:10px;padding:11px 14px;">
-              <div class="muted" style="font-size:11.5px;">🟡 待制作</div>
-              <div id="beCountPending" style="font-size:22px;font-weight:700;color:#fbbf24;margin-top:4px;">0</div>
-            </div>
-            <div id="beFilterRunningCard" style="cursor:pointer;background:rgba(15,23,42,0.65);border:1px solid rgba(56,189,248,0.3);border-radius:10px;padding:11px 14px;">
-              <div class="muted" style="font-size:11.5px;">🔵 制作中</div>
-              <div id="beCountRunning" style="font-size:22px;font-weight:700;color:#38bdf8;margin-top:4px;">0</div>
-            </div>
-            <div id="beFilterDoneCard" style="cursor:pointer;background:rgba(15,23,42,0.65);border:1px solid rgba(74,222,128,0.3);border-radius:10px;padding:11px 14px;">
-              <div class="muted" style="font-size:11.5px;">🟢 已完成 / 🔴 失败</div>
-              <div id="beCountDone" style="font-size:22px;font-weight:700;color:#4ade80;margin-top:4px;">0 / 0</div>
-            </div>
-          </div>
-
-          <!-- 双模式输入区：云端表格连接 + 手动批量导入 -->
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start;">
-            <!-- 左：云端表格同步 -->
-            <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:9px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                <span style="font-weight:600;font-size:13.5px;">☁️ 连接云端表格（Google Sheets）</span>
-                <button id="beCopyAppsScriptBtn" type="button" class="btn-ghost xs-btn" title="复制配套的 Google Apps Script 代码，部署后支持自动回写制作中/已完成状态">📋 复制双向回写脚本</button>
-              </div>
-              <div>
-                <label class="field-label">Google 表格链接（表头含：单号、提示词、文件名、状态、比例、引擎）</label>
-                <input id="beCloudSheetUrlInput" type="text" placeholder="https://docs.google.com/spreadsheets/d/..." />
-              </div>
-              <div>
-                <label class="field-label">Apps Script 回写接口（可选，填写后自动将「制作中/已完成」写回云端表格）</label>
-                <input id="beAppsScriptUrlInput" type="text" placeholder="https://script.google.com/macros/s/.../exec" />
-              </div>
-              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-                <label class="switch-label" style="font-size:12px;">
-                  <input id="beAutoPollToggle" type="checkbox" />
-                  <span>每</span>
-                </label>
-                <input id="bePollIntervalInput" type="number" min="10" max="600" value="30" style="width:62px;padding:3px 6px;" />
-                <span style="font-size:12px;">秒自动抓取</span>
-                <label class="switch-label" style="font-size:12px;">
-                  <input id="beAutoRunToggle" type="checkbox" />
-                  <span>抓到「待制作」自动开跑</span>
-                </label>
-              </div>
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                <span id="beCloudStatusHint" class="muted" style="font-size:11.5px;">尚未同步云端</span>
-                <div style="display:flex;gap:6px;">
-                  <button id="beSaveCloudBtn" type="button" class="btn-secondary xs-btn">保存配置</button>
-                  <button id="beSyncNowBtn" type="button" class="btn-primary xs-btn">🔄 立即拉取云端</button>
-                </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button id="cpAddSlotBtn" type="button" class="btn-primary xs-btn">＋ 添加独立槽位</button>
+                <button id="cpBatchImportBtn" type="button" class="btn-secondary xs-btn">📋 批量导入 Cookie</button>
+                <button id="cpHealthCheckBtn" type="button" class="btn-secondary xs-btn">🩺 检测与刷新状态</button>
+                <button id="cpRecoverAllBtn" type="button" class="btn-ghost xs-btn">🔄 恢复全部冷却</button>
+                <button id="cpClearAllBtn" type="button" class="btn-ghost xs-btn" style="color:#fca5a5;">🧹 清空当前号池</button>
               </div>
             </div>
 
-            <!-- 右：手动批量导入 -->
-            <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:9px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                <span style="font-weight:600;font-size:13.5px;">✍️ 手动批量添加任务</span>
-                <div style="display:flex;gap:6px;">
-                  <input id="beCsvFileInput" type="file" accept=".csv,.txt,.tsv" style="display:none;" />
-                  <button id="beImportFileBtn" type="button" class="btn-secondary xs-btn">📂 导入 CSV / TXT</button>
-                </div>
+            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;">
+              <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(148,163,184,0.2);border-radius:10px;padding:12px;">
+                <div class="muted" style="font-size:11.5px;">已导入网页账号</div>
+                <div id="cpStatTotal" style="font-size:22px;font-weight:700;margin-top:4px;">0</div>
               </div>
-              <textarea id="beManualInput" rows="4" placeholder="每行一条任务，支持简写（仅提示词）或竖线分隔：&#10;提示词 | 文件名.png | 9:16 | chatgpt&#10;提示词 | video_01.mp4 | 9:16 | flow_video" style="width:100%;resize:vertical;font-size:12px;"></textarea>
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                <div style="display:flex;align-items:center;gap:6px;">
-                  <select id="beDefaultEngineSelect" style="width:140px;font-size:12px;">
-                    <option value="chatgpt">默认: ChatGPT图</option>
-                    <option value="flow_image">默认: Flow图</option>
-                    <option value="flow_video">默认: Flow视频</option>
-                  </select>
-                  <select id="beDefaultRatioSelect" style="width:92px;font-size:12px;">
-                    <option value="9:16">9:16</option>
-                    <option value="4:5">4:5</option>
-                    <option value="16:9">16:9</option>
-                    <option value="1:1">1:1</option>
-                    <option value="">无比例</option>
-                  </select>
-                </div>
-                <button id="beAddManualBtn" type="button" class="btn-primary xs-btn">➕ 加入待制作队列</button>
+              <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(74,222,128,0.28);border-radius:10px;padding:12px;">
+                <div class="muted" style="font-size:11.5px;">可用 / 运行中</div>
+                <div id="cpStatAvail" style="font-size:22px;font-weight:700;color:#4ade80;margin-top:4px;">0 / 0</div>
+              </div>
+              <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(251,191,36,0.28);border-radius:10px;padding:12px;">
+                <div class="muted" style="font-size:11.5px;">冷却 / 需验证 / 已停用</div>
+                <div id="cpStatBlocked" style="font-size:22px;font-weight:700;color:#fbbf24;margin-top:4px;">0</div>
+              </div>
+              <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(56,189,248,0.28);border-radius:10px;padding:12px;">
+                <div class="muted" style="font-size:11.5px;">累计出图 / 当前排队</div>
+                <div id="cpStatUsage" style="font-size:22px;font-weight:700;color:#38bdf8;margin-top:4px;">0 / 0</div>
               </div>
             </div>
-          </div>
 
-          <!-- 批量任务状态列表 -->
-          <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;">
-              <span id="beTableTitle" style="font-weight:600;font-size:13.5px;">📋 任务队列明细（当前筛选：全部）</span>
-              <span class="muted" style="font-size:11.5px;">点击上方 4 张状态卡片可快速切换筛选</span>
-            </div>
-            <div id="beTaskList" style="display:flex;flex-direction:column;gap:7px;max-height:380px;overflow-y:auto;">
-              <div class="muted" style="font-size:12px;padding:24px;text-align:center;">暂无批量任务，请在上方连接云端表格或手动批量添加</div>
+            <div id="cpAccountList" style="display:flex;flex-direction:column;gap:8px;">
+              <div class="muted" style="font-size:12.5px;padding:20px;text-align:center;">暂无账号，请点击上方「＋ 添加独立槽位」或「📋 批量导入 Cookie」</div>
             </div>
           </div>
         </div>
@@ -794,7 +872,7 @@
 
   <!-- 后台保活 webview 池 -->
   
-    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.22） -->
+    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.33） -->
     
 
     <!-- 📥 选择性导入工程/预设弹窗 -->
@@ -1311,12 +1389,15 @@
       </div>
 
       <div id="paneBridgeGpt" class="tab-content-col">
-        <div class="dialog-head-row" style="margin-bottom:2px;">
+        <div class="dialog-head-row" style="margin-bottom:2px;gap:8px;flex-wrap:wrap;">
           <span class="muted">监听 Muse <code>[生图]</code> 指令，自动调用本地 ChatGPT 生成并保存图片</span>
-          <label class="switch-label">
-            <input id="bridgeEnabledToggle" type="checkbox" />
-            <span><b>启用 ChatGPT 生图桥接</b></span>
-          </label>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <button id="broadcastDrawRuleBtn" type="button" class="btn-secondary xs-btn" title="一键向当前分组（或全部）组员下发 [生图] 格式规范">🎨 下发生图规范</button>
+            <label class="switch-label">
+              <input id="bridgeEnabledToggle" type="checkbox" />
+              <span><b>启用 ChatGPT 生图桥接</b></span>
+            </label>
+          </div>
         </div>
       <p class="hint-text">
         开启后，只要组员 Muse 输出 <code>[生图] 提示词内容 | 文件名.png</code>，软件自动调用本地 ChatGPT 出图、静默保存到同步目录、等待云端上传并自动通知 Muse。支持自动开新聊天防串图、共享号池限流自动切号与按日期/分组建目录。
@@ -1633,7 +1714,7 @@
     <div id="videokitModal" class="modal hidden">
       <div class="modal-card" style="max-width: 780px; width: 94vw; max-height: 90vh; overflow-y: auto;">
         <div class="modal-header">
-          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.22 · 自动对齐人声与文案）</h3>
+          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.33 · 自动对齐人声与文案）</h3>
           <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
         </div>
         <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
@@ -1850,12 +1931,12 @@
   </div>
 
 
-  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.22) -->
+  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.33) -->
   <div id="localControlModal" class="modal hidden" style="z-index:10020;">
     <div class="modal-card" style="width:92vw;max-width:700px;height:auto;max-height:88vh;overflow-y:auto;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <h3>🤖 Antigravity 自动化接入与审计（v0.16.22）</h3>
+          <h3>🤖 Antigravity 自动化接入与审计（v0.16.33）</h3>
           <span id="lcServerStatusBadge" class="badge" style="font-size:11px;">检测中...</span>
         </div>
         <button id="lcCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
@@ -1912,17 +1993,51 @@
           </div>
           <div id="lcAuditLogList" class="muted" style="font-size:11px;max-height:145px;overflow-y:auto;line-height:1.5;">暂无外部 API 调用记录</div>
         </div>
+
+        <!-- 📱 隐秘折叠区：移动端 H5 加密控制台（默认收起且默认关闭，也可双击左上角 Velo X 图标或按 Alt+Shift+M 直达） -->
+        <details id="lcMobileStealthDetails" style="background:rgba(15,23,42,0.45);border:1px solid rgba(148,163,184,0.18);border-radius:8px;padding:8px 10px;">
+          <summary style="cursor:pointer;font-size:12px;color:#94a3b8;user-select:none;display:flex;align-items:center;justify-content:space-between;">
+            <span>⚙️ 高级网络与远程接入（默认关闭）</span>
+            <span id="lcMobileStateTag" class="badge" style="font-size:10.5px;">已关闭</span>
+          </summary>
+          <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px;padding-top:8px;border-top:1px solid rgba(148,163,184,0.14);">
+            <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+              <label class="switch-label" style="font-size:12.5px;">
+                <input id="lcMobileEnabledToggle" type="checkbox" />
+                <span><b>启用移动端 H5 控制台</b>（未开启时外部访问返回 404 隐身）</span>
+              </label>
+              <label class="switch-label" style="font-size:12px;" title="勾选后绑定 0.0.0.0，允许同 Wi-Fi 局域网或 Tailscale 虚拟内网 IP 直接访问，无需终端命令">
+                <input id="lcMobileLanBindToggle" type="checkbox" />
+                <span>允许 Tailscale / 局域网 IP 直连</span>
+              </label>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:12px;">隐秘路径后缀：<code>/m/</code></span>
+              <input id="lcMobileSlugInput" type="text" style="width:150px;font-family:monospace;font-size:12px;" placeholder="m_xxxxxx" />
+              <button id="lcMobileNewSlugBtn" type="button" class="btn-ghost xs-btn">🎲 随机换路径</button>
+              <button id="lcMobileSaveBtn" type="button" class="btn-primary xs-btn">保存并生效</button>
+            </div>
+            <div id="lcMobileUrlBox" style="background:rgba(15,23,42,0.65);border:1px solid rgba(148,163,184,0.2);border-radius:8px;padding:9px 10px;font-size:11.5px;line-height:1.6;">
+              开启上方开关并保存后，将在此生成专属隐秘访问地址与 Tailscale / Cloudflare 穿透命令。
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="lcMobileCopyMagicBtn" type="button" class="btn-secondary xs-btn">🔗 复制手机免密快捷链接</button>
+              <button id="lcMobileCopyTsCmdBtn" type="button" class="btn-ghost xs-btn">📋 复制 Tailscale 穿透命令</button>
+              <button id="lcMobileCopyCfCmdBtn" type="button" class="btn-ghost xs-btn">📋 复制 Cloudflare 穿透命令</button>
+            </div>
+          </div>
+        </details>
       </div>
     </div>
   </div>
 
-  <!-- 🔄 GitHub Releases 联网检查更新弹窗 (v0.16.22) -->
+  <!-- 🔄 GitHub Releases 联网检查更新弹窗 (v0.16.33) -->
   <div id="updaterModal" class="modal hidden" style="z-index:10025;">
     <div class="modal-card" style="width:92vw;max-width:620px;height:auto;max-height:86vh;overflow-y:auto;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <h3>🔄 联网检查更新（GitHub Releases）</h3>
-          <span id="updaterCurrentVerBadge" class="badge" style="font-size:11px;">当前 v0.16.22</span>
+          <span id="updaterCurrentVerBadge" class="badge" style="font-size:11px;">当前 v0.16.33</span>
         </div>
         <button id="updaterCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
       </div>
@@ -1933,7 +2048,7 @@
         <div class="two-col-grid">
           <div>
             <label class="field-label">GitHub 仓库（格式：用户名/仓库名）</label>
-            <input id="updaterRepoInput" type="text" placeholder="例如：yourname/Velo-X" />
+            <input id="updaterRepoInput" type="text" value="wangming19910213-sudo/velo-x" placeholder="默认已内置：wangming19910213-sudo/velo-x" />
           </div>
           <div>
             <label class="field-label">GitHub Token（公开仓库留空，私有仓库必填）</label>
@@ -1953,11 +2068,11 @@
         <div id="updaterStatusBox" style="padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.22);font-size:12.5px;line-height:1.6;">
           点击「🔍 立即检查更新」获取最新版本信息。
         </div>
-        <div id="updaterNotesWrap" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+        <div id="updaterNotesWrap" class="hidden" style="flex-direction:column;gap:6px;">
           <div style="font-size:12px;font-weight:600;">📋 新版本更新说明：</div>
           <pre id="updaterNotesPre" style="margin:0;padding:10px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid rgba(148,163,184,0.18);font-size:11.5px;max-height:200px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-family:inherit;"></pre>
         </div>
-        <div id="updaterProgressWrap" class="hidden" style="display:flex;flex-direction:column;gap:4px;">
+        <div id="updaterProgressWrap" class="hidden" style="flex-direction:column;gap:4px;">
           <div style="display:flex;justify-content:space-between;font-size:12px;">
             <span id="updaterProgressText">正在下载...</span>
             <span id="updaterProgressPct">0%</span>
@@ -1976,7 +2091,7 @@
   </div>
 
 
-  <!-- 🧩 本地 Chrome 插件管理弹窗 (v0.16.22) -->
+  <!-- 🧩 本地 Chrome 插件管理弹窗 (v0.16.33) -->
   <div id="extensionsModal" class="modal hidden" style="z-index:10026;">
     <div class="modal-card" style="width:92vw;max-width:640px;height:auto;max-height:86vh;overflow-y:auto;">
       <div class="modal-header">
@@ -2004,6 +2119,26 @@
     </div>
   </div>
 
+
+  <!-- 📋 智能压制工作台 · 批量粘贴多段文案建行弹窗 (v0.16.33，替代 Electron 不支持的 window.prompt) -->
+  <div id="swBulkScriptModal" class="modal hidden" style="z-index:10030;">
+    <div class="modal-card" style="width:90vw;max-width:640px;height:auto;max-height:82vh;">
+      <div class="modal-header">
+        <h3>📋 批量粘贴多段文案建行</h3>
+        <button id="swBulkScriptCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:10px;">
+        <p class="hint-text" style="margin:0;">
+          用<b>空行（连续按两次回车）</b>分隔每条视频的文案，确认后将自动为每段文案创建一条独立任务行，并按默认规则生成输出名（默认取文案前 20 字）。
+        </p>
+        <textarea id="swBulkScriptTextarea" rows="10" placeholder="第一条视频的文案内容...&#10;&#10;第二条视频的文案内容...&#10;&#10;第三条视频的文案内容..." style="width:100%;font-size:12.5px;line-height:1.5;resize:vertical;"></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button id="swBulkScriptCancelBtn" type="button" class="btn-ghost">取消</button>
+          <button id="swBulkScriptConfirmBtn" type="button" class="btn-primary">确认建行</button>
+        </div>
+      </div>
+    </div>
+  </div>
 </body>
 
 </html>

@@ -1801,27 +1801,24 @@ async function evaluateAutoFollowUp(account, incomingMsg) {
 
 /* ================= 视图切换 ================= */
 function switchView(view) {
+  let subTab = '';
+  if (view === 'workbench' || view === 'batchEngine' || view === 'computePool') {
+    subTab = view;
+    view = 'creativeHub';
+  }
   currentView = view;
-  const viewWorkbenchEl = document.getElementById('viewWorkbench');
-  const viewBatchEngineEl = document.getElementById('viewBatchEngine');
-  const viewComputePoolEl = document.getElementById('viewComputePool');
-  const navWorkbenchBtnEl = document.getElementById('navWorkbenchBtn');
-  const navBatchEngineBtnEl = document.getElementById('navBatchEngineBtn');
-  const navComputePoolBtnEl = document.getElementById('navComputePoolBtn');
+  const viewCreativeHubEl = document.getElementById('viewCreativeHub');
+  const navCreativeHubBtnEl = document.getElementById('navCreativeHubBtn');
 
   viewCommander.classList.toggle('hidden', view !== 'commander');
   viewLeader.classList.toggle('hidden', view !== 'leader');
   if (viewStudio) viewStudio.classList.toggle('hidden', view !== 'studio');
-  if (viewWorkbenchEl) viewWorkbenchEl.classList.toggle('hidden', view !== 'workbench');
-  if (viewBatchEngineEl) viewBatchEngineEl.classList.toggle('hidden', view !== 'batchEngine');
-  if (viewComputePoolEl) viewComputePoolEl.classList.toggle('hidden', view !== 'computePool');
+  if (viewCreativeHubEl) viewCreativeHubEl.classList.toggle('hidden', view !== 'creativeHub');
 
   navCommanderBtn.classList.toggle('active', view === 'commander');
   navLeaderBtn.classList.toggle('active', view === 'leader');
   if (navStudioBtn) navStudioBtn.classList.toggle('active', view === 'studio');
-  if (navWorkbenchBtnEl) navWorkbenchBtnEl.classList.toggle('active', view === 'workbench');
-  if (navBatchEngineBtnEl) navBatchEngineBtnEl.classList.toggle('active', view === 'batchEngine');
-  if (navComputePoolBtnEl) navComputePoolBtnEl.classList.toggle('active', view === 'computePool');
+  if (navCreativeHubBtnEl) navCreativeHubBtnEl.classList.toggle('active', view === 'creativeHub');
 
   if (view === 'leader') {
     if (webviewMap.has(state.leader.id)) mountLeaderWebview();
@@ -1829,12 +1826,11 @@ function switchView(view) {
     renderLeaderPanel();
   } else if (view === 'studio') {
     if (typeof renderStudioMemberChips === 'function') renderStudioMemberChips();
-  } else if (view === 'computePool') {
-    if (typeof window.renderVeloComputePoolView === 'function') window.renderVeloComputePoolView();
-  } else if (view === 'workbench') {
-    if (typeof window.refreshVeloWorkbenchHint === 'function') window.refreshVeloWorkbenchHint();
-  } else if (view === 'batchEngine') {
-    if (typeof window.renderVeloBatchEngineView === 'function') window.renderVeloBatchEngineView();
+    if (typeof window.renderVeloWebEditorsList === 'function') window.renderVeloWebEditorsList();
+  } else if (view === 'creativeHub') {
+    if (typeof window.switchVeloCreativeSubTab === 'function') {
+      window.switchVeloCreativeSubTab(subTab || window._veloActiveCreativeTab || 'batchEngine');
+    }
   } else {
     renderCmdPresetPills();
     renderCommanderFeed();
@@ -4934,6 +4930,30 @@ cookieConfirmBtn.addEventListener('click', async () => {
   showToast(res.message || '导入处理完成', 4000);
   if (res.ok) {
     cookieModal.classList.add('hidden');
+    // 若导入的是共享号池分区的 Cookie，自动将该槽位状态恢复为可用并刷新算力池视图
+    if (cookieTargetPartition) {
+      let poolUpdated = false;
+      (state?.chatgptBridge?.pool || []).forEach((p) => {
+        if (getPoolPartition(p.id) === cookieTargetPartition) {
+          p.status = 'available';
+          p.cooldownUntil = 0;
+          poolUpdated = true;
+        }
+      });
+      (state?.flowBridge?.pool || []).forEach((p) => {
+        if (getFlowPoolPartition(p.id) === cookieTargetPartition) {
+          p.status = 'available';
+          p.cooldownUntil = 0;
+          poolUpdated = true;
+        }
+      });
+      if (poolUpdated) {
+        await persist();
+        if (typeof renderBridgePoolList === 'function') renderBridgePoolList();
+        if (typeof renderFlowPoolList === 'function') renderFlowPoolList();
+        if (typeof window.renderVeloComputePoolView === 'function') window.renderVeloComputePoolView();
+      }
+    }
     if (cookieTargetWebview) {
       if (cookieTargetPartition && cookieTargetPartition.startsWith('persist:flow')) {
         const flowUrl = (state?.flowBridge?.flowUrl || 'https://labs.google/fx/tools/flow').trim() || 'https://labs.google/fx/tools/flow';
@@ -6624,10 +6644,9 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
       return false;
     }
 
-    // Step 3: 按「日期 / 分组」自动分目录存图（若开启）
-    const subPath = cfg.autoSubfolderByDateGroup
-      ? `${getTodayKey()}/${getGroupName(account.groupId)}`
-      : '';
+    // Step 3: 优先按任务自定义子目录（如 日期/需求者），否则按「日期 / 分组」自动分目录存图
+    const subPath = String(options?.customSubPath || account?.customSubPath || '').trim()
+      || (cfg.autoSubfolderByDateGroup ? `${getTodayKey()}/${getGroupName(account.groupId)}` : '');
 
     appendBridgeLog(`⬇️ [${runnerLabel}] 已检测到成品图，正在静默下载到本地...`);
     const saveRes = await window.deskAPI.saveChatGptImage({
@@ -6780,8 +6799,15 @@ function resolveAccountForDrawJob(job) {
   if (job?.accountId === 'studio-workbench') {
     return { id: 'studio-workbench', name: '自由创作台', groupId: 'studio', isStudioWorkbench: true };
   }
-  if (job?.accountId === 'batch-engine') {
-    return { id: 'batch-engine', name: '批量引擎', groupId: 'batch', isBatchEngine: true, batchTaskId: job.batchTaskId || '' };
+  if (job?.accountId === 'batch-engine' || String(job?.accountId || '').startsWith('batch-engine:')) {
+    return {
+      id: job.accountId,
+      name: job.accountName || '批量引擎',
+      groupId: 'batch',
+      isBatchEngine: true,
+      batchTaskId: job.batchTaskId || '',
+      customSubPath: job.customSubPath || ''
+    };
   }
   if (!job) return null;
   if (job.account && job.account.id) return job.account;
@@ -6803,6 +6829,7 @@ function serializeDrawJob(job) {
     excludedPoolIds: Array.isArray(job.excludedPoolIds) ? job.excludedPoolIds : [],
     refImages: Array.isArray(job.refImages) ? job.refImages.map((r) => ({ url: r.url || '', dataUrl: r.dataUrl || '' })) : [],
     batchTaskId: job.batchTaskId || '',
+    customSubPath: job.customSubPath || '',
     createdAt: job.createdAt || Date.now()
   };
 }
@@ -7033,7 +7060,8 @@ function pumpGlobalDrawQueue() {
         const exclSet = new Set(job.excludedPoolIds || []);
         const res = await executeChatGptImageBridge(accObj, job.promptText, job.filename, exclSet, {
           managedByQueue: true,
-          refImages: job.refImages || []
+          refImages: job.refImages || [],
+          customSubPath: job.customSubPath || ''
         });
         runningDrawJobs.delete(job.id);
 
@@ -7105,6 +7133,7 @@ function enqueueGlobalDrawTask(account, promptText, filename, refImages = [], ex
     filename,
     refImages: cleanRefs,
     batchTaskId: extra?.batchTaskId || account?.batchTaskId || '',
+    customSubPath: extra?.customSubPath || account?.customSubPath || '',
     retries: 0,
     excludedPoolIds: [],
     createdAt: Date.now()
@@ -7529,7 +7558,9 @@ function renderFlowPoolList() {
     });
 
     row.querySelector('.pool-rename-btn').addEventListener('click', async () => {
-      const nextName = prompt('请输入新的账号备注名称：', p.name);
+      const nextName = window.showV166Prompt
+        ? await window.showV166Prompt('修改 Flow 账号备注名称', p.name, '输入新备注名')
+        : null;
       if (nextName && nextName.trim()) {
         p.name = nextName.trim();
         await persist();
@@ -7664,13 +7695,23 @@ flowSelectFolderBtn.addEventListener('click', async () => {
 // 页面内脚本：在 Google Flow 页面输入提示词并点击生成
 async function sendFlowPromptInPage(promptText, refImages = []) {
   try {
-    const bodyText = (document.body && document.body.innerText) || '';
-    const lowerBody = bodyText.toLowerCase();
-    if (
-      (lowerBody.includes('sign in') && !document.querySelector('textarea, [contenteditable="true"]')) ||
-      (bodyText.includes('登录') && !document.querySelector('textarea, [contenteditable="true"]'))
-    ) {
-      return { ok: false, isAuthError: true, reason: 'Google Flow 尚未登录（请点顶部 🍪 导入 Cookie 或在窗口中登录 Google 账号）' };
+    const hrefLower = (window.location.href || '').toLowerCase();
+    const isAuthPage = () => {
+      const txt = (document.body && document.body.innerText) || '';
+      const low = txt.toLowerCase();
+      if ((window.location.href || '').toLowerCase().includes('accounts.google.com')) return true;
+      const hasInput = Boolean(document.querySelector('textarea, [contenteditable="true"], [role="textbox"]'));
+      if (hasInput) return false;
+      return (
+        low.includes('sign in with google') ||
+        low.includes('sign in to continue') ||
+        (low.includes('sign in') && !low.includes('new project')) ||
+        (txt.includes('登录') && !txt.includes('新建项目'))
+      );
+    };
+
+    if (hrefLower.includes('accounts.google.com') || isAuthPage()) {
+      return { ok: false, isAuthError: true, reason: 'Google Flow 尚未登录（请在「⚡ 账号算力池」点 🌐 唤醒/登录手动登 Google 账号，不建议仅导 Cookie 易掉线）' };
     }
 
     const collectInputs = () =>
@@ -7682,14 +7723,55 @@ async function sendFlowPromptInPage(promptText, refImages = []) {
         return r.width > 80 && r.height > 20;
       });
 
-    let inputs = [];
-    for (let i = 0; i < 15; i += 1) {
-      inputs = collectInputs();
-      if (inputs.length > 0) break;
-      await new Promise((r) => setTimeout(r, 400));
-    }
+    let inputs = collectInputs();
+    // 若已登录但停留在 Flow 首页列表，自动尝试点击「New project / 新建项目 / Create with Flow」进入编辑器
     if (inputs.length === 0) {
-      return { ok: false, isAuthError: true, reason: '未找到 Google Flow 提示词输入框（请确认已登录并进入项目界面）' };
+      const tryEnterProject = () => {
+        const candidates = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter((el) => {
+          const st = window.getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 24 || r.height < 20) return false;
+          const label = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).trim().toLowerCase();
+          return (
+            label.includes('new project') ||
+            label.includes('create with flow') ||
+            label.includes('get started') ||
+            label.includes('新建项目') ||
+            label.includes('创建项目') ||
+            label.includes('开始创作')
+          );
+        });
+        if (candidates.length > 0) {
+          candidates[0].click();
+          return true;
+        }
+        return false;
+      };
+
+      let clickedEnter = false;
+      for (let i = 0; i < 22; i += 1) {
+        inputs = collectInputs();
+        if (inputs.length > 0) break;
+        if (!clickedEnter && i >= 2) {
+          clickedEnter = tryEnterProject();
+        }
+        if (isAuthPage()) {
+          return { ok: false, isAuthError: true, reason: 'Google Flow 跳转到登录页（请点「🌐 唤醒/登录」重新登录 Google 账号）' };
+        }
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    }
+
+    if (inputs.length === 0) {
+      const authNow = isAuthPage();
+      return {
+        ok: false,
+        isAuthError: authNow,
+        reason: authNow
+          ? 'Google Flow 尚未登录（请点「🌐 唤醒/登录」完成登录）'
+          : '未找到 Google Flow 提示词输入框（请点「🌐 唤醒/登录」手动进入一个 Flow 项目界面后再试）'
+      };
     }
 
     // 记录发送前已有的图片与视频 URL，避免抓到旧素材
@@ -7997,6 +8079,7 @@ async function executeFlowBridge(account, mediaType, promptText, filename, exclu
         selectedFlowPoolAcc.status = 'auth_needed';
         await persist();
         renderFlowPoolList();
+        if (typeof window.renderVeloComputePoolView === 'function') window.renderVeloComputePoolView();
         excludedPoolIds.add(selectedFlowPoolAcc.id);
         appendBridgeLog(`⚠️ [${runnerLabel}] ${errMsg}，自动尝试切换下一个 Flow 共享号...`);
         needFailoverRetry = true;
@@ -8061,9 +8144,8 @@ async function executeFlowBridge(account, mediaType, promptText, filename, exclu
       return false;
     }
 
-    const subPath = fCfg.autoSubfolderByDateGroup
-      ? `${getTodayKey()}/${getGroupName(account.groupId)}`
-      : '';
+    const subPath = String(account?.customSubPath || '').trim()
+      || (fCfg.autoSubfolderByDateGroup ? `${getTodayKey()}/${getGroupName(account.groupId)}` : '');
 
     const saveRes = await window.deskAPI.saveChatGptImage({
       saveDir,
@@ -10055,7 +10137,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         renameBtn.className = 'btn-ghost xs-btn';
         renameBtn.textContent = '重命名';
         renameBtn.addEventListener('click', async () => {
-          const nextName = prompt('请输入新的预设名称（将同步修改文件名与内部名称）：', p.name);
+          const nextName = window.showV166Prompt ? await window.showV166Prompt('修改预设名称', p.name, '输入新名称') : null;
           if (!nextName || !nextName.trim() || nextName.trim() === p.name) return;
           const r = await window.deskAPI.studioRenamePresetFile({ filePath: p.filePath, newName: nextName.trim() });
           if (r?.ok) {
@@ -11539,6 +11621,50 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         return { ok: true, updated: count, total: pool.length };
       }
 
+      if (action === 'mobileWorkbenchSubmit') {
+        const promptRaw = String(payload.prompt || '').trim();
+        if (!promptRaw) return { ok: false, error: '提示词不能为空' };
+        const engine = String(payload.engine || 'chatgpt');
+        const ratio = String(payload.ratio || '');
+        const count = Math.max(1, Math.min(4, Number(payload.count) || 1));
+        const prefix = String(payload.prefix || '').trim().replace(/[\\/:*?"<>|]/g, '_');
+        const refs = Array.isArray(payload.refImages) ? payload.refImages.slice(0, 6) : [];
+        const finalPrompt = ratio && !promptRaw.includes(ratio) ? `${ratio}比例，${promptRaw}` : promptRaw;
+        const studioAcc = { id: 'studio-workbench', name: '自由创作台', groupId: 'studio', isStudioWorkbench: true };
+        const ts = Date.now();
+
+        if (engine === 'chatgpt') {
+          for (let i = 0; i < count; i += 1) {
+            const suf = count > 1 ? `_${i + 1}` : '';
+            const fn = prefix ? `${prefix}${suf}.png` : `mob_${ts}${suf}.png`;
+            enqueueGlobalDrawTask(studioAcc, finalPrompt, fn, refs);
+          }
+        } else {
+          const mediaType = engine === 'flow_video' ? 'video' : 'image';
+          const ext = mediaType === 'video' ? '.mp4' : '.png';
+          for (let i = 0; i < count; i += 1) {
+            const suf = count > 1 ? `_${i + 1}` : '';
+            const fn = prefix ? `${prefix}${suf}${ext}` : `mob_flow_${ts}${suf}${ext}`;
+            executeFlowBridge(studioAcc, mediaType, finalPrompt, fn, new Set(), refs);
+          }
+        }
+        return { ok: true, submitted: count };
+      }
+
+      if (action === 'mobileWorkbenchResults') {
+        const list = typeof window.getVeloWorkbenchResultsList === 'function'
+          ? window.getVeloWorkbenchResultsList()
+          : [];
+        return { ok: true, results: list };
+      }
+
+      if (action === 'mobileBatchAction') {
+        if (typeof window.runVeloBatchMobileAction === 'function') {
+          return await window.runVeloBatchMobileAction(payload);
+        }
+        return { ok: false, error: '批量引擎未就绪' };
+      }
+
       if (action === 'studioRender') {
         const inputPath = String(payload.inputPath || '').trim();
         const preset = String(payload.preset || '').trim();
@@ -11823,7 +11949,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       const cfg = await window.deskAPI.updaterGetConfig();
       if (cfg && cfg.ok) {
         if (verBadge) verBadge.textContent = `当前 v${cfg.currentVersion || '0.16.20'}`;
-        if (repoInput) repoInput.value = cfg.repo || '';
+        if (repoInput) repoInput.value = cfg.repo || 'wangming19910213-sudo/velo-x';
         if (tokenInput) tokenInput.value = cfg.token || '';
         if (autoCheckToggle) autoCheckToggle.checked = cfg.autoCheckOnStart !== false;
       }
@@ -11866,7 +11992,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         }
         if (notesWrap && notesPre) {
           notesPre.textContent = res.body || '暂无更新说明';
-          notesWrap.classList.remove('hidden');
+          notesWrap.classList.remove('hidden'); notesWrap.style.display = 'flex';
         }
         if (downloadBtn && res.asset && (res.asset.downloadUrl || res.asset.apiUrl)) {
           downloadBtn.classList.remove('hidden');
@@ -11883,7 +12009,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         if (!silentIfNoUpdate && statusBox) {
           statusBox.innerHTML = `<span style="color:#4ade80;">✅ 当前已是最新版本（v${escapeHtml(res.currentVersion)}）</span>`;
         }
-        if (notesWrap) notesWrap.classList.add('hidden');
+        if (notesWrap) { notesWrap.classList.add('hidden'); notesWrap.style.display = 'none'; }
         if (downloadBtn) downloadBtn.classList.add('hidden');
       }
     }
@@ -11932,7 +12058,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       if (!latestReleaseData?.asset || !window.deskAPI?.updaterDownloadAndOpen) return;
       downloadBtn.disabled = true;
       downloadBtn.textContent = '⏳ 正在下载安装包...';
-      if (progWrap) progWrap.classList.remove('hidden');
+      if (progWrap) { progWrap.classList.remove('hidden'); progWrap.style.display = 'flex'; }
       if (progBar) progBar.style.width = '0%';
       if (progPct) progPct.textContent = '0%';
       if (progText) progText.textContent = `正在下载 ${latestReleaseData.asset.name}...`;
@@ -12068,6 +12194,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     });
   }
 
+  window.getVeloWorkbenchResultsList = () => wbResults.slice(0, 30);
   window.onVeloWorkbenchResult = (item) => {
     wbResults.unshift(item);
     if (wbResults.length > 50) wbResults.length = 50;
@@ -12164,8 +12291,23 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         const id = btn.getAttribute('data-cp-open');
         const acc = pool.find((x) => x.id === id);
         if (!acc) return;
-        if (isGpt && typeof openPoolAccountChatGptWindow === 'function') openPoolAccountChatGptWindow(acc);
-        else if (!isGpt && typeof openFlowPoolAccountWindow === 'function') openFlowPoolAccountWindow(acc);
+        if (isGpt && typeof openChatGptModalForRunner === 'function') {
+          openChatGptModalForRunner({
+            runnerKey: `pool_${acc.id}`,
+            partition: getPoolPartition(acc.id),
+            title: `🌐 共享号池 · [${acc.category || '免费号'}] ${acc.name}`,
+            memberAccount: null
+          });
+        } else if (!isGpt && typeof openFlowModalForRunner === 'function') {
+          openFlowModalForRunner({
+            runnerKey: `flow_pool_${acc.id}`,
+            partition: getFlowPoolPartition(acc.id),
+            title: `🌊 Flow 共享号池 · [${acc.category || '免费号'}] ${acc.name}`,
+            memberAccount: null
+          });
+        } else if (typeof showToast === 'function') {
+          showToast('⚠️ 窗口打开模块尚未初始化，请重试');
+        }
       });
     });
 
@@ -12328,7 +12470,8 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         for (let i = 0; i < count; i += 1) {
           const suffix = count > 1 ? `_${i + 1}` : '';
           const fn = fnPrefix ? `${fnPrefix}${suffix}${ext}` : `studio_flow_${ts}${suffix}${ext}`;
-          executeFlowBridge(studioAcc, mediaType, finalPrompt, fn, new Set(), refsCopy);
+          const jobAcc = { ...studioAcc, id: `studio-workbench-flow-${ts}-${i}` };
+          executeFlowBridge(jobAcc, mediaType, finalPrompt, fn, new Set(), refsCopy);
         }
         if (typeof showToast === 'function') showToast(`🌊 已提交 ${count} 项任务到 Google Flow 算力池`, 3500);
       }
@@ -12360,21 +12503,59 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       if (typeof showToast === 'function') showToast('✅ 已新增独立算力槽位');
     });
     document.getElementById('cpBatchImportBtn')?.addEventListener('click', () => {
-      document.getElementById('poolBatchImportBtn')?.click();
+      if (cpActiveTab === 'chatgpt') {
+        document.getElementById('openPoolImportBtn')?.click();
+      } else {
+        document.getElementById('openFlowPoolImportBtn')?.click();
+      }
     });
-    document.getElementById('cpHealthCheckBtn')?.addEventListener('click', () => {
-      document.getElementById('poolHealthCheckBtn')?.click();
-      setTimeout(renderComputePoolView, 300);
+    document.getElementById('cpHealthCheckBtn')?.addEventListener('click', async () => {
+      if (cpActiveTab === 'chatgpt') {
+        document.getElementById('poolHealthCheckBtn')?.click();
+        setTimeout(renderComputePoolView, 300);
+      } else {
+        const pool = state?.flowBridge?.pool || [];
+        if (pool.length === 0) {
+          if (typeof showToast === 'function') showToast('Google Flow 号池为空，请先添加槽位或导入 Cookie');
+          return;
+        }
+        const now = Date.now();
+        let recovered = 0;
+        let cooling = 0;
+        let needAuth = 0;
+        let avail = 0;
+        for (const p of pool) {
+          if (p.status === 'cooldown' && (!p.cooldownUntil || p.cooldownUntil <= now)) {
+            p.status = 'available';
+            p.cooldownUntil = 0;
+            recovered += 1;
+          }
+          if (p.disabled) continue;
+          if (p.cooldownUntil && p.cooldownUntil > now) cooling += 1;
+          else if (p.status === 'auth_needed') needAuth += 1;
+          else avail += 1;
+        }
+        if (recovered > 0) await persist();
+        if (typeof renderFlowPoolList === 'function') renderFlowPoolList();
+        renderComputePoolView();
+        if (typeof showToast === 'function') {
+          showToast(`🩺 Flow 号池检测：可用 ${avail} 个，冷却中 ${cooling} 个，需验证/登录 ${needAuth} 个（刚恢复 ${recovered} 个）`, 4500);
+        }
+      }
     });
     document.getElementById('cpRecoverAllBtn')?.addEventListener('click', async () => {
-      const pool = cpActiveTab === 'chatgpt' ? (state?.chatgptBridge?.pool || []) : (state?.flowBridge?.pool || []);
+      const isGpt = cpActiveTab === 'chatgpt';
+      const pool = isGpt ? (state?.chatgptBridge?.pool || []) : (state?.flowBridge?.pool || []);
       pool.forEach((p) => {
         p.status = 'available';
         p.cooldownUntil = 0;
+        p.disabled = false;
       });
       await persist();
+      if (isGpt && typeof renderBridgePoolList === 'function') renderBridgePoolList();
+      if (!isGpt && typeof renderFlowPoolList === 'function') renderFlowPoolList();
       renderComputePoolView();
-      if (typeof showToast === 'function') showToast('🔄 已恢复当前号池全部冷却账号');
+      if (typeof showToast === 'function') showToast(`🔄 已将当前 ${isGpt ? 'ChatGPT' : 'Google Flow'} 号池全部账号恢复为可用状态`);
     });
     document.getElementById('cpClearAllBtn')?.addEventListener('click', async () => {
       if (cpActiveTab === 'chatgpt') state.chatgptBridge.pool = [];
@@ -12412,91 +12593,122 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
 })();
 
 /* ============================================================================
- * 📦 Velo X v0.16.22: 批量任务引擎 & 云端表格同步前端模块
+ * 📦🎨🌐 Velo X v0.16.25: AI创作中心融合标签 + 免脚本双模式表格流水线 + 外接网页剪辑软件
  * ============================================================================ */
-(function initV1622BatchEngine() {
+(function initV1625CreativeHubBatchAndEditors() {
+  window._veloActiveCreativeTab = 'batchEngine';
+
   let batchState = {
+    sourceMode: 'excel',
+    excelFilePath: '',
     cloudSheetUrl: '',
-    appsScriptUrl: '',
+    sheetTabName: '',
+    defaultOutputDriveUrl: '',
     autoPollCloud: false,
     autoRunPending: false,
+    onlyFetchPending: true,
     pollIntervalSec: 30,
+    poolRouteMode: 'auto',
     defaultEngine: 'chatgpt',
     defaultRatio: '9:16',
+    classifyByDateRequester: true,
+    autoCleanEnabled: true,
+    autoCleanHours: 24,
+    serviceAccountEmail: '',
+    hasServiceAccount: false,
     tasks: []
   };
   let activeFilter = 'all';
   let pollTimer = null;
+  let cleanTimer = null;
+  let isSyncingTable = false;
+  let webEditorsList = [];
 
-  const APPS_SCRIPT_TEMPLATE = `// 部署方式：Google 表格 -> 扩展程序 -> Apps Script -> 粘贴保存 -> 部署为 Web 应用（访问权限选“任何人”）
-function doPost(e) {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
-  var req = JSON.parse(e.postData.contents || '{}');
-  var values = sheet.getDataRange().getValues();
-  if (values.length < 1) return jsonOut({ ok: false, error: '空表格' });
-  var headers = values[0].map(function(h){ return String(h || '').trim().toLowerCase(); });
-  var colOf = function(keys){
-    for (var i = 0; i < headers.length; i++) {
-      for (var k = 0; k < keys.length; k++) if (headers[i].indexOf(keys[k]) !== -1) return i;
-    }
-    return -1;
-  };
-  var cId = colOf(['单号','编号','id']);
-  var cPrompt = colOf(['提示词','prompt','文案']);
-  var cFn = colOf(['文件名','filename']);
-  var cStatus = colOf(['状态','status']);
-  var cRatio = colOf(['比例','ratio']);
-  var cEngine = colOf(['引擎','engine']);
-  var cRef = colOf(['垫图','参考图','ref']);
-
-  if (req.action === 'listBatchTasks') {
-    var tasks = [];
-    for (var r = 1; r < values.length; r++) {
-      var row = values[r];
-      var prompt = cPrompt >= 0 ? String(row[cPrompt] || '').trim() : '';
-      if (!prompt) continue;
-      tasks.push({
-        rowNumber: r + 1,
-        id: cId >= 0 ? String(row[cId] || '').trim() : ('row_' + (r + 1)),
-        prompt: prompt,
-        filename: cFn >= 0 ? String(row[cFn] || '').trim() : '',
-        status: cStatus >= 0 ? String(row[cStatus] || '待制作').trim() : '待制作',
-        ratio: cRatio >= 0 ? String(row[cRatio] || '9:16').trim() : '9:16',
-        engine: cEngine >= 0 ? String(row[cEngine] || 'chatgpt').trim() : 'chatgpt',
-        refPath: cRef >= 0 ? String(row[cRef] || '').trim() : ''
-      });
-    }
-    return jsonOut({ ok: true, tasks: tasks });
-  }
-
-  if (req.action === 'updateBatchStatus' && cStatus >= 0) {
-    var targetRow = Number(req.rowNumber || 0);
-    if (!targetRow && req.id && cId >= 0) {
-      for (var j = 1; j < values.length; j++) {
-        if (String(values[j][cId] || '').trim() === String(req.id)) { targetRow = j + 1; break; }
+  function switchCreativeSubTab(tab) {
+    window._veloActiveCreativeTab = tab || 'batchEngine';
+    const panes = {
+      batchEngine: document.getElementById('paneChBatch'),
+      workbench: document.getElementById('paneChWorkbench'),
+      computePool: document.getElementById('paneChPool')
+    };
+    const btns = {
+      batchEngine: document.getElementById('chTabBatchBtn'),
+      workbench: document.getElementById('chTabWorkbenchBtn'),
+      computePool: document.getElementById('chTabPoolBtn')
+    };
+    Object.keys(panes).forEach((k) => {
+      const p = panes[k];
+      const b = btns[k];
+      const active = k === window._veloActiveCreativeTab;
+      if (p) {
+        p.classList.toggle('hidden', !active);
+        p.style.display = active ? 'flex' : 'none';
       }
-    }
-    if (targetRow >= 2) {
-      sheet.getRange(targetRow, cStatus + 1).setValue(req.status || '已完成');
-      if (req.filename && cFn >= 0 && !String(sheet.getRange(targetRow, cFn + 1).getValue() || '').trim()) {
-        sheet.getRange(targetRow, cFn + 1).setValue(req.filename);
+      if (b) {
+        b.className = active ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
       }
-      return jsonOut({ ok: true, rowNumber: targetRow });
+    });
+
+    const badge = document.getElementById('chGlobalQueueBadge');
+    if (badge) {
+      const running = typeof activeDrawWorkers === 'number' ? activeDrawWorkers : 0;
+      const waiting = Array.isArray(globalDrawQueue) ? globalDrawQueue.length : 0;
+      badge.textContent = running > 0 || waiting > 0 ? `🔵 运行 ${running} / 排队 ${waiting}` : '🟢 算力池空闲';
     }
-    return jsonOut({ ok: false, error: '未定位到对应行' });
+
+    if (window._veloActiveCreativeTab === 'computePool') {
+      if (typeof window.renderVeloComputePoolView === 'function') window.renderVeloComputePoolView();
+    } else if (window._veloActiveCreativeTab === 'workbench') {
+      if (typeof window.refreshVeloWorkbenchHint === 'function') window.refreshVeloWorkbenchHint();
+    } else {
+      renderBatchView();
+    }
   }
-  return jsonOut({ ok: false, error: '未知操作' });
-}
-function jsonOut(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
-}`;
+  window.switchVeloCreativeSubTab = switchCreativeSubTab;
 
   async function saveBatch() {
     if (!window.deskAPI?.batchSaveConfig) return;
     await window.deskAPI.batchSaveConfig(batchState);
   }
 
+  function applySourceModeUI() {
+    const m = batchState.sourceMode || 'excel';
+    const btnMap = {
+      excel: document.getElementById('beModeExcelBtn'),
+      gsheet_sa: document.getElementById('beModeSaBtn'),
+      csv: document.getElementById('beModeCsvBtn')
+    };
+    const paneMap = {
+      excel: document.getElementById('bePanelExcel'),
+      gsheet_sa: document.getElementById('bePanelSa'),
+      csv: document.getElementById('bePanelCsv')
+    };
+    Object.keys(btnMap).forEach((k) => {
+      if (btnMap[k]) btnMap[k].className = k === m ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
+      if (paneMap[k]) {
+        paneMap[k].classList.toggle('hidden', k !== m);
+        paneMap[k].style.display = k === m ? 'flex' : 'none';
+      }
+    });
+
+    const saTxt = document.getElementById('beSaStatusText');
+    const copyBtn = document.getElementById('beCopySaEmailBtn');
+    const clrBtn = document.getElementById('beClearSaKeyBtn');
+    if (saTxt) {
+      if (batchState.hasServiceAccount && batchState.serviceAccountEmail) {
+        saTxt.innerHTML = `✅ 服务账号已就绪：<code style="color:#4ade80;">${escapeHtml(batchState.serviceAccountEmail)}</code>`;
+        copyBtn?.classList.remove('hidden');
+        clrBtn?.classList.remove('hidden');
+      } else {
+        saTxt.textContent = '🔑 未导入 Google 服务账号密钥 (.json) — 导入后可免脚本直接读写原生谷歌表与上传云端';
+        copyBtn?.classList.add('hidden');
+        clrBtn?.classList.add('hidden');
+      }
+    }
+  }
+
   function statusBadgeHtml(st) {
+    if (st === 'draft') return '<span style="color:#94a3b8;font-weight:600;">⚪ 空白(未派单)</span>';
     if (st === 'pending') return '<span style="color:#fbbf24;font-weight:600;">🟡 待制作</span>';
     if (st === 'running') return '<span style="color:#38bdf8;font-weight:600;">🔵 制作中</span>';
     if (st === 'done') return '<span style="color:#4ade80;font-weight:600;">🟢 已完成</span>';
@@ -12504,9 +12716,10 @@ function jsonOut(obj) {
   }
 
   function engineLabel(eng) {
-    if (eng === 'flow_video') return 'Flow视频';
-    if (eng === 'flow_image') return 'Flow图片';
-    return 'ChatGPT图';
+    if (eng === 'flow_video') return '🌊 Flow号池 · 🎬 视频';
+    if (eng === 'flow_image') return '🌊 Flow号池 · 🖼️ 图片';
+    if (eng === 'chatgpt_video_unsupported') return '⚠️ ChatGPT不支持视频';
+    return '🤖 ChatGPT号池 · 🖼️ 图片';
   }
 
   function renderBatchView() {
@@ -12541,34 +12754,71 @@ function jsonOut(obj) {
 
     listEl.innerHTML = filtered
       .map((t, idx) => {
-        const srcBadge = t.source === 'cloud'
-          ? `<span class="badge" style="font-size:10px;background:rgba(56,189,248,0.18);color:#7dd3fc;">☁️ 云端${t.rowNumber ? ' #' + t.rowNumber : ''}</span>`
-          : '<span class="badge" style="font-size:10px;">✍️ 手动</span>';
+        const srcTag =
+          t.source === 'excel'
+            ? `<span class="badge" style="font-size:10px;background:rgba(74,222,128,0.16);color:#86efac;">📊 Excel${t.rowNumber ? ' #' + t.rowNumber : ''}</span>`
+            : t.source === 'gsheet_sa' || t.source === 'csv' || t.source === 'cloud'
+              ? `<span class="badge" style="font-size:10px;background:rgba(56,189,248,0.18);color:#7dd3fc;">☁️ 谷歌表${t.rowNumber ? ' #' + t.rowNumber : ''}</span>`
+              : '<span class="badge" style="font-size:10px;">✍️ 手动</span>';
+        const metaParts = [];
+        if (t.dateStr) metaParts.push(t.dateStr);
+        if (t.requester) metaParts.push(`👤 ${t.requester}`);
+        if (t.refPath) metaParts.push('🖼️ 含垫图');
+        if (t.targetDest) metaParts.push(t.targetDest.startsWith('http') ? '☁️ 指定云端目录' : `📁 ${t.targetDest}`);
+        const metaHtml = metaParts.length > 0
+          ? `<span class="muted" style="font-size:11px;">${escapeHtml(metaParts.join(' · '))}</span>`
+          : '';
         const fnShow = t.filename || '(自动命名)';
-        const noteHtml = t.note ? `<div style="color:#fca5a5;font-size:11px;margin-top:2px;">⚠️ ${escapeHtml(t.note)}</div>` : '';
+        const noteIsUrl = t.note && /^https?:\/\//i.test(String(t.note).trim());
+        const noteHtml = t.note
+          ? (noteIsUrl
+              ? `<div style="font-size:11px;margin-top:2px;word-break:break-all;">🔗 <a href="javascript:void(0)" data-be-note-link="${t.id}" style="color:#38bdf8;text-decoration:underline;">${escapeHtml(t.note)}</a></div>`
+              : `<div style="color:${t.status === 'failed' ? '#fca5a5' : '#86efac'};font-size:11px;margin-top:2px;word-break:break-all;">${t.status === 'failed' ? '⚠️ ' : '📎 '}${escapeHtml(t.note)}</div>`)
+          : '';
+        const isCloudLink = t.uploadedDriveLink && /^https?:\/\//i.test(t.uploadedDriveLink);
         return `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:8px;background:rgba(30,41,59,0.58);border:1px solid rgba(148,163,184,0.18);flex-wrap:wrap;">
-          <div style="flex:1;min-width:280px;">
+          <div style="flex:1;min-width:290px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <span class="muted" style="font-size:11px;">#${idx + 1}</span>
-              ${srcBadge}
+              ${srcTag}
               <span class="badge" style="font-size:10.5px;">${escapeHtml(engineLabel(t.engine))}${t.ratio ? ' · ' + escapeHtml(t.ratio) : ''}</span>
               <span style="font-size:12px;font-weight:600;">${escapeHtml(fnShow)}</span>
+              ${metaHtml}
             </div>
-            <div class="muted" style="font-size:11.5px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:580px;" title="${escapeHtml(t.prompt)}">${escapeHtml(t.prompt)}</div>
+            <div class="muted" style="font-size:11.5px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:620px;" title="${escapeHtml(t.prompt)}">${escapeHtml(t.prompt)}</div>
             ${noteHtml}
           </div>
-          <div style="min-width:86px;font-size:12.5px;">${statusBadgeHtml(t.status)}</div>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;">
-            ${t.status === 'pending' || t.status === 'failed' ? `<button type="button" class="btn-primary xs-btn" data-be-run="${t.id}">▶ 制作</button>` : ''}
-            ${t.status !== 'done' ? `<button type="button" class="btn-ghost xs-btn" data-be-done="${t.id}">✓ 标已完成</button>` : ''}
-            ${t.filePath ? `<button type="button" class="btn-secondary xs-btn" data-be-open="${t.id}">📂 文件</button>` : ''}
+          <div style="min-width:102px;font-size:12px;">${statusBadgeHtml(t.status)}</div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+            ${t.status !== 'running' && t.status !== 'done' ? `
+              <select data-be-eng="${t.id}" style="width:116px;font-size:11px;padding:3px 5px;" title="切换本条任务的调用号池与生成类型">
+                <option value="chatgpt" ${t.engine === 'chatgpt' ? 'selected' : ''}>🤖 GPT · 图片</option>
+                <option value="flow_image" ${t.engine === 'flow_image' ? 'selected' : ''}>🌊 Flow · 图片</option>
+                <option value="flow_video" ${t.engine === 'flow_video' ? 'selected' : ''}>🌊 Flow · 视频</option>
+              </select>` : ''}
+            ${t.status === 'pending' || t.status === 'failed' || t.status === 'draft' ? `<button type="button" class="btn-primary xs-btn" data-be-run="${t.id}">▶ 制作</button>` : ''}
+            ${t.status !== 'done' ? `<button type="button" class="btn-ghost xs-btn" data-be-done="${t.id}">✓ 标完成</button>` : ''}
+            ${t.filePath ? `<button type="button" class="btn-secondary xs-btn" data-be-open="${t.id}">📂 本地</button>` : ''}
+            ${isCloudLink ? `<button type="button" class="btn-secondary xs-btn" data-be-cloud="${t.id}">☁️ 云端</button>` : ''}
             <button type="button" class="btn-ghost xs-btn" style="color:#fca5a5;" data-be-del="${t.id}">🗑</button>
           </div>
         </div>`;
       })
       .join('');
 
+    listEl.querySelectorAll('[data-be-eng]').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        const id = sel.getAttribute('data-be-eng');
+        const t = (batchState.tasks || []).find((x) => x.id === id);
+        if (!t) return;
+        t.engine = sel.value;
+        t.software = sel.value.startsWith('flow') ? 'flow' : 'chatgpt';
+        t.mediaType = sel.value === 'flow_video' ? 'video' : 'image';
+        await saveBatch();
+        renderBatchView();
+      });
+    });
     listEl.querySelectorAll('[data-be-run]').forEach((btn) => {
       btn.addEventListener('click', () => dispatchSingleBatchTask(btn.getAttribute('data-be-run')));
     });
@@ -12579,6 +12829,20 @@ function jsonOut(obj) {
       btn.addEventListener('click', () => {
         const t = (batchState.tasks || []).find((x) => x.id === btn.getAttribute('data-be-open'));
         if (t?.filePath) window.deskAPI?.updaterRevealFile?.(t.filePath);
+      });
+    });
+    listEl.querySelectorAll('[data-be-cloud]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = (batchState.tasks || []).find((x) => x.id === btn.getAttribute('data-be-cloud'));
+        if (t?.uploadedDriveLink) window.deskAPI?.openExternal?.(t.uploadedDriveLink);
+      });
+    });
+    listEl.querySelectorAll('[data-be-note-link]').forEach((a) => {
+      a.addEventListener('click', (e) => {
+        e.preventDefault();
+        const t = (batchState.tasks || []).find((x) => x.id === a.getAttribute('data-be-note-link'));
+        const u = (t?.uploadedDriveLink || t?.note || '').trim();
+        if (u && /^https?:\/\//i.test(u)) window.deskAPI?.openExternal?.(u);
       });
     });
     listEl.querySelectorAll('[data-be-del]').forEach((btn) => {
@@ -12592,31 +12856,128 @@ function jsonOut(obj) {
   }
   window.renderVeloBatchEngineView = renderBatchView;
 
+  function ensureTaskTimestamps(tasks = []) {
+    const now = Date.now();
+    const todayStr = new Date().toISOString().slice(0, 10);
+    for (const t of tasks) {
+      if (!Number.isFinite(Number(t.createdAtMs)) || Number(t.createdAtMs) <= 0) {
+        let inferred = now;
+        if (t.dateStr && /^\d{4}-\d{2}-\d{2}$/.test(String(t.dateStr)) && String(t.dateStr) < todayStr) {
+          const parsed = new Date(`${t.dateStr}T00:00:00`).getTime();
+          if (Number.isFinite(parsed) && parsed > 0) inferred = parsed;
+        }
+        t.createdAtMs = inferred;
+      }
+      if (!Number.isFinite(Number(t.updatedAtMs)) || Number(t.updatedAtMs) <= 0) {
+        t.updatedAtMs = t.createdAtMs;
+      }
+      if ((t.status === 'done' || t.status === 'failed') && (!Number.isFinite(Number(t.completedAtMs)) || Number(t.completedAtMs) <= 0)) {
+        t.completedAtMs = t.updatedAtMs;
+      }
+    }
+  }
+
+  async function pruneExpiredBatchTasks(silent = true, forceManual = false) {
+    if (!forceManual && batchState.autoCleanEnabled === false) return 0;
+    const hours = Math.max(0.5, Math.min(720, Number(batchState.autoCleanHours) || 24));
+    const cutoff = Date.now() - hours * 3600 * 1000;
+    const before = (batchState.tasks || []).length;
+    if (before === 0) {
+      if (!silent && typeof showToast === 'function') showToast('队列当前为空');
+      return 0;
+    }
+    ensureTaskTimestamps(batchState.tasks);
+    // 保护「制作中」与「待制作」任务不被自动误删，只清理已结束(已完成/失败/空白)且超过设定小时数的记录
+    batchState.tasks = (batchState.tasks || []).filter((t) => {
+      if (t.status === 'running' || t.status === 'pending') return true;
+      const ts = Number(t.completedAtMs || t.updatedAtMs || t.createdAtMs || Date.now());
+      return ts >= cutoff;
+    });
+    const removed = before - batchState.tasks.length;
+    if (removed > 0) {
+      await saveBatch();
+      renderBatchView();
+      if (!silent && typeof showToast === 'function') {
+        showToast(`🧹 已清理 ${removed} 条超过 ${hours} 小时的历史任务`, 3500);
+      }
+    } else if (!silent && typeof showToast === 'function') {
+      showToast(`当前没有超过 ${hours} 小时的已完成/失败记录`, 3000);
+    }
+    return removed;
+  }
+
   window.onVeloBatchTaskStatus = async (taskId, nextStatus, meta = {}) => {
     if (!taskId) return;
     const t = (batchState.tasks || []).find((x) => x.id === taskId);
     if (!t) return;
+    const nowMs = Date.now();
     t.status = nextStatus;
     if (meta.filename) t.filename = meta.filename;
     if (meta.filePath) t.filePath = meta.filePath;
-    t.note = meta.note || '';
-    t.updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    if (meta.note !== undefined) t.note = meta.note;
+    t.updatedAt = new Date(nowMs).toLocaleTimeString('zh-CN', { hour12: false });
+    t.updatedAtMs = nowMs;
+    if (nextStatus === 'done' || nextStatus === 'failed') {
+      t.completedAtMs = nowMs;
+    } else if (nextStatus === 'pending' || nextStatus === 'running') {
+      t.completedAtMs = 0;
+    }
     await saveBatch();
     renderBatchView();
 
-    if (t.source === 'cloud' && batchState.appsScriptUrl && window.deskAPI?.batchUpdateCloudStatus) {
-      window.deskAPI.batchUpdateCloudStatus({
-        appsScriptUrl: batchState.appsScriptUrl,
+    // 免脚本直接回填（方案 A 写回 .xlsx / 方案 B 直写 Google Sheets 并按需直传 Drive 文件夹）
+    if ((t.source === 'excel' || t.source === 'gsheet_sa') && window.deskAPI?.batchUpdateCloudStatus) {
+      const wbRes = await window.deskAPI.batchUpdateCloudStatus({
+        sourceMode: t.source,
+        excelFilePath: batchState.excelFilePath,
+        cloudSheetUrl: batchState.cloudSheetUrl,
+        sheetTabName: batchState.sheetTabName,
+        defaultOutputDriveUrl: batchState.defaultOutputDriveUrl,
+        bridgeDriveFolderLink: (t.engine === 'chatgpt'
+          ? (state?.chatgptBridge?.driveFolderLink || '')
+          : (state?.flowBridge?.driveFolderLink || state?.chatgptBridge?.driveFolderLink || '')),
+        saveDir: (t.engine === 'chatgpt'
+          ? (state?.chatgptBridge?.saveDir || '')
+          : (state?.flowBridge?.saveDir || state?.chatgptBridge?.saveDir || '')),
+        classifyByDateRequester: batchState.classifyByDateRequester !== false,
         rowNumber: t.rowNumber,
         cloudKey: t.cloudKey,
         id: t.id,
+        dateStr: t.dateStr,
+        requester: t.requester,
+        targetDest: t.targetDest,
         status: nextStatus,
         filename: t.filename,
         filePath: t.filePath,
         note: t.note
-      }).catch(() => {});
+      }).catch(() => null);
+
+      if (wbRes && wbRes.uploadedDriveLink) {
+        t.uploadedDriveLink = wbRes.uploadedDriveLink;
+        t.note = wbRes.uploadedDriveLink;
+        await saveBatch();
+        renderBatchView();
+      } else if (wbRes && wbRes.resultNote) {
+        t.note = wbRes.resultNote;
+        await saveBatch();
+        renderBatchView();
+      }
     }
   };
+
+  function computeSubPathForBatchTask(t) {
+    const dest = String(t.targetDest || '').trim();
+    // 若填写的是本地相对子目录（非 http 链接），优先按其归档
+    if (dest && !/^https?:\/\//i.test(dest)) {
+      return dest;
+    }
+    if (batchState.classifyByDateRequester !== false) {
+      const d = (t.dateStr || new Date().toISOString().slice(0, 10)).replace(/[\\/:*?"<>|]/g, '-');
+      const req = (t.requester || '未分类').replace(/[\\/:*?"<>|]/g, '_');
+      return `${d}/${req}`;
+    }
+    return '';
+  }
 
   async function dispatchSingleBatchTask(taskId) {
     const t = (batchState.tasks || []).find((x) => x.id === taskId);
@@ -12624,38 +12985,55 @@ function jsonOut(obj) {
 
     await window.onVeloBatchTaskStatus(t.id, 'running', { note: '' });
 
+    // 自动解析单元格里的多张云端垫图（Google Drive 链接 / 普通 URL / 本地路径）
     let refs = [];
-    if (t.refPath) {
-      if (/^https?:\/\//i.test(t.refPath)) {
-        refs = [{ url: t.refPath, dataUrl: '' }];
-      } else if (window.deskAPI?.batchReadLocalRefImage) {
-        const r = await window.deskAPI.batchReadLocalRefImage(t.refPath);
-        if (r && r.ok && r.image) refs = [r.image];
+    if (t.refPath && window.deskAPI?.batchResolveRefImages) {
+      const r = await window.deskAPI.batchResolveRefImages({ refPath: t.refPath });
+      if (r && r.ok && Array.isArray(r.images)) {
+        refs = r.images;
       }
     }
 
     const finalPrompt = t.ratio && !t.prompt.includes(t.ratio) ? `${t.ratio}比例，${t.prompt}` : t.prompt;
     const ext = t.engine === 'flow_video' ? '.mp4' : '.png';
     let fn = (t.filename || '').trim().replace(/[\\/:*?"<>|]/g, '_');
-    if (!fn) fn = `batch_${t.cloudKey || Date.now()}${ext}`;
-    else if (!/\.(png|jpg|jpeg|webp|mp4|webm|mov)$/i.test(fn)) fn += ext;
+    if (!fn) {
+      const reqPrefix = t.requester ? `${t.requester.replace(/[\\/:*?"<>|]/g, '_')}_` : '';
+      fn = `${reqPrefix}${t.cloudKey || Date.now()}${ext}`;
+    } else if (!/\.(png|jpg|jpeg|webp|mp4|webm|mov)$/i.test(fn)) {
+      fn += ext;
+    }
 
+    const customSubPath = computeSubPathForBatchTask(t);
     const batchAcc = {
-      id: 'batch-engine',
-      name: '批量引擎',
+      id: `batch-engine:${t.id}`,
+      name: t.requester ? `批量:${t.requester}` : '批量引擎',
       groupId: 'batch',
       isBatchEngine: true,
-      batchTaskId: t.id
+      batchTaskId: t.id,
+      customSubPath
     };
 
+    if (t.engine === 'chatgpt_video_unsupported') {
+      await window.onVeloBatchTaskStatus(t.id, 'failed', {
+        note: 'ChatGPT 号池仅支持生成图片；如需生成视频请将「使用软件」改为 Flow'
+      });
+      return;
+    }
     if (t.engine === 'chatgpt') {
-      enqueueGlobalDrawTask(batchAcc, finalPrompt, fn, refs, { batchTaskId: t.id });
+      enqueueGlobalDrawTask(batchAcc, finalPrompt, fn, refs, { batchTaskId: t.id, customSubPath });
     } else {
       const mediaType = t.engine === 'flow_video' ? 'video' : 'image';
-      const ok = await executeFlowBridge(batchAcc, mediaType, finalPrompt, fn, new Set(), refs);
-      if (!ok) {
-        await window.onVeloBatchTaskStatus(t.id, 'failed', { note: 'Google Flow 调度失败或号池不可用' });
-      }
+      // 异步并发派发 Flow，不阻塞后续待制作任务的派单循环
+      executeFlowBridge(batchAcc, mediaType, finalPrompt, fn, new Set(), refs)
+        .then(async (ok) => {
+          if (!ok) {
+            await window.onVeloBatchTaskStatus(t.id, 'failed', { note: 'Google Flow 调度失败或号池不可用' });
+          }
+        })
+        .catch(async (err) => {
+          await window.onVeloBatchTaskStatus(t.id, 'failed', { note: `Flow 异常: ${err?.message || err}` });
+        });
     }
   }
 
@@ -12671,72 +13049,136 @@ function jsonOut(obj) {
     if (typeof showToast === 'function') showToast(`🚀 已派发 ${pending.length} 条待制作任务至共享算力池`, 3500);
   }
 
-  async function syncFromCloud(silent = false) {
+  async function syncFromTable(silent = false) {
     if (!window.deskAPI?.batchFetchCloudSheet) return;
+    if (isSyncingTable) return;
+    isSyncingTable = true;
+    try {
+      await syncFromTableInner(silent);
+    } finally {
+      isSyncingTable = false;
+    }
+  }
+
+  async function syncFromTableInner(silent = false) {
     const hintEl = document.getElementById('beCloudStatusHint');
-    if (!batchState.cloudSheetUrl && !batchState.appsScriptUrl) {
-      if (!silent && hintEl) hintEl.textContent = '⚠️ 请先填写云端表格链接';
+    const mode = batchState.sourceMode || 'excel';
+    if (mode === 'excel' && !batchState.excelFilePath) {
+      if (!silent && hintEl) hintEl.textContent = '⚠️ 请先选择同步盘 Excel (.xlsx) 任务表';
       return;
     }
-    if (!silent && hintEl) hintEl.textContent = '⏳ 正在拉取云端任务...';
+    if ((mode === 'gsheet_sa' || mode === 'csv') && !batchState.cloudSheetUrl) {
+      if (!silent && hintEl) hintEl.textContent = '⚠️ 请先填写 Google 表格链接';
+      return;
+    }
+    if (!silent && hintEl) hintEl.textContent = '⏳ 正在扫描任务表...';
 
     const res = await window.deskAPI.batchFetchCloudSheet({
+      sourceMode: mode,
+      excelFilePath: batchState.excelFilePath,
       cloudSheetUrl: batchState.cloudSheetUrl,
-      appsScriptUrl: batchState.appsScriptUrl,
+      sheetTabName: batchState.sheetTabName,
+      poolRouteMode: batchState.poolRouteMode || 'auto',
       defaultEngine: batchState.defaultEngine,
       defaultRatio: batchState.defaultRatio
     });
 
     if (!res || !res.ok) {
-      if (hintEl) hintEl.innerHTML = `<span style="color:#fca5a5;">❌ ${escapeHtml(res?.error || '同步失败')}</span>`;
+      if (hintEl) hintEl.innerHTML = `<span style="color:#fca5a5;">❌ ${escapeHtml(res?.error || '扫描失败')}</span>`;
       return;
     }
 
     const incoming = Array.isArray(res.tasks) ? res.tasks : [];
+    const onlyPending = batchState.onlyFetchPending !== false;
+    const nowMs = Date.now();
     let added = 0;
     let updated = 0;
+    let skipped = 0;
+    const removeIds = new Set();
 
     for (const item of incoming) {
-      const existing = (batchState.tasks || []).find((x) => x.source === 'cloud' && x.cloudKey === item.cloudKey);
+      const existing = (batchState.tasks || []).find((x) => x.source === item.source && x.cloudKey === item.cloudKey);
       if (existing) {
         existing.prompt = item.prompt;
         if (item.filename) existing.filename = item.filename;
         existing.rowNumber = item.rowNumber;
+        existing.dateStr = item.dateStr;
+        existing.requester = item.requester;
+        existing.software = item.software;
+        existing.mediaType = item.mediaType;
         existing.engine = item.engine;
         existing.ratio = item.ratio;
         existing.refPath = item.refPath;
-        if (existing.status !== 'running' && existing.status !== 'done') {
-          existing.status = item.status;
+        existing.targetDest = item.targetDest;
+        if (existing.status !== 'running') {
+          if (onlyPending && item.status === 'draft' && existing.status !== 'done') {
+            // 用户在表格中将尚未完成的任务状态清空回空白：移出队列，避免未填完占位
+            removeIds.add(existing.id);
+          } else if (item.status === 'pending' || item.status === 'draft' || existing.status !== 'done') {
+            if (existing.status !== item.status) {
+              existing.updatedAtMs = nowMs;
+              if (item.status === 'pending') existing.completedAtMs = 0;
+            }
+            existing.status = item.status;
+          }
         }
         updated += 1;
       } else {
+        // 开启「仅抓取待制作」时：空白未填完、历史已完成/失败行一律不抓进队列
+        if (onlyPending && item.status !== 'pending') {
+          skipped += 1;
+          continue;
+        }
         batchState.tasks.push({
-          id: `bt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          id: `bt_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
           cloudKey: item.cloudKey,
           rowNumber: item.rowNumber,
+          dateStr: item.dateStr,
+          requester: item.requester,
           prompt: item.prompt,
           filename: item.filename,
+          software: item.software,
+          mediaType: item.mediaType,
           engine: item.engine,
           ratio: item.ratio,
           status: item.status,
           refPath: item.refPath,
-          source: 'cloud',
+          targetDest: item.targetDest,
+          source: item.source,
           filePath: '',
-          note: ''
+          uploadedDriveLink: '',
+          note: item.resultNote || '',
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+          completedAtMs: (item.status === 'done' || item.status === 'failed') ? nowMs : 0
         });
         added += 1;
       }
     }
 
+    if (removeIds.size > 0 || onlyPending) {
+      batchState.tasks = (batchState.tasks || []).filter((t) => {
+        if (removeIds.has(t.id)) return false;
+        if (onlyPending && t.status === 'draft') return false;
+        return true;
+      });
+    }
+
+    await pruneExpiredBatchTasks(true, false);
     await saveBatch();
     renderBatchView();
     const tStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    const modeLabel = mode === 'excel' ? '同步盘Excel' : mode === 'gsheet_sa' ? '原生谷歌表' : 'CSV';
+    const pendingCnt = (batchState.tasks || []).filter((t) => t.status === 'pending').length;
     if (hintEl) {
-      hintEl.innerHTML = `<span style="color:#4ade80;">✅ ${tStr} 已同步云端（新增 ${added}，更新 ${updated}）</span>`;
+      const detail = onlyPending
+        ? `仅抓待制作：新增 ${added}，更新 ${updated}，跳过空白/已完成 ${skipped}`
+        : `新增 ${added}，更新 ${updated}`;
+      const autoTag = batchState.autoRunPending ? ' · 🚀自动派单开' : ' · ⏸️自动派单关';
+      hintEl.innerHTML = `<span style="color:#4ade80;">✅ ${tStr} 已扫描${modeLabel}（${detail}${autoTag}）</span>`;
     }
-    if (batchState.autoRunPending) {
-      const pendingCnt = (batchState.tasks || []).filter((t) => t.status === 'pending').length;
-      if (pendingCnt > 0) runAllPendingTasks();
+    if (batchState.autoRunPending && pendingCnt > 0) {
+      runAllPendingTasks();
     }
   }
 
@@ -12745,14 +13187,18 @@ function jsonOut(obj) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
-    if (batchState.autoPollCloud && (batchState.cloudSheetUrl || batchState.appsScriptUrl)) {
+    const ready =
+      (batchState.sourceMode === 'excel' && batchState.excelFilePath) ||
+      ((batchState.sourceMode === 'gsheet_sa' || batchState.sourceMode === 'csv') && batchState.cloudSheetUrl);
+    if (batchState.autoPollCloud && ready) {
       const sec = Math.max(10, Math.min(600, Number(batchState.pollIntervalSec) || 30));
-      pollTimer = setInterval(() => syncFromCloud(true), sec * 1000);
+      pollTimer = setInterval(() => syncFromTable(true), sec * 1000);
     }
   }
 
   function parseManualLines(rawText) {
     const lines = String(rawText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const today = new Date().toISOString().slice(0, 10);
     const added = [];
     for (const line of lines) {
       const sep = line.includes('|') || line.includes('｜') ? /[|｜]/ : (line.includes('\t') ? /\t/ : null);
@@ -12766,45 +13212,197 @@ function jsonOut(obj) {
       if (engRaw.includes('video') || engRaw.includes('视频')) engine = 'flow_video';
       else if (engRaw.includes('flow')) engine = 'flow_image';
       else if (engRaw.includes('gpt')) engine = 'chatgpt';
+      const requester = parts[4] || '';
+      const refPath = parts[5] || '';
 
       added.push({
         id: `bt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         cloudKey: '',
         rowNumber: 0,
+        dateStr: today,
+        requester,
         prompt,
         filename,
         engine,
         ratio,
         status: 'pending',
-        refPath: parts[4] || '',
+        refPath,
+        targetDest: '',
         source: 'manual',
         filePath: '',
-        note: ''
+        uploadedDriveLink: '',
+        note: '',
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+        completedAtMs: 0
       });
     }
     return added;
   }
 
-  async function wireV1622() {
-    document.getElementById('navBatchEngineBtn')?.addEventListener('click', () => switchView('batchEngine'));
+  window.runVeloBatchMobileAction = async (payload = {}) => {
+    const act = String(payload.action || '');
+    if (act === 'syncCloud') {
+      await syncFromTable(false);
+      return { ok: true };
+    }
+    if (act === 'runPending') {
+      await runAllPendingTasks();
+      return { ok: true };
+    }
+    if (act === 'retryFailed') {
+      const failed = (batchState.tasks || []).filter((t) => t.status === 'failed');
+      for (const t of failed) await dispatchSingleBatchTask(t.id);
+      return { ok: true, retried: failed.length };
+    }
+    if (act === 'addLines') {
+      const items = parseManualLines(payload.text || '');
+      if (items.length > 0) {
+        batchState.tasks.push(...items);
+        await saveBatch();
+        renderBatchView();
+      }
+      return { ok: true, added: items.length };
+    }
+    return { ok: false, error: '未知批量操作' };
+  };
 
+  // ===== 🌐 外接网页版剪辑软件协同列表 =====
+  async function renderWebEditorsList() {
+    const box = document.getElementById('weEditorList');
+    if (!box) return;
+    if (window.deskAPI?.webEditorsGetList) {
+      const res = await window.deskAPI.webEditorsGetList();
+      if (res && res.ok && Array.isArray(res.list)) webEditorsList = res.list;
+    }
+    if (webEditorsList.length === 0) {
+      box.innerHTML = '<div class="muted-hint" style="font-size:11.5px;padding:6px 0;">暂未添加外接网页剪辑软件，在上方填写名称与网址即可保存为快捷入口。</div>';
+      return;
+    }
+    box.innerHTML = webEditorsList
+      .map(
+        (ed, i) => `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:rgba(15,23,42,0.5);border:1px solid rgba(148,163,184,0.18);flex-wrap:wrap;">
+        <div style="flex:1;min-width:180px;">
+          <div style="font-size:12.5px;font-weight:600;">🌐 ${escapeHtml(ed.name)}</div>
+          <div class="muted" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:340px;">${escapeHtml(ed.url)}</div>
+        </div>
+        <div style="display:flex;gap:5px;">
+          <button type="button" class="btn-primary xs-btn" data-we-inapp="${i}">🪟 内置窗打开</button>
+          <button type="button" class="btn-secondary xs-btn" data-we-ext="${i}">↗ 浏览器</button>
+          <button type="button" class="btn-ghost xs-btn" style="color:#fca5a5;" data-we-del="${i}">🗑</button>
+        </div>
+      </div>`
+      )
+      .join('');
+
+    box.querySelectorAll('[data-we-inapp]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ed = webEditorsList[Number(btn.getAttribute('data-we-inapp'))];
+        if (ed?.url && window.deskAPI?.openViewerUrl) {
+          window.deskAPI.openViewerUrl({ url: ed.url, partition: 'persist:web-editor-shared', title: ed.name });
+        }
+      });
+    });
+    box.querySelectorAll('[data-we-ext]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ed = webEditorsList[Number(btn.getAttribute('data-we-ext'))];
+        if (ed?.url && window.deskAPI?.openExternal) window.deskAPI.openExternal(ed.url);
+      });
+    });
+    box.querySelectorAll('[data-we-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        webEditorsList.splice(Number(btn.getAttribute('data-we-del')), 1);
+        await window.deskAPI?.webEditorsSaveList?.(webEditorsList);
+        renderWebEditorsList();
+      });
+    });
+  }
+  window.renderVeloWebEditorsList = renderWebEditorsList;
+
+  async function wireV1625() {
+    // AI 创作中心主入口与子标签
+    document.getElementById('navCreativeHubBtn')?.addEventListener('click', () => switchView('creativeHub'));
+    document.getElementById('chTabBatchBtn')?.addEventListener('click', () => switchCreativeSubTab('batchEngine'));
+    document.getElementById('chTabWorkbenchBtn')?.addEventListener('click', () => switchCreativeSubTab('workbench'));
+    document.getElementById('chTabPoolBtn')?.addEventListener('click', () => switchCreativeSubTab('computePool'));
+
+    // 设置下拉中移入的两个按钮点击后自动收起菜单
+    document.getElementById('openGlobalCloudBtn')?.addEventListener('click', () => {
+      document.getElementById('v165SettingsDropdownMenu')?.classList.add('hidden');
+    });
+    document.getElementById('broadcastCloudBtn')?.addEventListener('click', () => {
+      document.getElementById('v165SettingsDropdownMenu')?.classList.add('hidden');
+    });
+
+    // 外接网页剪辑软件添加按钮
+    document.getElementById('weAddEditorBtn')?.addEventListener('click', async () => {
+      const nameEl = document.getElementById('weEditorNameInput');
+      const urlEl = document.getElementById('weEditorUrlInput');
+      const name = (nameEl?.value || '').trim();
+      let url = (urlEl?.value || '').trim();
+      if (!url) {
+        if (typeof showToast === 'function') showToast('⚠️ 请填写网页剪辑软件的网址');
+        return;
+      }
+      if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+      webEditorsList.push({ name: name || url.replace(/^https?:\/\//i, '').split('/')[0], url });
+      await window.deskAPI?.webEditorsSaveList?.(webEditorsList);
+      if (nameEl) nameEl.value = '';
+      if (urlEl) urlEl.value = '';
+      renderWebEditorsList();
+      if (typeof showToast === 'function') showToast('✅ 已添加外接网页剪辑软件入口');
+    });
+    renderWebEditorsList();
+
+    // 加载批量流水线配置
     if (window.deskAPI?.batchGetConfig) {
       const cfg = await window.deskAPI.batchGetConfig();
       if (cfg && cfg.ok) {
         batchState = { ...batchState, ...cfg, tasks: Array.isArray(cfg.tasks) ? cfg.tasks : [] };
         const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
         const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+        setVal('beExcelPathInput', batchState.excelFilePath || '');
         setVal('beCloudSheetUrlInput', batchState.cloudSheetUrl || '');
-        setVal('beAppsScriptUrlInput', batchState.appsScriptUrl || '');
+        setVal('beCsvSheetUrlInput', batchState.cloudSheetUrl || '');
+        setVal('beDefaultDriveOutInput', batchState.defaultOutputDriveUrl || '');
+        setVal('beSheetTabInput', batchState.sheetTabName || '');
         setVal('bePollIntervalInput', String(batchState.pollIntervalSec || 30));
+        setVal('bePoolRouteModeSelect', batchState.poolRouteMode || 'auto');
         setVal('beDefaultEngineSelect', batchState.defaultEngine || 'chatgpt');
         setVal('beDefaultRatioSelect', batchState.defaultRatio || '9:16');
         setChk('beAutoPollToggle', batchState.autoPollCloud);
+        setChk('beOnlyFetchPendingToggle', batchState.onlyFetchPending !== false);
         setChk('beAutoRunToggle', batchState.autoRunPending);
+        setChk('beClassifyToggle', batchState.classifyByDateRequester !== false);
+        setChk('beAutoCleanToggle', batchState.autoCleanEnabled !== false);
+        setVal('beAutoCleanHoursInput', String(batchState.autoCleanHours || 24));
+        ensureTaskTimestamps(batchState.tasks);
+        await pruneExpiredBatchTasks(true, false);
+        applySourceModeUI();
         renderBatchView();
         resetPollTimer();
+        if (cleanTimer) clearInterval(cleanTimer);
+        cleanTimer = setInterval(() => pruneExpiredBatchTasks(true, false), 5 * 60 * 1000);
+        // 若已开启自动扫描，软件启动 2.5 秒后立即执行首轮扫描并按需自动派单
+        if (batchState.autoPollCloud) {
+          setTimeout(() => syncFromTable(true), 2500);
+        } else if (batchState.autoRunPending) {
+          const pCnt = (batchState.tasks || []).filter((t) => t.status === 'pending').length;
+          if (pCnt > 0) setTimeout(() => runAllPendingTasks(), 2500);
+        }
       }
     }
+
+    const bindMode = (btnId, mode) => {
+      document.getElementById(btnId)?.addEventListener('click', () => {
+        batchState.sourceMode = mode;
+        applySourceModeUI();
+      });
+    };
+    bindMode('beModeExcelBtn', 'excel');
+    bindMode('beModeSaBtn', 'gsheet_sa');
+    bindMode('beModeCsvBtn', 'csv');
 
     const bindFilter = (id, f) => {
       document.getElementById(id)?.addEventListener('click', () => {
@@ -12817,39 +13415,100 @@ function jsonOut(obj) {
     bindFilter('beFilterRunningCard', 'running');
     bindFilter('beFilterDoneCard', 'done');
 
-    const readCloudInputs = () => {
-      batchState.cloudSheetUrl = (document.getElementById('beCloudSheetUrlInput')?.value || '').trim();
-      batchState.appsScriptUrl = (document.getElementById('beAppsScriptUrlInput')?.value || '').trim();
+    const readInputs = () => {
+      batchState.excelFilePath = (document.getElementById('beExcelPathInput')?.value || '').trim();
+      const saUrl = (document.getElementById('beCloudSheetUrlInput')?.value || '').trim();
+      const csvUrl = (document.getElementById('beCsvSheetUrlInput')?.value || '').trim();
+      batchState.cloudSheetUrl = batchState.sourceMode === 'csv' ? (csvUrl || saUrl) : (saUrl || csvUrl);
+      batchState.defaultOutputDriveUrl = (document.getElementById('beDefaultDriveOutInput')?.value || '').trim();
+      batchState.sheetTabName = (document.getElementById('beSheetTabInput')?.value || '').trim();
       batchState.autoPollCloud = Boolean(document.getElementById('beAutoPollToggle')?.checked);
+      batchState.onlyFetchPending = Boolean(document.getElementById('beOnlyFetchPendingToggle')?.checked);
       batchState.autoRunPending = Boolean(document.getElementById('beAutoRunToggle')?.checked);
+      batchState.classifyByDateRequester = Boolean(document.getElementById('beClassifyToggle')?.checked);
+      batchState.autoCleanEnabled = Boolean(document.getElementById('beAutoCleanToggle')?.checked);
+      batchState.autoCleanHours = Math.max(0.5, Math.min(720, parseFloat(document.getElementById('beAutoCleanHoursInput')?.value) || 24));
       batchState.pollIntervalSec = Math.max(10, Math.min(600, Number(document.getElementById('bePollIntervalInput')?.value) || 30));
+      batchState.poolRouteMode = document.getElementById('bePoolRouteModeSelect')?.value || 'auto';
       batchState.defaultEngine = document.getElementById('beDefaultEngineSelect')?.value || 'chatgpt';
       batchState.defaultRatio = document.getElementById('beDefaultRatioSelect')?.value || '';
     };
 
-    document.getElementById('beSaveCloudBtn')?.addEventListener('click', async () => {
-      readCloudInputs();
-      await saveBatch();
-      resetPollTimer();
-      if (typeof showToast === 'function') showToast('✅ 云端表格同步设置已保存');
+    document.getElementById('bePickExcelBtn')?.addEventListener('click', async () => {
+      const r = await window.deskAPI?.batchPickExcelFile?.();
+      if (r && r.ok && r.filePath) {
+        const inp = document.getElementById('beExcelPathInput');
+        if (inp) inp.value = r.filePath;
+        batchState.excelFilePath = r.filePath;
+        await saveBatch();
+        if (typeof showToast === 'function') showToast('✅ 已绑定同步盘 Excel 任务表');
+      }
     });
 
-    document.getElementById('beSyncNowBtn')?.addEventListener('click', async () => {
-      readCloudInputs();
-      await saveBatch();
-      resetPollTimer();
-      await syncFromCloud(false);
+    document.getElementById('beCreateTplBtn')?.addEventListener('click', async () => {
+      const r = await window.deskAPI?.batchCreateExcelTemplate?.();
+      if (r && r.ok && r.filePath) {
+        const inp = document.getElementById('beExcelPathInput');
+        if (inp) inp.value = r.filePath;
+        batchState.excelFilePath = r.filePath;
+        await saveBatch();
+        window.deskAPI?.updaterRevealFile?.(r.filePath);
+        if (typeof showToast === 'function') showToast('📄 已生成 11 列标准 Excel 模板并自动绑定', 4000);
+      } else if (r && !r.canceled) {
+        if (typeof showToast === 'function') showToast(`❌ ${r.error || '生成失败'}`, 4500);
+      }
     });
 
-    document.getElementById('beCopyAppsScriptBtn')?.addEventListener('click', async () => {
+    document.getElementById('beImportSaKeyBtn')?.addEventListener('click', async () => {
+      const r = await window.deskAPI?.batchPickServiceAccountKey?.();
+      if (r && r.ok) {
+        batchState.hasServiceAccount = true;
+        batchState.serviceAccountEmail = r.email || '';
+        applySourceModeUI();
+        if (typeof showToast === 'function') showToast(`✅ 已导入服务账号：${r.email}（请把该邮箱加为表格与文件夹编辑者）`, 5000);
+      } else if (r && !r.canceled) {
+        if (typeof showToast === 'function') showToast(`❌ ${r.error || '导入失败'}`, 4000);
+      }
+    });
+
+    document.getElementById('beCopySaEmailBtn')?.addEventListener('click', async () => {
+      if (!batchState.serviceAccountEmail) return;
       try {
-        await navigator.clipboard.writeText(APPS_SCRIPT_TEMPLATE);
-        if (typeof showToast === 'function') showToast('📋 已复制 Google Apps Script 双向回写脚本', 3500);
+        await navigator.clipboard.writeText(batchState.serviceAccountEmail);
+        if (typeof showToast === 'function') showToast('📋 已复制服务账号邮箱，去 Google 表格/云盘点共享并添加为编辑者即可', 4200);
       } catch (_) {}
     });
 
+    document.getElementById('beClearSaKeyBtn')?.addEventListener('click', async () => {
+      await window.deskAPI?.batchClearServiceAccountKey?.();
+      batchState.hasServiceAccount = false;
+      batchState.serviceAccountEmail = '';
+      applySourceModeUI();
+      if (typeof showToast === 'function') showToast('已移除服务账号密钥');
+    });
+
+    document.getElementById('bePoolRouteModeSelect')?.addEventListener('change', async () => {
+      readInputs();
+      await saveBatch();
+      if (typeof showToast === 'function') showToast('✅ 已切换号池调度规则，点击「🔄 立即扫描表格」立即生效');
+    });
+
+    document.getElementById('beSaveCloudBtn')?.addEventListener('click', async () => {
+      readInputs();
+      await saveBatch();
+      resetPollTimer();
+      if (typeof showToast === 'function') showToast('✅ 表格流水线配置已保存');
+    });
+
+    document.getElementById('beSyncNowBtn')?.addEventListener('click', async () => {
+      readInputs();
+      await saveBatch();
+      resetPollTimer();
+      await syncFromTable(false);
+    });
+
     document.getElementById('beAddManualBtn')?.addEventListener('click', async () => {
-      readCloudInputs();
+      readInputs();
       const inputEl = document.getElementById('beManualInput');
       const items = parseManualLines(inputEl?.value || '');
       if (items.length === 0) {
@@ -12870,13 +13529,13 @@ function jsonOut(obj) {
       if (!f) return;
       const reader = new FileReader();
       reader.onload = async () => {
-        readCloudInputs();
+        readInputs();
         const items = parseManualLines(String(reader.result || ''));
         if (items.length > 0) {
           batchState.tasks.push(...items);
           await saveBatch();
           renderBatchView();
-          if (typeof showToast === 'function') showToast(`📂 已从文件导入 ${items.length} 条任务`);
+          if (typeof showToast === 'function') showToast(`📂 已导入 ${items.length} 条任务`);
         }
       };
       reader.readAsText(f, 'utf-8');
@@ -12890,9 +13549,7 @@ function jsonOut(obj) {
         if (typeof showToast === 'function') showToast('当前没有失败任务');
         return;
       }
-      for (const t of failed) {
-        await dispatchSingleBatchTask(t.id);
-      }
+      for (const t of failed) await dispatchSingleBatchTask(t.id);
       if (typeof showToast === 'function') showToast(`🔁 已重新派发 ${failed.length} 条失败任务`);
     });
     document.getElementById('beClearDoneBtn')?.addEventListener('click', async () => {
@@ -12900,16 +13557,1295 @@ function jsonOut(obj) {
       await saveBatch();
       renderBatchView();
     });
-    document.getElementById('beClearAllBtn')?.addEventListener('click', async () => {
+    const doClearDone = async () => {
+      const before = (batchState.tasks || []).length;
+      batchState.tasks = (batchState.tasks || []).filter((t) => t.status !== 'done');
+      await saveBatch();
+      renderBatchView();
+      if (typeof showToast === 'function') showToast(`✨ 已清理 ${before - batchState.tasks.length} 条已完成任务`);
+    };
+    const doClearAll = async () => {
       batchState.tasks = [];
       await saveBatch();
       renderBatchView();
+      if (typeof showToast === 'function') showToast('🗑 已清空队列明细（云端表格内容不受影响）');
+    };
+
+    document.getElementById('beClearAllBtn')?.addEventListener('click', doClearAll);
+    document.getElementById('beQuickClearAllBtn')?.addEventListener('click', doClearAll);
+    document.getElementById('beQuickClearDoneBtn')?.addEventListener('click', doClearDone);
+
+    // 勾选「每N秒扫描」「抓到待制作自动开跑」「秒数」「按日期/需求者分类」立即保存并生效，无需再点保存配置
+    document.getElementById('beAutoPollToggle')?.addEventListener('change', async () => {
+      readInputs();
+      await saveBatch();
+      resetPollTimer();
+      if (batchState.autoPollCloud) {
+        if (typeof showToast === 'function') showToast(`✅ 已开启每 ${batchState.pollIntervalSec} 秒自动扫描，正在立即扫描一次...`, 3200);
+        await syncFromTable(false);
+      } else if (typeof showToast === 'function') {
+        showToast('⏸️ 已暂停定时自动扫描');
+      }
+    });
+
+    document.getElementById('bePollIntervalInput')?.addEventListener('change', async () => {
+      readInputs();
+      await saveBatch();
+      resetPollTimer();
+      if (batchState.autoPollCloud && typeof showToast === 'function') {
+        showToast(`✅ 自动扫描间隔已更新为每 ${batchState.pollIntervalSec} 秒`);
+      }
+    });
+
+    document.getElementById('beAutoRunToggle')?.addEventListener('change', async () => {
+      readInputs();
+      await saveBatch();
+      if (batchState.autoRunPending) {
+        if (typeof showToast === 'function') showToast('🚀 已开启「抓到待制作自动开跑」，正在检查并自动派单...', 3200);
+        await syncFromTable(false);
+        const pCnt = (batchState.tasks || []).filter((t) => t.status === 'pending').length;
+        if (pCnt > 0) runAllPendingTasks();
+      } else if (typeof showToast === 'function') {
+        showToast('⏸️ 已关闭自动开跑（扫描后需手动点「执行全部待制作」）');
+      }
+    });
+
+    document.getElementById('beClassifyToggle')?.addEventListener('change', async () => {
+      readInputs();
+      await saveBatch();
+    });
+
+    document.getElementById('beOnlyFetchPendingToggle')?.addEventListener('change', async () => {
+      readInputs();
+      if (batchState.onlyFetchPending) {
+        batchState.tasks = (batchState.tasks || []).filter((t) => t.status !== 'draft');
+      }
+      await saveBatch();
+      renderBatchView();
+      if (typeof showToast === 'function') {
+        showToast(batchState.onlyFetchPending ? '✅ 已开启：仅抓取状态为「待制作」的任务（空白行不再入队）' : '已关闭：扫描时将显示表格全部行');
+      }
+    });
+
+    document.getElementById('beAutoCleanToggle')?.addEventListener('change', async () => {
+      readInputs();
+      await saveBatch();
+      if (batchState.autoCleanEnabled) await pruneExpiredBatchTasks(false, false);
+    });
+
+    document.getElementById('beAutoCleanHoursInput')?.addEventListener('change', async () => {
+      readInputs();
+      await saveBatch();
+      if (batchState.autoCleanEnabled) await pruneExpiredBatchTasks(false, false);
+    });
+
+    document.getElementById('beCleanExpiredNowBtn')?.addEventListener('click', async () => {
+      readInputs();
+      await saveBatch();
+      await pruneExpiredBatchTasks(false, true);
     });
   }
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1622, 1600));
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1625, 1600));
   } else {
-    setTimeout(wireV1622, 1600);
+    setTimeout(wireV1625, 1600);
+  }
+})();
+
+/* ============================================================================
+ * 📱 Velo X v0.16.24: 隐秘移动端 H5 控制台开关与快捷访问管理
+ * ============================================================================ */
+(function initV1624MobileStealthControl() {
+  let latestLcCfg = null;
+
+  function renderMobileUrlInfo(cfg) {
+    latestLcCfg = cfg;
+    const tag = document.getElementById('lcMobileStateTag');
+    const box = document.getElementById('lcMobileUrlBox');
+    const enChk = document.getElementById('lcMobileEnabledToggle');
+    const lanChk = document.getElementById('lcMobileLanBindToggle');
+    const slugInp = document.getElementById('lcMobileSlugInput');
+    if (!cfg) return;
+
+    if (enChk) enChk.checked = Boolean(cfg.mobileEnabled);
+    if (lanChk) lanChk.checked = Boolean(cfg.allowLanBind);
+    if (slugInp) slugInp.value = cfg.mobileSecretSlug || '';
+    if (tag) {
+      tag.textContent = cfg.mobileEnabled ? '🟢 已开启' : '已关闭';
+      tag.style.color = cfg.mobileEnabled ? '#4ade80' : '#94a3b8';
+    }
+    if (!box) return;
+    if (!cfg.mobileEnabled) {
+      box.innerHTML = '当前移动端入口处于<b>关闭隐身状态</b>（外部请求返回 404）。勾选上方开关并保存即可生成专属隐秘访问链接。';
+      return;
+    }
+
+    const hints = cfg.networkHints || {};
+    const tsUrls = Array.isArray(hints.tailscaleDirectUrls) ? hints.tailscaleDirectUrls : [];
+    const lanUrls = Array.isArray(hints.lanDirectUrls) ? hints.lanDirectUrls : [];
+    let lines = [];
+    lines.push(`<div>• <b>本机测试地址：</b><code>${escapeHtml(hints.localUrl || '')}</code></div>`);
+    if (cfg.allowLanBind && tsUrls.length > 0) {
+      lines.push(`<div>• <b>Tailscale 加密内网直连：</b><code style="color:#4ade80;">${escapeHtml(tsUrls[0])}</code></div>`);
+    } else if (tsUrls.length > 0) {
+      lines.push(`<div>• <b>检测到 Tailscale IP (${escapeHtml(hints.tailscaleIps[0])})：</b>勾选「允许 Tailscale / 局域网 IP 直连」或执行 <code>${escapeHtml(hints.tailscaleServeCmd)}</code> 即可手机访问</div>`);
+    }
+    if (cfg.allowLanBind && lanUrls.length > 0) {
+      lines.push(`<div>• <b>同 Wi-Fi 局域网地址：</b><code>${escapeHtml(lanUrls[0])}</code></div>`);
+    }
+    lines.push(`<div class="muted" style="margin-top:4px;">穿透方式：① Tailscale 运行 <code>${escapeHtml(hints.tailscaleServeCmd || '')}</code> 后访问 <code>https://你的机器名.ts.net/m/${escapeHtml(cfg.mobileSecretSlug)}</code>；② 或运行 <code>${escapeHtml(hints.cloudflareCmd || '')}</code> 后在生成域名后拼接 <code>/m/${escapeHtml(cfg.mobileSecretSlug)}</code>。</div>`);
+    box.innerHTML = lines.join('');
+  }
+
+  async function syncMobileStealthCfg() {
+    if (!window.deskAPI?.localControlGetConfig) return null;
+    const cfg = await window.deskAPI.localControlGetConfig();
+    if (cfg && cfg.ok) renderMobileUrlInfo(cfg);
+    return cfg;
+  }
+
+  async function openStealthMobilePanel() {
+    document.getElementById('openLocalControlBtn')?.click();
+    await syncMobileStealthCfg();
+    const det = document.getElementById('lcMobileStealthDetails');
+    if (det) {
+      det.open = true;
+      det.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
+  function wireV1624() {
+    // 1. 隐秘手势：双击左上角 Velo X 品牌 Logo/版本号 直达移动端控制台配置
+    document.getElementById('veloBrandStealthTrigger')?.addEventListener('dblclick', () => {
+      openStealthMobilePanel();
+    });
+
+    // 2. 隐秘快捷键：Alt + Shift + M 直达移动端控制台配置
+    window.addEventListener('keydown', (e) => {
+      if (e.altKey && e.shiftKey && (e.key === 'M' || e.key === 'm')) {
+        e.preventDefault();
+        openStealthMobilePanel();
+      }
+    });
+
+    // 3. 展开高级折叠区时刷新最新状态
+    document.getElementById('lcMobileStealthDetails')?.addEventListener('toggle', (e) => {
+      if (e.target && e.target.open) syncMobileStealthCfg();
+    });
+
+    document.getElementById('lcMobileSaveBtn')?.addEventListener('click', async () => {
+      if (!window.deskAPI?.localControlUpdateConfig) return;
+      const res = await window.deskAPI.localControlUpdateConfig({
+        mobileEnabled: Boolean(document.getElementById('lcMobileEnabledToggle')?.checked),
+        allowLanBind: Boolean(document.getElementById('lcMobileLanBindToggle')?.checked),
+        mobileSecretSlug: (document.getElementById('lcMobileSlugInput')?.value || '').trim()
+      });
+      if (res && res.ok) {
+        renderMobileUrlInfo(res);
+        if (typeof showToast === 'function') showToast('✅ 移动端隐秘通道设置已生效');
+      }
+    });
+
+    document.getElementById('lcMobileNewSlugBtn')?.addEventListener('click', async () => {
+      if (!window.deskAPI?.localControlUpdateConfig) return;
+      const res = await window.deskAPI.localControlUpdateConfig({ regenerateMobileSlug: true });
+      if (res && res.ok) {
+        renderMobileUrlInfo(res);
+        if (typeof showToast === 'function') showToast('🎲 已更换新的隐秘访问路径');
+      }
+    });
+
+    document.getElementById('lcMobileCopyMagicBtn')?.addEventListener('click', async () => {
+      const cfg = latestLcCfg || (await syncMobileStealthCfg());
+      if (!cfg) return;
+      const hints = cfg.networkHints || {};
+      const baseUrl = (cfg.allowLanBind && hints.tailscaleDirectUrls?.[0])
+        || (cfg.allowLanBind && hints.lanDirectUrls?.[0])
+        || hints.localUrl
+        || `http://127.0.0.1:${cfg.port}/m/${cfg.mobileSecretSlug}`;
+      const magic = `${baseUrl}?token=${encodeURIComponent(cfg.token)}`;
+      try {
+        await navigator.clipboard.writeText(magic);
+        if (typeof showToast === 'function') showToast('🔗 已复制带密钥的手机快捷链接（若走公网隧道请替换前面域名）', 4000);
+      } catch (_) {}
+    });
+
+    document.getElementById('lcMobileCopyTsCmdBtn')?.addEventListener('click', async () => {
+      const cfg = latestLcCfg || (await syncMobileStealthCfg());
+      const cmd = cfg?.networkHints?.tailscaleServeCmd || 'tailscale serve --bg 17890';
+      try {
+        await navigator.clipboard.writeText(cmd);
+        if (typeof showToast === 'function') showToast(`📋 已复制：${cmd}`);
+      } catch (_) {}
+    });
+
+    document.getElementById('lcMobileCopyCfCmdBtn')?.addEventListener('click', async () => {
+      const cfg = latestLcCfg || (await syncMobileStealthCfg());
+      const cmd = cfg?.networkHints?.cloudflareCmd || 'cloudflared tunnel --url http://127.0.0.1:17890';
+      try {
+        await navigator.clipboard.writeText(cmd);
+        if (typeof showToast === 'function') showToast(`📋 已复制：${cmd}`);
+      } catch (_) {}
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1624, 1650));
+  } else {
+    setTimeout(wireV1624, 1650);
+  }
+})();
+
+// ===== 🎬 智能压制工作台 · 全宽表格版（拖拽素材 + 4 站同源自动回填防串台 + 收藏预设 + 自定义输出名 v0.16.33） =====
+(function initSmartWorkbenchTableV1633() {
+  const DEFAULT_SITE = 'https://vn-subtitle-cloud.fb-muse-dad32d.workers.dev/';
+  const $ = (id) => document.getElementById(id);
+  const toast = (msg, ms = 3000) => {
+    if (typeof showToast === 'function') showToast(msg, ms);
+  };
+
+  let tableState = {
+    rows: [],
+    favorites: [],
+    activeRowId: '',
+    defaultNameMode: 'script20', // 'script20' | 'media' | 'audio' | 'custom'
+    wmCustomTr: '',
+    wmCustomBl: '',
+    wmImgEnable: false,
+    wmImgPath: '',
+    wmImgPos: 'top-right',
+    bgVolume: 0,
+    bgmVolume: 0.16,
+    selectedSite: DEFAULT_SITE
+  };
+  let rowJobMap = new Map(); // jobId -> rowId
+
+  function getDroppedFilePath(file) {
+    if (!file) return '';
+    try {
+      if (window.deskAPI && typeof window.deskAPI.getPathForFile === 'function') {
+        const p = window.deskAPI.getPathForFile(file);
+        if (p) return p;
+      }
+    } catch (_) {}
+    return file.path ? String(file.path) : '';
+  }
+
+  function createEmptyRow(partial = {}) {
+    return {
+      id: `row_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      checked: true,
+      videoPath: '',
+      bgPath: '',
+      audioPath: '',
+      srtPath: '',
+      scriptText: '',
+      subtitleCode: '',
+      subtitleUrl: '',
+      subtitleTag: '',
+      particleCode: '',
+      particleUrl: '',
+      particleTag: '',
+      borderCode: '',
+      borderUrl: '',
+      borderTag: '',
+      elementCode: '',
+      elementUrl: '',
+      elementTag: '',
+      bgmMode: 'auto', // 'auto' | 'custom' | 'none'
+      bgmPath: '',
+      bgmVolume: 0.16,
+      watermarkLang: 'auto', // 'auto' | 'uk' | 'ru' | 'custom' | 'none'
+      nameMode: tableState.defaultNameMode || 'script20', // 'script20' | 'media' | 'audio' | 'custom'
+      outputName: '',
+      outputPath: '',
+      statusText: '待压制',
+      ...partial
+    };
+  }
+
+  function shortBase(p) {
+    if (!p) return '';
+    const norm = String(p).replace(/\\/g, '/');
+    return norm.split('/').pop() || norm;
+  }
+
+  function stemOfPath(p) {
+    return shortBase(p).replace(/\.[^.]+$/, '').trim();
+  }
+
+  function cleanFileNamePart(str) {
+    return String(str || '')
+      .replace(/[\\/:*?"<>|\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^[.\s]+|[.\s]+$/g, '');
+  }
+
+  function scriptFirst20(text) {
+    const cleaned = cleanFileNamePart(text);
+    if (!cleaned) return '';
+    return Array.from(cleaned).slice(0, 20).join('').trim();
+  }
+
+  function computeRowOutputName(row, idx) {
+    const mode = row.nameMode || tableState.defaultNameMode || 'script20';
+    const fromScript = scriptFirst20(row.scriptText || '');
+    const fromMedia = cleanFileNamePart(stemOfPath(row.videoPath || row.bgPath || ''));
+    const fromAudio = cleanFileNamePart(stemOfPath(row.audioPath || ''));
+    const fromCustom = cleanFileNamePart(row.outputName || '');
+    const fallback = `任务_${idx + 1}`;
+
+    if (mode === 'custom') return fromCustom || fromScript || fromMedia || fromAudio || fallback;
+    if (mode === 'media') return fromMedia || fromScript || fromAudio || fromCustom || fallback;
+    if (mode === 'audio') return fromAudio || fromMedia || fromScript || fromCustom || fallback;
+    // 默认：文案前20个字符
+    return fromScript || fromMedia || fromAudio || fromCustom || fallback;
+  }
+
+  function inferHostTag(url) {
+    const s = String(url || '').toLowerCase();
+    if (s.includes('vn-subtitle')) return 'VN';
+    if (s.includes('mmreels')) return 'MM';
+    if (s.includes('reels-tl')) return 'TL5';
+    if (s.includes('tl-subtitle')) return 'TL';
+    return '云';
+  }
+
+  async function saveState() {
+    tableState.wmCustomTr = $('swWmCustomTr')?.value || '';
+    tableState.wmCustomBl = $('swWmCustomBl')?.value || '';
+    tableState.wmImgEnable = Boolean($('swWmImgEnableChk')?.checked);
+    tableState.wmImgPath = $('swWmImgPathInput')?.value || '';
+    tableState.wmImgPos = $('swWmImgPosSelect')?.value || 'top-right';
+    tableState.bgVolume = parseFloat($('swBgVolInput')?.value || '0') || 0;
+    tableState.bgmVolume = parseFloat($('swBgmVolInput')?.value || '0.16') || 0.16;
+    tableState.selectedSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
+    tableState.defaultNameMode = $('swDefaultNameModeSelect')?.value || tableState.defaultNameMode || 'script20';
+    try {
+      await window.deskAPI?.cloudSaveWorkbenchState?.(tableState);
+    } catch (_) {}
+  }
+
+  function updateSummary() {
+    const el = $('swTableSummaryText');
+    const checkedCnt = tableState.rows.filter((r) => r.checked).length;
+    if (el) el.textContent = `共 ${tableState.rows.length} 行 · 已勾选 ${checkedCnt} 行`;
+    const batchBtn = $('swBatchRenderCheckedBtn');
+    if (batchBtn) batchBtn.textContent = `🚀 批量压制勾选行 (${checkedCnt})`;
+    const allChk = $('swCheckAllRows');
+    if (allChk && tableState.rows.length > 0) {
+      allChk.checked = checkedCnt === tableState.rows.length;
+      allChk.indeterminate = checkedCnt > 0 && checkedCnt < tableState.rows.length;
+    }
+  }
+
+  function getSyncTargetRows() {
+    const checkedRows = tableState.rows.filter((r) => r.checked);
+    // 全选或勾选多行时，自动同步到全部勾选行；仅勾选 1 行时填该行；未勾选任何行时填当前焦点行
+    if (checkedRows.length >= 2) return checkedRows;
+    if (checkedRows.length === 1) return checkedRows;
+    const activeRow = tableState.rows.find((r) => r.id === tableState.activeRowId);
+    return activeRow ? [activeRow] : (tableState.rows[0] ? [tableState.rows[0]] : []);
+  }
+
+  function bindDropZone(el, onFiles) {
+    el.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      el.style.outline = '1.5px dashed #38bdf8';
+      el.style.background = 'rgba(56,189,248,0.12)';
+    });
+    el.addEventListener('dragleave', () => {
+      el.style.outline = '';
+      el.style.background = '';
+    });
+    el.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      el.style.outline = '';
+      el.style.background = '';
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length > 0) onFiles(files);
+    });
+  }
+
+  function renderFavoritesBar() {
+    const listEl = $('swFavList');
+    if (!listEl) return;
+    const favs = Array.isArray(tableState.favorites) ? tableState.favorites : [];
+    if (favs.length === 0) {
+      listEl.innerHTML = '<span class="muted" style="font-size:11px;">暂无收藏预设，在下方任务行末尾点「⭐ 存预设」即可保存当前云端样式组合</span>';
+      return;
+    }
+    listEl.innerHTML = '';
+    favs.forEach((fav) => {
+      const codes = [fav.subtitleCode, fav.particleCode, fav.borderCode, fav.elementCode].filter(Boolean).join(' · ');
+      const chip = document.createElement('div');
+      chip.style.cssText = 'display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:999px;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.38);font-size:11.5px;color:#fef3c7;';
+      chip.title = `点击一键套用到勾选行\n包含样式：${codes || '无'}`;
+
+      const applyBtn = document.createElement('button');
+      applyBtn.type = 'button';
+      applyBtn.textContent = fav.name;
+      applyBtn.style.cssText = 'background:none;border:none;color:#fef3c7;cursor:pointer;font-size:11.5px;font-weight:600;padding:0 2px;';
+      applyBtn.addEventListener('click', () => {
+        const targets = getSyncTargetRows();
+        if (!targets.length) return toast('⚠️ 请先新增任务行');
+        targets.forEach((r) => {
+          ['subtitle', 'particle', 'border', 'element'].forEach((p) => {
+            r[`${p}Code`] = fav[`${p}Code`] || '';
+            r[`${p}Url`] = fav[`${p}Url`] || '';
+            r[`${p}Tag`] = fav[`${p}Tag`] || '';
+          });
+        });
+        saveState();
+        renderTable();
+        toast(`⭐ 已将收藏预设「${fav.name}」套用到 ${targets.length} 个任务行`);
+      });
+      chip.appendChild(applyBtn);
+
+      if (codes) {
+        const sub = document.createElement('span');
+        sub.textContent = `(${codes})`;
+        sub.style.cssText = 'font-size:10px;opacity:0.72;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        chip.appendChild(sub);
+      }
+
+      const renBtn = document.createElement('button');
+      renBtn.type = 'button';
+      renBtn.textContent = '✏️';
+      renBtn.title = '重命名收藏预设';
+      renBtn.style.cssText = 'background:none;border:none;cursor:pointer;font-size:10.5px;padding:0 2px;opacity:0.8;';
+      renBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!window.showV166Prompt) return;
+        const nextName = await window.showV166Prompt('重命名收藏预设', fav.name, '输入新的预设名称');
+        if (nextName && nextName.trim()) {
+          fav.name = nextName.trim();
+          saveState();
+          renderFavoritesBar();
+          toast(`✏️ 已重命名为「${fav.name}」`);
+        }
+      });
+      chip.appendChild(renBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = '×';
+      delBtn.title = '删除此收藏预设';
+      delBtn.style.cssText = 'background:none;border:none;color:#fca5a5;cursor:pointer;font-size:12px;padding:0 2px;line-height:1;';
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        tableState.favorites = (tableState.favorites || []).filter((x) => x.id !== fav.id);
+        saveState();
+        renderFavoritesBar();
+        toast(`🗑️ 已删除收藏预设「${fav.name}」`);
+      });
+      chip.appendChild(delBtn);
+
+      listEl.appendChild(chip);
+    });
+  }
+
+  async function saveRowAsFavoritePreset(row) {
+    const parts = [row.subtitleCode, row.particleCode, row.borderCode, row.elementCode].filter(Boolean);
+    if (parts.length === 0) {
+      return toast('⚠️ 该行尚未配置任何云端样式编号（字幕/粒子/边框/元素），请先从资源库选款');
+    }
+    const defaultTitle = parts.join(' + ');
+    let presetName = defaultTitle;
+    if (window.showV166Prompt) {
+      const input = await window.showV166Prompt('保存为我的收藏预设', defaultTitle, '输入易记的预设名称（如：爆款金字+樱花）');
+      if (input === null) return;
+      presetName = input.trim() || defaultTitle;
+    }
+    if (!Array.isArray(tableState.favorites)) tableState.favorites = [];
+    tableState.favorites.unshift({
+      id: `fav_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: presetName,
+      subtitleCode: row.subtitleCode || '',
+      subtitleUrl: row.subtitleUrl || '',
+      subtitleTag: row.subtitleTag || '',
+      particleCode: row.particleCode || '',
+      particleUrl: row.particleUrl || '',
+      particleTag: row.particleTag || '',
+      borderCode: row.borderCode || '',
+      borderUrl: row.borderUrl || '',
+      borderTag: row.borderTag || '',
+      elementCode: row.elementCode || '',
+      elementUrl: row.elementUrl || '',
+      elementTag: row.elementTag || '',
+      createdAt: new Date().toISOString()
+    });
+    saveState();
+    renderFavoritesBar();
+    toast(`⭐ 已保存收藏预设「${presetName}」，点击顶部收藏栏即可一键套用`);
+  }
+
+  function renderStyleCell(row, prefix, placeholder) {
+    const code = row[`${prefix}Code`] || '';
+    const tag = row[`${prefix}Tag`] || '';
+    const td = document.createElement('td');
+    td.style.cssText = 'padding:6px 5px;vertical-align:middle;';
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;align-items:center;gap:3px;background:rgba(15,23,42,0.75);border:1px solid rgba(148,163,184,0.22);border-radius:6px;padding:3px 5px;';
+
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.value = code;
+    inp.placeholder = placeholder;
+    inp.style.cssText = 'width:62px;min-width:0;flex:1;background:transparent;border:none;color:#f1f5f9;font-size:11.5px;outline:none;';
+    inp.addEventListener('change', () => {
+      const v = inp.value.trim().toUpperCase();
+      row[`${prefix}Code`] = v;
+      if (v && !row[`${prefix}Url`]) {
+        const curSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
+        row[`${prefix}Url`] = curSite;
+        row[`${prefix}Tag`] = inferHostTag(curSite);
+      }
+      if (!v) {
+        row[`${prefix}Url`] = '';
+        row[`${prefix}Tag`] = '';
+      }
+      saveState();
+      renderTable();
+    });
+    wrap.appendChild(inp);
+
+    if (code && tag) {
+      const pill = document.createElement('span');
+      pill.textContent = tag;
+      pill.title = `来源站点：${row[`${prefix}Url`] || tag}`;
+      pill.style.cssText = 'font-size:9.5px;padding:1px 4px;border-radius:4px;background:rgba(56,189,248,0.2);color:#7dd3fc;flex-shrink:0;';
+      wrap.appendChild(pill);
+    }
+
+    if (code) {
+      const clr = document.createElement('button');
+      clr.type = 'button';
+      clr.textContent = '×';
+      clr.title = '清空此样式';
+      clr.style.cssText = 'background:none;border:none;color:#94a3b8;cursor:pointer;font-size:12px;padding:0 2px;line-height:1;';
+      clr.addEventListener('click', (e) => {
+        e.stopPropagation();
+        row[`${prefix}Code`] = '';
+        row[`${prefix}Url`] = '';
+        row[`${prefix}Tag`] = '';
+        saveState();
+        renderTable();
+      });
+      wrap.appendChild(clr);
+    }
+
+    td.appendChild(wrap);
+    return td;
+  }
+
+  function renderTable() {
+    const tbody = $('swTableBody');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+
+    tableState.rows.forEach((row, idx) => {
+      const isActive = row.id === tableState.activeRowId;
+      const tr = document.createElement('tr');
+      tr.style.cssText = `background:${isActive ? 'rgba(56,189,248,0.11)' : 'rgba(30,41,59,0.55)'};outline:${isActive ? '1px solid rgba(56,189,248,0.5)' : '1px solid rgba(148,163,184,0.12)'};border-radius:8px;`;
+      tr.addEventListener('click', () => {
+        if (tableState.activeRowId !== row.id) {
+          tableState.activeRowId = row.id;
+          renderTable();
+        }
+      });
+
+      // 1) Checkbox
+      const tdChk = document.createElement('td');
+      tdChk.style.cssText = 'padding:6px;text-align:center;';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = row.checked !== false;
+      chk.addEventListener('click', (e) => e.stopPropagation());
+      chk.addEventListener('change', () => {
+        row.checked = chk.checked;
+        updateSummary();
+        saveState();
+      });
+      tdChk.appendChild(chk);
+      tr.appendChild(tdChk);
+
+      // 2) Index
+      const tdIdx = document.createElement('td');
+      tdIdx.style.cssText = 'padding:4px;font-weight:600;color:#94a3b8;';
+      tdIdx.textContent = String(idx + 1);
+      tr.appendChild(tdIdx);
+
+      // 3) Prominent Render + Actions
+      const tdAct = document.createElement('td');
+      tdAct.style.cssText = 'padding:6px;white-space:nowrap;';
+      const revealBtnHtml = row.outputPath
+        ? `<button type="button" class="btn-secondary xs-btn sw-act-open" title="在文件夹中显示成品视频" style="padding:3px 5px;">📂</button>`
+        : '';
+      tdAct.innerHTML = `
+        <div style="display:flex;align-items:center;gap:3px;">
+          <button type="button" class="btn-primary xs-btn sw-act-run" title="立即压制这一行" style="padding:3px 7px;background:linear-gradient(135deg,#10b981,#059669);font-weight:600;">🎬 压制</button>
+          ${revealBtnHtml}
+          <button type="button" class="btn-ghost xs-btn sw-act-dup" title="复制一行" style="padding:2px 4px;">📋</button>
+          <button type="button" class="btn-ghost xs-btn sw-act-del" title="删除此行" style="padding:2px 4px;color:#f87171;">✕</button>
+        </div>
+      `;
+      tdAct.querySelector('.sw-act-run')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        enqueueSingleRow(row, idx);
+      });
+      tdAct.querySelector('.sw-act-open')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (row.outputPath) window.deskAPI?.updaterRevealFile?.(row.outputPath);
+      });
+      tdAct.querySelector('.sw-act-dup')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const clone = createEmptyRow({ ...row, id: undefined, outputPath: '', statusText: '待压制' });
+        tableState.rows.splice(idx + 1, 0, clone);
+        tableState.activeRowId = clone.id;
+        saveState();
+        renderTable();
+      });
+      tdAct.querySelector('.sw-act-del')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        tableState.rows = tableState.rows.filter((x) => x.id !== row.id);
+        if (tableState.activeRowId === row.id) tableState.activeRowId = tableState.rows[0]?.id || '';
+        saveState();
+        renderTable();
+      });
+      tr.appendChild(tdAct);
+
+      // 4) Background Video / Image
+      const tdMedia = document.createElement('td');
+      tdMedia.style.cssText = 'padding:6px;';
+      const mediaPath = row.videoPath || row.bgPath || '';
+      const mediaBox = document.createElement('div');
+      mediaBox.style.cssText = 'display:flex;align-items:center;gap:4px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.28);cursor:pointer;';
+      mediaBox.title = mediaPath || '点击选择或直接拖入视频 / 图片';
+      mediaBox.innerHTML = `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${mediaPath ? '#e2e8f0' : '#64748b'};">${mediaPath ? '🎬 ' + shortBase(mediaPath) : '+ 拖入或点击选视频/图'}</span>`;
+      mediaBox.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'video', title: '选择背景视频或图片' });
+        if (res && res.ok && res.filePath) {
+          if (/\.(jpg|jpeg|png|webp|bmp)$/i.test(res.filePath)) {
+            row.bgPath = res.filePath;
+            row.videoPath = '';
+          } else {
+            row.videoPath = res.filePath;
+            row.bgPath = '';
+          }
+          saveState();
+          renderTable();
+        }
+      });
+      bindDropZone(mediaBox, (files) => {
+        const fp0 = getDroppedFilePath(files[0]);
+        if (!fp0) return toast('⚠️ 未读取到拖入文件路径，请点击格子选择文件');
+        if (/\.(jpg|jpeg|png|webp|bmp)$/i.test(fp0)) {
+          row.bgPath = fp0;
+          row.videoPath = '';
+        } else {
+          row.videoPath = fp0;
+          row.bgPath = '';
+        }
+        if (files.length > 1) {
+          let added = 0;
+          files.slice(1).forEach((extra) => {
+            const ep = getDroppedFilePath(extra);
+            if (!ep) return;
+            const isImg = /\.(jpg|jpeg|png|webp|bmp)$/i.test(ep);
+            tableState.rows.push(createEmptyRow({
+              videoPath: isImg ? '' : ep,
+              bgPath: isImg ? ep : '',
+              subtitleCode: row.subtitleCode,
+              subtitleUrl: row.subtitleUrl,
+              subtitleTag: row.subtitleTag,
+              particleCode: row.particleCode,
+              particleUrl: row.particleUrl,
+              particleTag: row.particleTag,
+              borderCode: row.borderCode,
+              borderUrl: row.borderUrl,
+              borderTag: row.borderTag,
+              elementCode: row.elementCode,
+              elementUrl: row.elementUrl,
+              elementTag: row.elementTag
+            }));
+            added++;
+          });
+          if (added > 0) toast(`✅ 已自动批量导入 ${added + 1} 个背景素材行`);
+        }
+        saveState();
+        renderTable();
+      });
+      tdMedia.appendChild(mediaBox);
+      tr.appendChild(tdMedia);
+
+      // 5) Voiceover Audio
+      const tdVoice = document.createElement('td');
+      tdVoice.style.cssText = 'padding:6px;';
+      const voiceBox = document.createElement('div');
+      voiceBox.style.cssText = 'display:flex;align-items:center;gap:4px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.25);cursor:pointer;';
+      voiceBox.title = row.audioPath || '点击或拖入人声 .mp3 / .wav（留空则用视频原声）';
+      voiceBox.innerHTML = `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${row.audioPath ? '#a7f3d0' : '#64748b'};">${row.audioPath ? '🎙️ ' + shortBase(row.audioPath) : '+ 拖入人声(可选)'}</span>`;
+      voiceBox.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'audio', title: '选择人声配音文件' });
+        if (res && res.ok && res.filePath) {
+          row.audioPath = res.filePath;
+          saveState();
+          renderTable();
+        }
+      });
+      bindDropZone(voiceBox, (files) => {
+        const fp = getDroppedFilePath(files[0]);
+        if (fp) {
+          row.audioPath = fp;
+          saveState();
+          renderTable();
+        }
+      });
+      tdVoice.appendChild(voiceBox);
+      tr.appendChild(tdVoice);
+
+      // 6) Plain-text Script / SRT
+      const tdScript = document.createElement('td');
+      tdScript.style.cssText = 'padding:6px;';
+      const ta = document.createElement('textarea');
+      ta.rows = 2;
+      ta.value = row.scriptText || '';
+      ta.placeholder = row.srtPath ? `已绑定字幕: ${shortBase(row.srtPath)}` : '粘贴一段文案（自动切句生字幕）或拖入 .txt/.srt';
+      ta.style.cssText = 'width:100%;font-size:11px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.22);resize:vertical;line-height:1.35;';
+      ta.addEventListener('change', () => {
+        row.scriptText = ta.value;
+        saveState();
+        // 文案变动后刷新「文案前20字」自动输出名预览
+        if ((row.nameMode || tableState.defaultNameMode || 'script20') === 'script20') {
+          renderTable();
+        }
+      });
+      bindDropZone(ta, (files) => {
+        const f = files[0];
+        if (!f) return;
+        const fp = getDroppedFilePath(f);
+        if (fp && /\.srt$/i.test(fp)) {
+          row.srtPath = fp;
+          toast(`✅ 已绑定 SRT：${shortBase(fp)}`);
+          saveState();
+          renderTable();
+        } else {
+          const reader = new FileReader();
+          reader.onload = () => {
+            row.scriptText = String(reader.result || '').trim();
+            saveState();
+            renderTable();
+          };
+          reader.readAsText(f);
+        }
+      });
+      tdScript.appendChild(ta);
+      tr.appendChild(tdScript);
+
+      // 7-10) Cloud Style Cells (origin-isolated!)
+      tr.appendChild(renderStyleCell(row, 'subtitle', 'S-1100'));
+      tr.appendChild(renderStyleCell(row, 'particle', 'E-1308'));
+      tr.appendChild(renderStyleCell(row, 'border', 'E-1266'));
+      tr.appendChild(renderStyleCell(row, 'element', 'E-1294'));
+
+      // 11) BGM Cell
+      const tdBgm = document.createElement('td');
+      tdBgm.style.cssText = 'padding:6px;';
+      const bgmBox = document.createElement('div');
+      bgmBox.style.cssText = 'display:flex;align-items:center;gap:4px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.22);cursor:pointer;';
+      const bgmLabel = row.bgmMode === 'none'
+        ? '🔇 无 BGM'
+        : (row.bgmPath ? '🎵 ' + shortBase(row.bgmPath) : '🎲 自动防重抽曲');
+      bgmBox.innerHTML = `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${row.bgmPath ? '#fde68a' : '#cbd5e1'};">${bgmLabel}</span>`;
+      bgmBox.title = '点击选择指定 BGM，或拖入音乐文件；右键切换自动/关闭';
+      bgmBox.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'audio', title: '选择指定背景音乐 BGM' });
+        if (res && res.ok && res.filePath) {
+          row.bgmMode = 'custom';
+          row.bgmPath = res.filePath;
+          saveState();
+          renderTable();
+        }
+      });
+      bgmBox.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        row.bgmPath = '';
+        row.bgmMode = row.bgmMode === 'auto' ? 'none' : 'auto';
+        saveState();
+        renderTable();
+      });
+      bindDropZone(bgmBox, (files) => {
+        const fp = getDroppedFilePath(files[0]);
+        if (fp) {
+          row.bgmMode = 'custom';
+          row.bgmPath = fp;
+          saveState();
+          renderTable();
+        }
+      });
+      tdBgm.appendChild(bgmBox);
+      tr.appendChild(tdBgm);
+
+      // 12) Watermark dropdown
+      const tdWm = document.createElement('td');
+      tdWm.style.cssText = 'padding:6px;';
+      const wmSel = document.createElement('select');
+      wmSel.style.cssText = 'width:100%;font-size:11px;padding:4px;border-radius:6px;background:rgba(15,23,42,0.85);color:#e2e8f0;border:1px solid rgba(148,163,184,0.22);';
+      wmSel.innerHTML = `
+        <option value="auto" ${row.watermarkLang === 'auto' ? 'selected' : ''}>自动识别</option>
+        <option value="uk" ${row.watermarkLang === 'uk' ? 'selected' : ''}>🇺🇦 乌语</option>
+        <option value="ru" ${row.watermarkLang === 'ru' ? 'selected' : ''}>🇷🇺 俄语</option>
+        <option value="custom" ${row.watermarkLang === 'custom' ? 'selected' : ''}>✏️ 自定义</option>
+        <option value="none" ${row.watermarkLang === 'none' ? 'selected' : ''}>关闭水印</option>
+      `;
+      wmSel.addEventListener('change', () => {
+        row.watermarkLang = wmSel.value;
+        saveState();
+      });
+      tdWm.appendChild(wmSel);
+      tr.appendChild(tdWm);
+
+      // 13) Output name rule + Editable output name + Status + "⭐ 存预设" button
+      const tdOut = document.createElement('td');
+      tdOut.style.cssText = 'padding:6px;';
+      const curMode = row.nameMode || tableState.defaultNameMode || 'script20';
+      const resolvedName = computeRowOutputName(row, idx);
+
+      const topLine = document.createElement('div');
+      topLine.style.cssText = 'display:flex;gap:4px;align-items:center;margin-bottom:4px;';
+      const modeSel = document.createElement('select');
+      modeSel.style.cssText = 'flex:1;min-width:0;font-size:10.5px;padding:2px 4px;border-radius:5px;background:rgba(15,23,42,0.88);color:#cbd5e1;border:1px solid rgba(148,163,184,0.22);';
+      modeSel.title = '选择该行成品输出名的命名方式';
+      modeSel.innerHTML = `
+        <option value="script20" ${curMode === 'script20' ? 'selected' : ''}>文案前20字</option>
+        <option value="media" ${curMode === 'media' ? 'selected' : ''}>背景素材名</option>
+        <option value="audio" ${curMode === 'audio' ? 'selected' : ''}>人声配音名</option>
+        <option value="custom" ${curMode === 'custom' ? 'selected' : ''}>自己输入</option>
+      `;
+      modeSel.addEventListener('click', (e) => e.stopPropagation());
+      modeSel.addEventListener('change', () => {
+        row.nameMode = modeSel.value;
+        if (row.nameMode === 'custom' && !row.outputName) {
+          row.outputName = resolvedName;
+        }
+        saveState();
+        renderTable();
+      });
+
+      const favBtn = document.createElement('button');
+      favBtn.type = 'button';
+      favBtn.className = 'btn-ghost xs-btn';
+      favBtn.textContent = '⭐ 存预设';
+      favBtn.title = '将此行云端样式组合保存到顶部「我的收藏预设」';
+      favBtn.style.cssText = 'padding:2px 6px;font-size:10.5px;color:#fbbf24;border:1px solid rgba(251,191,36,0.32);white-space:nowrap;';
+      favBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        saveRowAsFavoritePreset(row);
+      });
+
+      topLine.appendChild(modeSel);
+      topLine.appendChild(favBtn);
+
+      const outInp = document.createElement('input');
+      outInp.type = 'text';
+      outInp.value = curMode === 'custom' ? (row.outputName || '') : resolvedName;
+      outInp.placeholder = resolvedName;
+      outInp.title = '直接输入会自动切换为「自己输入」模式';
+      outInp.style.cssText = 'width:100%;font-size:11px;padding:3px 5px;border-radius:5px;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.2);';
+      outInp.addEventListener('click', (e) => e.stopPropagation());
+      outInp.addEventListener('change', () => {
+        const val = outInp.value.trim();
+        row.outputName = val;
+        if (val) {
+          row.nameMode = 'custom';
+        }
+        saveState();
+        renderTable();
+      });
+
+      const stDiv = document.createElement('div');
+      stDiv.style.cssText = 'font-size:10.5px;margin-top:3px;color:#94a3b8;display:flex;justify-content:space-between;align-items:center;';
+      stDiv.textContent = row.statusText || '待压制';
+
+      tdOut.appendChild(topLine);
+      tdOut.appendChild(outInp);
+      tdOut.appendChild(stDiv);
+      tr.appendChild(tdOut);
+
+      tbody.appendChild(tr);
+    });
+
+    updateSummary();
+  }
+
+  function handleCloudStylePicked(info) {
+    if (!info || !info.code) return;
+    if (!tableState.rows.length) {
+      const first = createEmptyRow();
+      tableState.rows.push(first);
+      tableState.activeRowId = first.id;
+    }
+
+    // 全选或勾选多行时，自动同步到全部勾选行的对应样式框！
+    const targets = getSyncTargetRows();
+    if (!targets.length) return;
+
+    const originUrl = info.baseUrl || $('swCloudSiteSelect')?.value || DEFAULT_SITE;
+    const hostTag = info.hostTag || inferHostTag(originUrl);
+
+    const slotPrefixMap = {
+      subtitle: 'subtitle',
+      scroll: 'subtitle',
+      particle: 'particle',
+      border: 'border',
+      element: 'element'
+    };
+    const prefix = slotPrefixMap[info.slotType] || (info.code.startsWith('E-') ? 'element' : 'subtitle');
+
+    targets.forEach((r) => {
+      if (info.slotType === 'plan' && Array.isArray(info.codes)) {
+        info.codes.forEach((c) => {
+          if (c.startsWith('S-') || c.startsWith('O-')) {
+            r.subtitleCode = c;
+            r.subtitleUrl = originUrl;
+            r.subtitleTag = hostTag;
+          } else if (c.startsWith('E-') && !r.elementCode) {
+            r.elementCode = c;
+            r.elementUrl = originUrl;
+            r.elementTag = hostTag;
+          }
+        });
+      } else {
+        r[`${prefix}Code`] = info.code;
+        r[`${prefix}Url`] = originUrl;
+        r[`${prefix}Tag`] = hostTag;
+      }
+    });
+
+    const colLabel = { subtitle: '💬 字幕', particle: '✨ 粒子', border: '🖼️ 边框', element: '🎀 元素' }[prefix] || '样式';
+    const badge = $('swPickStatusBadge');
+    if (targets.length > 1) {
+      const msg = `⚡ 已同步到全部 ${targets.length} 个勾选行 [${colLabel}]：${info.code} (${hostTag})`;
+      if (badge) badge.textContent = msg;
+      toast(msg);
+    } else {
+      const rowIdx = tableState.rows.findIndex((r) => r.id === targets[0].id) + 1;
+      const msg = `⚡ 已回填到第 ${rowIdx} 行 [${colLabel}]：${info.code} (${hostTag})`;
+      if (badge) badge.textContent = msg;
+      toast(msg);
+    }
+    saveState();
+    renderTable();
+  }
+
+  async function enqueueSingleRow(row, rowIndex = -1) {
+    if (!row.videoPath && !row.bgPath) {
+      toast('⚠️ 请先为该行拖入或选择背景视频/图片');
+      return false;
+    }
+    const idx = rowIndex >= 0 ? rowIndex : Math.max(0, tableState.rows.findIndex((x) => x.id === row.id));
+    const finalTitle = computeRowOutputName(row, idx);
+
+    const outputDir = ($('studioOutputDirInput')?.value || '').trim();
+    const bgmDir = ($('studioBgmDirInput')?.value || '').trim();
+    const assetRoot = ($('studioAssetRootInput')?.value || '').trim();
+    const dateSubfolder = Boolean($('v165DateSubfolderChk')?.checked);
+    const antiOverwrite = Boolean($('v165AntiOverwriteChk')?.checked);
+    const autoLoudnessCheck = Boolean($('studioLoudnessChk')?.checked);
+    const bgVolume = parseFloat($('swBgVolInput')?.value || '0') || 0;
+    const bgmVolume = parseFloat($('swBgmVolInput')?.value || '0.16') || 0.16;
+
+    const enableTextWm = Boolean($('v16WatermarkEnableChk')?.checked) && row.watermarkLang !== 'none';
+    const watermark = {
+      enableText: enableTextWm,
+      lang: row.watermarkLang || 'auto',
+      ukTr: $('v16WmUkTr')?.value || '',
+      ukBl: $('v16WmUkBl')?.value || '',
+      ruTr: $('v16WmRuTr')?.value || '',
+      ruBl: $('v16WmRuBl')?.value || '',
+      customTr: $('swWmCustomTr')?.value || '',
+      customBl: $('swWmCustomBl')?.value || '',
+      enableImage: Boolean($('swWmImgEnableChk')?.checked) && row.watermarkLang !== 'none',
+      imagePath: ($('swWmImgPathInput')?.value || '').trim(),
+      imagePos: $('swWmImgPosSelect')?.value || 'top-right',
+      imageOpacity: 0.88
+    };
+
+    row.statusText = '⏳ 入队中...';
+    row.outputPath = '';
+    renderTable();
+
+    const res = await window.deskAPI?.cloudEnqueueSmartJob?.({
+      baseUrl: $('swCloudSiteSelect')?.value || DEFAULT_SITE,
+      title: finalTitle,
+      recipe: {
+        name: [row.subtitleCode, row.particleCode, row.borderCode, row.elementCode].filter(Boolean).join(' + ') || '默认样式',
+        subtitleCode: row.subtitleCode,
+        subtitleUrl: row.subtitleUrl,
+        particleCode: row.particleCode,
+        particleUrl: row.particleUrl,
+        borderCode: row.borderCode,
+        borderUrl: row.borderUrl,
+        elementCode: row.elementCode,
+        elementUrl: row.elementUrl
+      },
+      media: {
+        videoPath: row.videoPath,
+        bgPath: row.bgPath,
+        audioPath: row.audioPath,
+        srtPath: row.srtPath,
+        bgmPath: row.bgmMode === 'custom' ? row.bgmPath : ''
+      },
+      scriptText: row.scriptText || '',
+      outputDir,
+      bgmDir,
+      searchRoots: [assetRoot, bgmDir].filter(Boolean),
+      dateSubfolder,
+      antiOverwrite,
+      autoLoudnessCheck,
+      useAutoBgm: row.bgmMode === 'auto',
+      bgVolume,
+      bgmVolume,
+      watermark
+    });
+
+    if (res && res.ok) {
+      rowJobMap.set(res.jobId, row.id);
+      row.statusText = '🕒 排队中';
+      renderTable();
+      return true;
+    } else {
+      row.statusText = `❌ ${res?.error || '入队失败'}`;
+      renderTable();
+      toast(`⚠️ 入队失败：${res?.error || '未知错误'}`);
+      return false;
+    }
+  }
+
+  async function wireTableWorkbench() {
+    if (!$('swBatchTable')) return;
+
+    // Load persisted state
+    try {
+      const loaded = await window.deskAPI?.cloudLoadWorkbenchState?.();
+      if (loaded && loaded.ok && loaded.state) {
+        tableState = {
+          ...tableState,
+          ...loaded.state,
+          rows: Array.isArray(loaded.state.rows) ? loaded.state.rows : [],
+          favorites: Array.isArray(loaded.state.favorites) ? loaded.state.favorites : [],
+          defaultNameMode: loaded.state.defaultNameMode || 'script20'
+        };
+        if ($('swCloudSiteSelect') && tableState.selectedSite) $('swCloudSiteSelect').value = tableState.selectedSite;
+        if ($('swDefaultNameModeSelect')) $('swDefaultNameModeSelect').value = tableState.defaultNameMode || 'script20';
+        if ($('swWmCustomTr')) $('swWmCustomTr').value = tableState.wmCustomTr || '';
+        if ($('swWmCustomBl')) $('swWmCustomBl').value = tableState.wmCustomBl || '';
+        if ($('swWmImgEnableChk')) $('swWmImgEnableChk').checked = Boolean(tableState.wmImgEnable);
+        if ($('swWmImgPathInput')) $('swWmImgPathInput').value = tableState.wmImgPath || '';
+        if ($('swWmImgPosSelect')) $('swWmImgPosSelect').value = tableState.wmImgPos || 'top-right';
+        if ($('swBgVolInput')) $('swBgVolInput').value = String(tableState.bgVolume ?? 0);
+        if ($('swBgmVolInput')) $('swBgmVolInput').value = String(tableState.bgmVolume ?? 0.16);
+      }
+    } catch (_) {}
+
+    if (tableState.rows.length === 0) {
+      tableState.rows = [createEmptyRow(), createEmptyRow(), createEmptyRow()];
+      tableState.activeRowId = tableState.rows[0].id;
+    } else if (!tableState.activeRowId) {
+      tableState.activeRowId = tableState.rows[0].id;
+    }
+    renderFavoritesBar();
+    renderTable();
+
+    // Open selected cloud website in built-in viewer
+    $('swOpenCloudSiteBtn')?.addEventListener('click', () => {
+      const url = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
+      const selOpt = $('swCloudSiteSelect')?.selectedOptions?.[0]?.textContent || '云端样式库';
+      window.deskAPI?.openInViewer?.({ url, title: `${selOpt} · 点复制编号自动填表` });
+    });
+
+    // Listen to style picks from built-in viewer
+    window.deskAPI?.onCloudStylePicked?.((payload) => handleCloudStylePicked(payload));
+
+    // Listen to queue progress to update row statuses & revealable outputPath
+    window.deskAPI?.onStudioQueueUpdate?.((payload) => {
+      const q = Array.isArray(payload?.queue) ? payload.queue : [];
+      let changed = false;
+      q.forEach((job) => {
+        const rid = rowJobMap.get(job.id);
+        if (!rid) return;
+        const row = tableState.rows.find((r) => r.id === rid);
+        if (!row) return;
+        const nextText = job.status === 'done'
+          ? '✅ 已完成'
+          : (job.status === 'error' ? `❌ ${String(job.error || '失败').slice(0, 20)}` : (job.status === 'running' ? `⚡ 压制中 ${job.progress || 0}%` : '🕒 排队中'));
+        if (row.statusText !== nextText) {
+          row.statusText = nextText;
+          changed = true;
+        }
+        if (job.status === 'done' && job.outputPath && row.outputPath !== job.outputPath) {
+          row.outputPath = job.outputPath;
+          changed = true;
+        }
+      });
+      if (changed) {
+        saveState();
+        renderTable();
+      }
+    });
+
+    // Toolbar actions
+    $('swAddRowBtn')?.addEventListener('click', () => {
+      const r = createEmptyRow();
+      tableState.rows.push(r);
+      tableState.activeRowId = r.id;
+      saveState();
+      renderTable();
+    });
+
+    $('swCheckAllRows')?.addEventListener('change', (e) => {
+      const v = e.target.checked;
+      tableState.rows.forEach((r) => { r.checked = v; });
+      saveState();
+      renderTable();
+    });
+
+    $('swDefaultNameModeSelect')?.addEventListener('change', (e) => {
+      const mode = e.target.value || 'script20';
+      tableState.defaultNameMode = mode;
+      tableState.rows.forEach((r) => {
+        if (r.checked || r.nameMode !== 'custom') {
+          r.nameMode = mode;
+        }
+      });
+      saveState();
+      renderTable();
+      const labels = { script20: '文案前20字', media: '背景素材名称', audio: '人声配音名称', custom: '自己输入' };
+      toast(`📝 已切换默认输出名规则为「${labels[mode] || mode}」`);
+    });
+
+    $('swApplyRowToCheckedBtn')?.addEventListener('click', () => {
+      const src = tableState.rows.find((r) => r.id === tableState.activeRowId);
+      if (!src) return toast('⚠️ 请先点击选中一行作为模板行');
+      let count = 0;
+      tableState.rows.forEach((r) => {
+        if (!r.checked || r.id === src.id) return;
+        ['subtitle', 'particle', 'border', 'element'].forEach((p) => {
+          r[`${p}Code`] = src[`${p}Code`];
+          r[`${p}Url`] = src[`${p}Url`];
+          r[`${p}Tag`] = src[`${p}Tag`];
+        });
+        count++;
+      });
+      saveState();
+      renderTable();
+      toast(`✨ 已将当前行云端样式批量应用到 ${count} 个勾选行`);
+    });
+
+    $('swClearTableBtn')?.addEventListener('click', () => {
+      tableState.rows = [createEmptyRow()];
+      tableState.activeRowId = tableState.rows[0].id;
+      saveState();
+      renderTable();
+    });
+
+    $('swImportDateFolderBtn')?.addEventListener('click', async () => {
+      let rootDir = ($('studioAssetRootInput')?.value || '').trim();
+      if (!rootDir) {
+        const picked = await window.deskAPI?.selectFolder?.();
+        if (picked && picked.ok && picked.folderPath) {
+          rootDir = picked.folderPath;
+          if ($('studioAssetRootInput')) $('studioAssetRootInput').value = rootDir;
+        }
+      }
+      if (!rootDir) return;
+      const scan = await window.deskAPI?.cloudScanDateFolders?.({ rootDir });
+      if (!scan || !scan.ok || !scan.folders?.length) {
+        return toast('⚠️ 未在所选目录中扫描到视频/图片素材');
+      }
+      const targetFolder = scan.folders[0];
+      const imported = (targetFolder.items || []).map((it) => createEmptyRow({
+        videoPath: it.videoPath || '',
+        bgPath: it.bgPath || '',
+        audioPath: it.audioPath || '',
+        srtPath: it.srtPath || '',
+        scriptText: it.scriptText || '',
+        nameMode: tableState.defaultNameMode || 'script20'
+      }));
+      if (!imported.length) return toast(`⚠️ 最新目录「${targetFolder.name}」内没有素材`);
+      const hasContent = tableState.rows.some((r) => r.videoPath || r.bgPath || r.scriptText);
+      tableState.rows = hasContent ? [...tableState.rows, ...imported] : imported;
+      tableState.activeRowId = tableState.rows[0].id;
+      saveState();
+      renderTable();
+      toast(`📁 已从「${targetFolder.name}」自动导入 ${imported.length} 条任务行`);
+    });
+
+    // In-app Bulk Script Paste Modal (works natively in Electron without window.prompt)
+    const bulkModal = $('swBulkScriptModal');
+    const bulkTa = $('swBulkScriptTextarea');
+    const closeBulkModal = () => bulkModal?.classList.add('hidden');
+    $('swBulkScriptModalBtn')?.addEventListener('click', () => {
+      if (bulkTa) bulkTa.value = '';
+      bulkModal?.classList.remove('hidden');
+      setTimeout(() => bulkTa?.focus(), 40);
+    });
+    $('swBulkScriptCloseBtn')?.addEventListener('click', closeBulkModal);
+    $('swBulkScriptCancelBtn')?.addEventListener('click', closeBulkModal);
+    $('swBulkScriptConfirmBtn')?.addEventListener('click', () => {
+      const raw = (bulkTa?.value || '').trim();
+      if (!raw) return toast('⚠️ 请先粘贴至少一段文案');
+      const blocks = raw.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
+      if (!blocks.length) return;
+      const newRows = blocks.map((txt) => createEmptyRow({
+        scriptText: txt,
+        nameMode: tableState.defaultNameMode || 'script20'
+      }));
+      const hasContent = tableState.rows.some((r) => r.videoPath || r.bgPath || r.scriptText);
+      tableState.rows = hasContent ? [...tableState.rows, ...newRows] : newRows;
+      tableState.activeRowId = tableState.rows[0].id;
+      closeBulkModal();
+      saveState();
+      renderTable();
+      toast(`📋 已根据 ${newRows.length} 段文案自动创建任务行`);
+    });
+
+    $('swBatchRenderCheckedBtn')?.addEventListener('click', async () => {
+      const checked = tableState.rows.filter((r) => r.checked);
+      if (!checked.length) return toast('⚠️ 请先勾选要压制的任务行');
+      let okCnt = 0;
+      for (const r of checked) {
+        const idx = tableState.rows.findIndex((x) => x.id === r.id);
+        if (await enqueueSingleRow(r, idx)) okCnt++;
+      }
+      if (okCnt > 0) toast(`🚀 已将 ${okCnt} 行任务加入后台串行压制队列`);
+    });
+
+    $('swPickWmImgBtn')?.addEventListener('click', async () => {
+      const res = await window.deskAPI?.cloudPickWatermarkImage?.();
+      if (res && res.ok && res.filePath) {
+        if ($('swWmImgPathInput')) $('swWmImgPathInput').value = res.filePath;
+        if ($('swWmImgEnableChk')) $('swWmImgEnableChk').checked = true;
+        saveState();
+      }
+    });
+
+    ['swCloudSiteSelect', 'swWmCustomTr', 'swWmCustomBl', 'swWmImgEnableChk', 'swWmImgPathInput', 'swWmImgPosSelect', 'swBgVolInput', 'swBgmVolInput'].forEach((id) => {
+      $(id)?.addEventListener('change', saveState);
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(wireTableWorkbench, 1800));
+  } else {
+    setTimeout(wireTableWorkbench, 1800);
   }
 })();

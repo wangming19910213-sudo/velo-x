@@ -1,13 +1,14 @@
 {
   "name": "velo-x",
-  "version": "0.16.22",
+  "version": "0.16.33",
   "description": "Velo X 桌面端（Windows & macOS 自动打包）",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "dist:win": "electron-builder --win --x64 --publish never",
     "dist:mac": "electron-builder --mac --arm64 --publish never && electron-builder --mac --x64 --publish never",
-    "dist:mac:arm64": "electron-builder --mac --arm64 --publish never"
+    "dist:mac:arm64": "electron-builder --mac --arm64 --publish never",
+    "dist:mac:zip": "electron-builder --mac zip --arm64 --publish never"
   },
   "devDependencies": {
     "electron": "^33.2.0",
@@ -66,5 +67,8 @@
       "videokit-engine/**/*",
       "mcp/**/*"
     ]
+  },
+  "dependencies": {
+    "xlsx": "^0.18.5"
   }
 }

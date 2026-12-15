@@ -123,6 +123,76 @@ function openTab({ url, partition, title }) {
     }
   });
 
+  // 注入云端样式一键自动回填钩子（支持 reels-tl-cloud / tl-subtitle-cloud）
+  const CLOUD_BRIDGE_JS = `(() => {
+    if (window.__veloxCloudBridgeInstalled) return;
+    window.__veloxCloudBridgeInstalled = true;
+    const CODE_RE = /\\b(PLAN-[A-Z0-9]{4,12}|[SOEPMR]-\\d{1,5}|C-[A-Z0-9]{4,12})\\b/i;
+    function showToast(msg) {
+      let el = document.getElementById('__velox_pick_toast');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = '__velox_pick_toast';
+        el.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483647;background:linear-gradient(135deg,#4f46e5,#0ea5e9);color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,0.35);transition:opacity .25s;pointer-events:none;';
+        document.body.appendChild(el);
+      }
+      el.textContent = msg;
+      el.style.opacity = '1';
+      clearTimeout(el.__t);
+      el.__t = setTimeout(() => { el.style.opacity = '0'; }, 2400);
+    }
+    function emitCode(raw, source) {
+      const m = String(raw || '').match(CODE_RE);
+      if (!m) return;
+      const code = m[1].toUpperCase();
+      console.log('__VELOX_PICK__:' + JSON.stringify({ code, source, url: location.href }));
+      showToast('⚡ 已自动回填到 Velo X 智能压制工作台：' + code);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = function(text) {
+        try { emitCode(text, 'clipboard'); } catch (_) {}
+        return origWrite(text);
+      };
+    }
+    document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('button, a, [data-id], [data-code]') : null;
+      if (!btn) return;
+      const txt = (btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute('data-id') || '') + ' ' + (btn.getAttribute('data-code') || '');
+      if (/复制|回填|选用|使用/.test(txt) || btn.classList.contains('copy-btn')) {
+        emitCode(txt, 'click');
+      }
+    }, true);
+    if (!document.getElementById('__velox_bridge_badge')) {
+      const b = document.createElement('div');
+      b.id = '__velox_bridge_badge';
+      b.textContent = '🔗 已连接 Velo X 智能压制工作台 · 点任意「复制编号」即可自动回填';
+      b.style.cssText = 'position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:2147483646;background:rgba(15,23,42,0.88);color:#e0f2fe;border:1px solid rgba(56,189,248,0.45);padding:6px 14px;border-radius:999px;font-size:12px;backdrop-filter:blur(6px);pointer-events:none;';
+      document.body.appendChild(b);
+    }
+  })();`;
+
+  wv.addEventListener('dom-ready', () => {
+    const cur = wv.getURL() || tabObj.url || '';
+    if (/workers\.dev|subtitle-cloud|reels-tl-cloud|mmreels-studio/i.test(cur)) {
+      wv.executeJavaScript(CLOUD_BRIDGE_JS).catch(() => {});
+    }
+  });
+
+  wv.addEventListener('console-message', (e) => {
+    const msg = String(e.message || '');
+    if (msg.startsWith('__VELOX_PICK__:')) {
+      try {
+        const data = JSON.parse(msg.slice('__VELOX_PICK__:'.length));
+        if (data && data.code && window.viewerAPI?.pickCloudStyle) {
+          let origin = '';
+          try { origin = new URL(data.url || wv.getURL() || tabObj.url || '').origin; } catch (_) {}
+          window.viewerAPI.pickCloudStyle({ ...data, baseUrl: origin });
+        }
+      } catch (_) {}
+    }
+  });
+
   stage.appendChild(wv);
   tabs.push(tabObj);
   activateTab(id);
