@@ -1,0 +1,1273 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Velo X Route-A Transparent Subtitle Renderer</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1080px;
+      height: 1920px;
+      overflow: hidden;
+      background: transparent;
+    }
+    #c {
+      display: block;
+      width: 1080px;
+      height: 1920px;
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c" width="1080" height="1920"></canvas>
+  <script>
+    (function () {
+      const canvas = document.getElementById('c');
+      const ctx = canvas.getContext('2d', { alpha: true });
+
+      function clamp(v, lo, hi) {
+        return Math.max(lo, Math.min(hi, v));
+      }
+
+      function easeOutCubic(t) {
+        const u = 1 - clamp(t, 0, 1);
+        return 1 - u * u * u;
+      }
+
+      function easeOutBack(t) {
+        const x = clamp(t, 0, 1);
+        const c1 = 1.70158;
+        const c3 = c1 + 1;
+        return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+      }
+
+      function hexToRgb(hex) {
+        let s = String(hex || '#FFFFFF').trim();
+        const m = s.match(/#([0-9a-fA-F]{3,6})/);
+        if (!m) return { r: 255, g: 255, b: 255 };
+        let h = m[1];
+        if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+        return {
+          r: parseInt(h.slice(0, 2), 16) || 0,
+          g: parseInt(h.slice(2, 4), 16) || 0,
+          b: parseInt(h.slice(4, 6), 16) || 0
+        };
+      }
+
+      function rgbaStr(hex, alpha01) {
+        const { r, g, b } = hexToRgb(hex);
+        return `rgba(${r},${g},${b},${clamp(alpha01, 0, 1).toFixed(3)})`;
+      }
+
+      function extractHexStops(val) {
+        if (!val) return [];
+        if (Array.isArray(val)) {
+          return val.flatMap((v) => extractHexStops(v));
+        }
+        const s = String(val);
+        const out = [];
+        const re = /#[0-9a-fA-F]{3,8}\b/g;
+        let m;
+        while ((m = re.exec(s)) !== null) {
+          let h = m[0];
+          if (h.length === 4) h = '#' + h[1] + h[1] + h[2] + h[2] + h[3] + h[3];
+          out.push(h.slice(0, 7).toUpperCase());
+        }
+        const rgbRe = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/gi;
+        while ((m = rgbRe.exec(s)) !== null) {
+          const toH = (n) => clamp(parseInt(n, 10) || 0, 0, 255).toString(16).padStart(2, '0').toUpperCase();
+          out.push(`#${toH(m[1])}${toH(m[2])}${toH(m[3])}`);
+        }
+        return out;
+      }
+
+      function drawRoundedRectPath(ctx2, x, y, w, h, r) {
+        const rad = Math.max(0, Math.min(r, w / 2, h / 2));
+        ctx2.beginPath();
+        ctx2.moveTo(x + rad, y);
+        ctx2.arcTo(x + w, y, x + w, y + h, rad);
+        ctx2.arcTo(x + w, y + h, x, y + h, rad);
+        ctx2.arcTo(x, y + h, x, y, rad);
+        ctx2.arcTo(x, y, x + w, y, rad);
+        ctx2.closePath();
+      }
+
+      function drawSparkleStar(ctx2, cx, cy, size, alpha, colorHex) {
+        if (alpha <= 0.02 || size <= 1) return;
+        ctx2.save();
+        ctx2.translate(cx, cy);
+        ctx2.globalAlpha = clamp(alpha, 0, 1);
+
+        // Soft radial halo
+        const grad = ctx2.createRadialGradient(0, 0, 0, 0, 0, size * 1.45);
+        grad.addColorStop(0, '#FFFFFF');
+        grad.addColorStop(0.35, rgbaStr(colorHex || '#FFE8A3', 0.85));
+        grad.addColorStop(1, rgbaStr(colorHex || '#FFE8A3', 0));
+        ctx2.fillStyle = grad;
+        ctx2.beginPath();
+        ctx2.arc(0, 0, size * 1.45, 0, Math.PI * 2);
+        ctx2.fill();
+
+        // Crisp 4-point star flare
+        ctx2.fillStyle = '#FFFFFF';
+        ctx2.beginPath();
+        const inner = size * 0.16;
+        for (let i = 0; i < 8; i++) {
+          const ang = (i * Math.PI) / 4;
+          const rr = i % 2 === 0 ? size : inner;
+          const px = Math.cos(ang) * rr;
+          const py = Math.sin(ang) * rr;
+          if (i === 0) ctx2.moveTo(px, py);
+          else ctx2.lineTo(px, py);
+        }
+        ctx2.closePath();
+        ctx2.fill();
+        ctx2.restore();
+      }
+
+      function buildCanvasRecipe(subtitle, rawItem, slotType) {
+        const sub = subtitle || {};
+        const item = rawItem || {};
+        const styleObj = (item.style && typeof item.style === 'object') ? item.style : {};
+        const raw = (styleObj.raw_style_params && typeof styleObj.raw_style_params === 'object')
+          ? styleObj.raw_style_params
+          : ((item.raw_style_params && typeof item.raw_style_params === 'object') ? item.raw_style_params : {});
+        const boxObj = (styleObj.box && typeof styleObj.box === 'object')
+          ? styleObj.box
+          : ((styleObj.background && typeof styleObj.background === 'object') ? styleObj.background : {});
+        const effects = (styleObj.effects && typeof styleObj.effects === 'object') ? styleObj.effects : {};
+        const borderObj = (styleObj.border && typeof styleObj.border === 'object') ? styleObj.border : {};
+        const metaText = [item.id, item.name, item.title, item.category, styleObj.template, styleObj.theme, raw.box_style, raw.anim_in_type]
+          .filter(Boolean).join(' ');
+
+        const fontFamily = sub.font_family || 'Montserrat';
+        const fontSize = Math.max(36, Math.min(126, Number(sub.fontsize) || 72));
+        const fontWeight = Math.max(100, Math.min(900, parseInt(sub.font_weight || (sub.bold !== false ? 800 : 400), 10) || 800));
+        const italic = Boolean(sub.italic);
+        const letterSpacing = Number(sub.letter_spacing) || 0;
+
+        // Text colors & gradient
+        const textColor = sub.color_text || '#FFFFFF';
+        const highColor = sub.color_high || '#FFE066';
+        const textGradStops = extractHexStops(
+          sub.text_gradient_colors || raw.text_gradient_colors || styleObj.text_gradient || ''
+        );
+        const textGradEnabled = Boolean(sub.text_gradient_enabled || raw.text_gradient_enabled || textGradStops.length >= 2);
+
+        const outlineColor = sub.color_outline || '#000000';
+        const borderWidth = sub.use_stroke !== false ? Math.max(0, Number(sub.border_width ?? 4)) : 0;
+        const shadowBlur = Math.max(0, Number(sub.shadow_blur ?? 6));
+        const shadowColor = sub.color_shadow || '#000000';
+        const shadowAlpha = clamp((Number(sub.opacity_shadow ?? 190)) / 255, 0, 1);
+        const shadowOffX = Number(sub.shadow_offset_x ?? 0) || 0;
+        const shadowOffY = Number(sub.shadow_offset_y ?? 3) || 3;
+
+        // Multi-layer stroke expand
+        const seEnabled = Boolean(sub.stroke_expand_enabled || raw.stroke_expand_enabled);
+        const seColors = extractHexStops(sub.stroke_expand_colors || raw.stroke_expand_colors || '');
+        const seLayers = Math.max(1, Math.min(6, parseInt(raw.stroke_expand_layers || sub.stroke_expand_layers || seColors.length || 3, 10)));
+        const seStep = Math.max(2, Number(raw.stroke_expand_step || sub.stroke_expand_step || 5));
+
+        // Box / Pill / Card background (deep extraction + semantic palette fallback for DN* templates)
+        let bgStops = extractHexStops(
+          sub.bg_gradient_colors ||
+          raw.bg_gradient_colors ||
+          raw.box_gradient ||
+          boxObj.gradient ||
+          boxObj.colors ||
+          styleObj.bg_gradient_colors ||
+          ''
+        );
+        const singleBg = extractHexStops(
+          sub.color_bg || raw.color_bg || raw.box_color || raw.bg_color || raw.card_color || boxObj.color || boxObj.bg_color || ''
+        );
+        if (bgStops.length === 0 && singleBg.length > 0) {
+          bgStops = singleBg;
+        }
+
+        // Semantic palette match for DN-series / named cloud templates when JSON only carries template name
+        const namedPalettes = [
+          { re: /绯红|暗红|酒红|深红|红金|crimson|burgundy|ruby|maroon/i, stops: ['#5A0712', '#9E1324', '#6A0916'], rim: '#FFD6A5', text: '#FFF8EC', accent: '#FFE066', sparkle: true },
+          { re: /宝蓝|深蓝|海蓝|蓝金|午夜蓝|royal|navy|sapphire/i, stops: ['#0A1F4A', '#174699', '#0B2457'], rim: '#BAE6FD', text: '#FFFFFF', accent: '#7DD3FC', sparkle: true },
+          { re: /翡翠|墨绿|森绿|祖母绿|emerald|forest/i, stops: ['#063B2C', '#0F7657', '#064030'], rim: '#A7F3D0', text: '#FFFFFF', accent: '#FDE68A', sparkle: true },
+          { re: /紫罗兰|深紫|紫金|梦幻紫|violet|purple|amethyst/i, stops: ['#2D104D', '#6B21A8', '#3B1261'], rim: '#E9D5FF', text: '#FFFFFF', accent: '#FDE047', sparkle: true },
+          { re: /鎏金|琥珀|金框|圣金|焦糖|amber|gold/i, stops: ['#5C3404', '#B4690E', '#6B3E07'], rim: '#FEF08A', text: '#FFFDF5', accent: '#FDE047', sparkle: true },
+          { re: /玫瑰|粉金|樱花|桃粉|rose|pink/i, stops: ['#6B1136', '#BE185D', '#7C153F'], rim: '#FBCFE8', text: '#FFFFFF', accent: '#FDE68A', sparkle: true },
+          { re: /黑金|曜黑|玄黑|暗黑|obsidian|dark/i, stops: ['#111827', '#27272A', '#09090B'], rim: '#FDE68A', text: '#FFFFFF', accent: '#FBBF24', sparkle: true }
+        ];
+        const matchedPalette = namedPalettes.find((p) => p.re.test(metaText));
+
+        let useBox = Boolean(
+          sub.use_box ||
+          raw.use_box ||
+          raw.box_enabled ||
+          raw.bg_enabled ||
+          raw.bg_gradient_enabled ||
+          raw.card_enabled ||
+          boxObj.enabled ||
+          bgStops.length >= 2 ||
+          /开幕|钟摆|卡片|底框|条框|渐变框|丝带|灯牌|横幅|胶囊|DN\d+/i.test(metaText)
+        );
+
+        let effectiveTextColor = textColor;
+        let effectiveHighColor = highColor;
+        if (useBox && bgStops.length === 0 && matchedPalette) {
+          bgStops = matchedPalette.stops;
+          if (!raw.color_text && !styleObj.colors?.text) {
+            effectiveTextColor = matchedPalette.text;
+          }
+          if (!raw.color_high && !styleObj.colors?.highlight) {
+            effectiveHighColor = matchedPalette.accent;
+          }
+        }
+        if (useBox && bgStops.length === 1) {
+          // Turn single flat bg color into subtle rich 3-stop gradient for depth
+          const { r, g, b } = hexToRgb(bgStops[0]);
+          const shift = (delta) => {
+            const c = (n) => clamp(Math.round(n + delta), 0, 255).toString(16).padStart(2, '0').toUpperCase();
+            return `#${c(r)}${c(g)}${c(b)}`;
+          };
+          bgStops = [shift(-18), shift(16), shift(-14)];
+        }
+
+        const boxOpacity = clamp((Number(sub.opacity_bg ?? raw.opacity_bg ?? boxObj.opacity ?? 232)) / 255, 0.15, 1);
+        const boxRadius = Math.max(0, Math.min(48, Number(raw.box_radius ?? raw.bg_radius ?? boxObj.radius ?? 16)));
+        const boxPadX = Math.max(14, Math.min(90, Number(raw.box_padding_x ?? boxObj.padding_x ?? 36)));
+        const boxPadY = Math.max(8, Math.min(48, Number(raw.box_padding_y ?? boxObj.padding_y ?? 16)));
+        const boxBorderColor = extractHexStops(
+          raw.card_border_color || raw.dynamic_box_stroke || raw.box_border_color || borderObj.color || ''
+        )[0] || (matchedPalette ? matchedPalette.rim : '#FDE68A');
+        const boxBorderWidth = Number(raw.card_border_width ?? raw.dynamic_box_stroke_width ?? borderObj.width ?? (useBox ? 2.2 : 0));
+
+        // Sparkles / Top glossy rim
+        const enableSparkles = Boolean(
+          raw.decor_glow_stars ||
+          raw.ambient_glow_enabled ||
+          raw.box_sparkle ||
+          effects.sparkles ||
+          effects.stars ||
+          effects.glow_stars ||
+          (useBox && /钟摆|开幕|星|闪|光|绯红|DN\d+/i.test(metaText))
+        );
+        const enableTopRim = Boolean(useBox && (enableSparkles || /玻璃|金属|亮边|开幕|钟摆|DN\d+/i.test(metaText)));
+
+        // Animation resolution
+        let animIn = String(sub.anim_in_type || raw.anim_in_type || 'fade').toLowerCase();
+        if (/钟摆|上下分入|开幕|pendulum|swing|split/i.test(metaText)) {
+          animIn = 'pendulum_split';
+        }
+        const animOut = String(sub.anim_out_type || raw.anim_out_type || 'fade').toLowerCase();
+        const animInDur = Math.max(0.12, Math.min(1.2, Number(sub.anim_in_duration ?? raw.anim_in_duration ?? 0.42)));
+        const animOutDur = Math.max(0.1, Math.min(0.8, Number(sub.anim_out_duration ?? raw.anim_out_duration ?? 0.22)));
+
+        // Active-word highlight & dynamic pill
+        const dynamicBox = Boolean(raw.dynamic_box || sub.dynamic_box);
+        const highBgColor = extractHexStops(raw.color_high_bg || sub.color_high_bg || '')[0] || '#E11D48';
+        const karaokeHighlight = Boolean(sub.karaoke_highlight || dynamicBox);
+
+        // Position
+        const rawPosX = Number(sub.pos_x ?? 0.5);
+        const rawPosY = Number(sub.pos_y ?? (useBox ? 0.52 : 0.72));
+        const posX = rawPosX <= 1 ? rawPosX * 1080 : rawPosX;
+        const posY = rawPosY <= 1 ? rawPosY * 1920 : rawPosY;
+        const wrapWidth = Math.max(420, Math.min(980, Math.round(1080 * ((Number(sub.wrap_width_percent) || 84) / 100))));
+
+        const isScroll = slotType === 'scroll' || Boolean(raw.scrolling_mode || /滚动|卷轴|scroll/i.test(metaText));
+
+        return {
+          fontFamily,
+          fontSize,
+          fontWeight,
+          italic,
+          letterSpacing,
+          textColor: effectiveTextColor,
+          highColor: effectiveHighColor,
+          textGradEnabled,
+          textGradStops: textGradStops.length >= 2 ? textGradStops : [effectiveTextColor, effectiveHighColor],
+          outlineColor,
+          borderWidth,
+          shadowBlur,
+          shadowColor,
+          shadowAlpha,
+          shadowOffX,
+          shadowOffY,
+          seEnabled,
+          seColors,
+          seLayers,
+          seStep,
+          useBox,
+          bgStops,
+          boxOpacity,
+          boxRadius,
+          boxPadX,
+          boxPadY,
+          boxBorderColor,
+          boxBorderWidth,
+          enableSparkles,
+          enableTopRim,
+          animIn,
+          animOut,
+          animInDur,
+          animOutDur,
+          dynamicBox,
+          highBgColor,
+          karaokeHighlight,
+          posX,
+          posY,
+          wrapWidth,
+          isScroll,
+          perLineBox: useBox && !raw.box_connected
+        };
+      }
+
+      function setCanvasFont(ctx2, recipe) {
+        const stylePart = recipe.italic ? 'italic ' : '';
+        ctx2.font = `${stylePart}${recipe.fontWeight} ${recipe.fontSize}px "${recipe.fontFamily}", "Montserrat", "Fira Sans", "Roboto", "Noto Sans", sans-serif`;
+        ctx2.textBaseline = 'middle';
+        ctx2.textAlign = 'center';
+        ctx2.lineJoin = 'round';
+        ctx2.lineCap = 'round';
+      }
+
+      function measureWithSpacing(ctx2, text, spacing) {
+        const base = ctx2.measureText(text).width;
+        if (!spacing || text.length <= 1) return base;
+        return base + (Array.from(text).length - 1) * spacing;
+      }
+
+      function wrapSegmentToLines(ctx2, text, maxW, spacing) {
+        const rawLines = String(text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const out = [];
+        for (const rl of rawLines) {
+          if (measureWithSpacing(ctx2, rl, spacing) <= maxW) {
+            out.push(rl);
+            continue;
+          }
+          const hasSpaces = /\s/.test(rl);
+          if (hasSpaces) {
+            const words = rl.split(/\s+/);
+            let cur = '';
+            for (const w of words) {
+              const cand = cur ? `${cur} ${w}` : w;
+              if (cur && measureWithSpacing(ctx2, cand, spacing) > maxW) {
+                out.push(cur);
+                cur = w;
+              } else {
+                cur = cand;
+              }
+            }
+            if (cur) out.push(cur);
+          } else {
+            const chars = Array.from(rl);
+            let cur = '';
+            for (const ch of chars) {
+              const cand = cur + ch;
+              if (cur && measureWithSpacing(ctx2, cand, spacing) > maxW) {
+                out.push(cur);
+                cur = ch;
+              } else {
+                cur = cand;
+              }
+            }
+            if (cur) out.push(cur);
+          }
+        }
+        return out.length > 0 ? out : [String(text || '').trim()];
+      }
+
+      function drawSpacedText(ctx2, text, cx, cy, spacing, mode) {
+        if (!spacing || Math.abs(spacing) < 0.2) {
+          if (mode === 'stroke') ctx2.strokeText(text, cx, cy);
+          else ctx2.fillText(text, cx, cy);
+          return;
+        }
+        const chars = Array.from(text);
+        const totalW = measureWithSpacing(ctx2, text, spacing);
+        let x = cx - totalW / 2;
+        ctx2.save();
+        ctx2.textAlign = 'left';
+        for (const ch of chars) {
+          const cw = ctx2.measureText(ch).width;
+          if (mode === 'stroke') ctx2.strokeText(ch, x, cy);
+          else ctx2.fillText(ch, x, cy);
+          x += cw + spacing;
+        }
+        ctx2.restore();
+      }
+
+      function drawStyledBox(ctx2, x, y, w, h, recipe, tSec, lineIdx) {
+        ctx2.save();
+        // Outer soft shadow & glow
+        ctx2.shadowColor = rgbaStr(recipe.bgStops[1] || recipe.bgStops[0] || '#000000', 0.55);
+        ctx2.shadowBlur = 22;
+        ctx2.shadowOffsetX = 0;
+        ctx2.shadowOffsetY = 8;
+
+        drawRoundedRectPath(ctx2, x, y, w, h, recipe.boxRadius);
+        const grad = ctx2.createLinearGradient(x, y, x + w, y + h);
+        const stops = recipe.bgStops.length >= 2 ? recipe.bgStops : ['#5A0712', '#9E1324', '#5A0712'];
+        stops.forEach((col, i) => {
+          const pos = stops.length === 1 ? 0 : i / (stops.length - 1);
+          grad.addColorStop(pos, rgbaStr(col, recipe.boxOpacity));
+        });
+        ctx2.fillStyle = grad;
+        ctx2.fill();
+
+        // Clear shadow before inner details
+        ctx2.shadowColor = 'transparent';
+        ctx2.shadowBlur = 0;
+
+        // Subtle inner top glossy sheen (like DN03-1 frosted metallic top edge)
+        if (recipe.enableTopRim) {
+          ctx2.save();
+          drawRoundedRectPath(ctx2, x, y, w, h, recipe.boxRadius);
+          ctx2.clip();
+          const sheen = ctx2.createLinearGradient(x, y, x, y + h * 0.45);
+          sheen.addColorStop(0, 'rgba(255,255,255,0.28)');
+          sheen.addColorStop(0.25, 'rgba(255,255,255,0.08)');
+          sheen.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx2.fillStyle = sheen;
+          ctx2.fillRect(x, y, w, h * 0.45);
+
+          // Crisp bright frosted top strip
+          const topBar = ctx2.createLinearGradient(x, y, x + w, y);
+          topBar.addColorStop(0, 'rgba(255,255,255,0.18)');
+          topBar.addColorStop(0.2, 'rgba(255,255,255,0.85)');
+          topBar.addColorStop(0.5, 'rgba(255,244,214,0.95)');
+          topBar.addColorStop(0.8, 'rgba(255,255,255,0.85)');
+          topBar.addColorStop(1, 'rgba(255,255,255,0.18)');
+          ctx2.fillStyle = topBar;
+          ctx2.fillRect(x + recipe.boxRadius * 0.4, y, w - recipe.boxRadius * 0.8, 3.2);
+          ctx2.restore();
+        }
+
+        // Crisp subtle border around pill
+        if (recipe.boxBorderWidth > 0) {
+          drawRoundedRectPath(ctx2, x, y, w, h, recipe.boxRadius);
+          ctx2.lineWidth = recipe.boxBorderWidth;
+          ctx2.strokeStyle = rgbaStr(recipe.boxBorderColor, 0.72);
+          ctx2.stroke();
+        }
+
+        // Animated 4-point twinkling star glints along pill edges
+        if (recipe.enableSparkles) {
+          const phase = tSec * 4.2 + lineIdx * 1.9;
+          const p1 = 0.55 + 0.45 * Math.sin(phase);
+          const p2 = 0.55 + 0.45 * Math.sin(phase + 2.1);
+          const p3 = 0.45 + 0.45 * Math.sin(phase + 4.0);
+          drawSparkleStar(ctx2, x + 6, y + h * 0.52, 16 * (0.8 + 0.25 * p1), p1, '#FFE8A3');
+          drawSparkleStar(ctx2, x + w - 6, y + h * 0.46, 15 * (0.8 + 0.25 * p2), p2, '#FFE8A3');
+          drawSparkleStar(ctx2, x + w * 0.72, y + 3, 13 * (0.75 + 0.25 * p3), p3 * 0.9, '#FFF3C4');
+        }
+        ctx2.restore();
+      }
+
+      function drawTextLayer(ctx2, text, cx, cy, lineW, recipe, activeWordIdx, lineWords, isSecondLineGold) {
+        ctx2.save();
+
+        // Multi-layer stroke expand (if enabled)
+        if (recipe.seEnabled && recipe.seColors.length > 0) {
+          for (let li = recipe.seLayers - 1; li >= 0; li--) {
+            const col = recipe.seColors[Math.min(li, recipe.seColors.length - 1)] || '#000000';
+            ctx2.strokeStyle = col;
+            ctx2.lineWidth = (recipe.borderWidth || 2) + recipe.seStep * (li + 1) * 2;
+            drawSpacedText(ctx2, text, cx, cy, recipe.letterSpacing, 'stroke');
+          }
+        }
+
+        // Main stroke outline
+        if (recipe.borderWidth > 0) {
+          ctx2.strokeStyle = recipe.outlineColor;
+          ctx2.lineWidth = recipe.borderWidth * 2;
+          drawSpacedText(ctx2, text, cx, cy, recipe.letterSpacing, 'stroke');
+        }
+
+        // Soft drop shadow / glow
+        if (recipe.shadowBlur > 0) {
+          ctx2.shadowColor = rgbaStr(recipe.shadowColor, recipe.shadowAlpha);
+          ctx2.shadowBlur = recipe.shadowBlur * 2.2;
+          ctx2.shadowOffsetX = recipe.shadowOffX;
+          ctx2.shadowOffsetY = recipe.shadowOffY;
+        }
+
+        // Word-by-word highlight mode
+        if (recipe.karaokeHighlight && Array.isArray(lineWords) && lineWords.length > 0 && activeWordIdx >= 0) {
+          const spaceW = ctx2.measureText(' ').width + recipe.letterSpacing;
+          const widths = lineWords.map((w) => measureWithSpacing(ctx2, w.text, recipe.letterSpacing));
+          const totalW = widths.reduce((a, b) => a + b, 0) + spaceW * Math.max(0, lineWords.length - 1);
+          let curX = cx - totalW / 2;
+          for (let wi = 0; wi < lineWords.length; wi++) {
+            const wObj = lineWords[wi];
+            const ww = widths[wi];
+            const wCx = curX + ww / 2;
+            const isAct = wObj.globalIdx === activeWordIdx;
+
+            if (isAct && recipe.dynamicBox) {
+              ctx2.save();
+              ctx2.shadowColor = 'transparent';
+              ctx2.shadowBlur = 0;
+              drawRoundedRectPath(ctx2, curX - 10, cy - recipe.fontSize * 0.56, ww + 20, recipe.fontSize * 1.12, 12);
+              ctx2.fillStyle = recipe.highBgColor;
+              ctx2.fill();
+              ctx2.restore();
+            }
+
+            ctx2.save();
+            if (isAct && (recipe.animIn === 'word_pop_random' || recipe.animIn === 'word_pop_random_pulse')) {
+              ctx2.translate(wCx, cy);
+              ctx2.scale(1.12, 1.12);
+              ctx2.translate(-wCx, -cy);
+            }
+            ctx2.fillStyle = isAct ? recipe.highColor : (isSecondLineGold ? recipe.highColor : recipe.textColor);
+            drawSpacedText(ctx2, wObj.text, wCx, cy, recipe.letterSpacing, 'fill');
+            ctx2.restore();
+
+            curX += ww + spaceW;
+          }
+        } else {
+          if (recipe.textGradEnabled && recipe.textGradStops.length >= 2) {
+            const tg = ctx2.createLinearGradient(cx, cy - recipe.fontSize * 0.55, cx, cy + recipe.fontSize * 0.55);
+            recipe.textGradStops.forEach((c, idx) => {
+              tg.addColorStop(idx / (recipe.textGradStops.length - 1), c);
+            });
+            ctx2.fillStyle = tg;
+          } else {
+            ctx2.fillStyle = isSecondLineGold ? recipe.highColor : recipe.textColor;
+          }
+          drawSpacedText(ctx2, text, cx, cy, recipe.letterSpacing, 'fill');
+        }
+
+        ctx2.restore();
+      }
+
+      function renderScrollFrame(ctx2, segments, recipe, tSec, totalDur) {
+        const allLines = [];
+        setCanvasFont(ctx2, recipe);
+        for (const seg of segments) {
+          const wrapped = wrapSegmentToLines(ctx2, seg.text, recipe.wrapWidth - 40, recipe.letterSpacing);
+          allLines.push(...wrapped);
+        }
+        if (allLines.length === 0) return false;
+
+        const lineH = Math.round(recipe.fontSize * 1.48);
+        const cardW = recipe.wrapWidth + 40;
+        const cardH = Math.min(1200, Math.max(520, 960));
+        const cardX = (1080 - cardW) / 2;
+        const cardY = clamp(recipe.posY - cardH / 2, 160, 1920 - cardH - 180);
+
+        if (recipe.useBox) {
+          drawStyledBox(ctx2, cardX, cardY, cardW, cardH, recipe, tSec, 0);
+        }
+
+        ctx2.save();
+        drawRoundedRectPath(ctx2, cardX + 12, cardY + 18, cardW - 24, cardH - 36, Math.max(8, recipe.boxRadius - 4));
+        ctx2.clip();
+
+        const totalContentH = allLines.length * lineH;
+        const progress = totalDur > 0 ? clamp(tSec / totalDur, 0, 1) : 0;
+        const startY = cardY + cardH * 0.72;
+        const endY = cardY + cardH * 0.28 - totalContentH;
+        const baseY = startY + (endY - startY) * progress;
+
+        for (let i = 0; i < allLines.length; i++) {
+          const ly = baseY + i * lineH;
+          if (ly < cardY - lineH || ly > cardY + cardH + lineH) continue;
+          const edgeDist = Math.min(ly - cardY, (cardY + cardH) - ly);
+          const edgeAlpha = clamp(edgeDist / 90, 0, 1);
+          ctx2.save();
+          ctx2.globalAlpha = edgeAlpha;
+          const lw = measureWithSpacing(ctx2, allLines[i], recipe.letterSpacing);
+          drawTextLayer(ctx2, allLines[i], 540, ly, lw, recipe, -1, null, false);
+          ctx2.restore();
+        }
+        ctx2.restore();
+        return true;
+      }
+
+      function renderSubtitleFrame(ctx2, seg, recipe, tSec) {
+        if (!seg) return false;
+        setCanvasFont(ctx2, recipe);
+        const lines = wrapSegmentToLines(ctx2, seg.text, recipe.wrapWidth, recipe.letterSpacing);
+        if (lines.length === 0) return false;
+
+        const segElapsed = Math.max(0, tSec - seg.start);
+        const segRemain = Math.max(0, seg.end - tSec);
+        const segDur = Math.max(0.1, seg.end - seg.start);
+        const inProg = clamp(segElapsed / recipe.animInDur, 0, 1);
+        const outProg = segRemain < recipe.animOutDur ? clamp(segRemain / recipe.animOutDur, 0, 1) : 1;
+
+        // Word-level active index mapping
+        let activeWordIdx = -1;
+        const wordsAll = String(seg.text || '').trim().split(/\s+/).filter(Boolean);
+        if (recipe.karaokeHighlight && wordsAll.length > 0) {
+          if (Array.isArray(seg.words) && seg.words.length > 0) {
+            activeWordIdx = seg.words.findIndex((w) => tSec >= w.start && tSec <= w.end);
+            if (activeWordIdx < 0) {
+              activeWordIdx = Math.min(seg.words.length - 1, Math.floor((segElapsed / segDur) * seg.words.length));
+            }
+          } else {
+            activeWordIdx = Math.min(wordsAll.length - 1, Math.floor((segElapsed / segDur) * wordsAll.length));
+          }
+        }
+
+        // Precompute word tokens per wrapped line
+        let gWordCursor = 0;
+        const lineWordLists = lines.map((ln) => {
+          const toks = ln.split(/\s+/).filter(Boolean);
+          return toks.map((tk) => ({ text: tk, globalIdx: gWordCursor++ }));
+        });
+
+        const lineWidths = lines.map((ln) => measureWithSpacing(ctx2, ln, recipe.letterSpacing));
+        const boxHeight = Math.round(recipe.fontSize * 1.18 + recipe.boxPadY * 2);
+        const lineGap = recipe.useBox ? Math.round(recipe.fontSize * 0.32) : Math.round(recipe.fontSize * 0.26);
+        const stepH = recipe.useBox ? (boxHeight + lineGap) : (recipe.fontSize + lineGap);
+        const totalBlockH = stepH * lines.length - lineGap;
+        const topStartY = recipe.posY - totalBlockH / 2 + (recipe.useBox ? boxHeight / 2 : recipe.fontSize / 2);
+
+        // Connected single box behind all lines (when box_connected is true)
+        if (recipe.useBox && !recipe.perLineBox) {
+          const maxW = Math.max(...lineWidths, 120);
+          const bx = recipe.posX - maxW / 2 - recipe.boxPadX;
+          const by = recipe.posY - totalBlockH / 2 - recipe.boxPadY;
+          const bw = maxW + recipe.boxPadX * 2;
+          const bh = totalBlockH + recipe.boxPadY * 2;
+          ctx2.save();
+          ctx2.globalAlpha = easeOutCubic(inProg) * easeOutCubic(outProg);
+          drawStyledBox(ctx2, bx, by, bw, bh, recipe, tSec, 0);
+          ctx2.restore();
+        }
+
+        for (let i = 0; i < lines.length; i++) {
+          const ln = lines[i];
+          const lw = lineWidths[i];
+          const cy = topStartY + i * stepH;
+          const cx = recipe.posX;
+
+          // Compute per-line kinetic transform
+          let dx = 0;
+          let dy = 0;
+          let scX = 1;
+          let scY = 1;
+          let rotRad = 0;
+          let alpha = easeOutCubic(inProg) * easeOutCubic(outProg);
+
+          if (recipe.animIn === 'pendulum_split') {
+            const p = easeOutBack(inProg);
+            const dir = i % 2 === 0 ? -1 : 1; // Line 1 from top, Line 2 from bottom (上下分入)
+            dy = dir * (1 - p) * 78;
+            // Damped pendulum swing on entry + micro breathing
+            const swingDecay = Math.exp(-segElapsed * 4.5);
+            const swingDeg = dir * 5.2 * Math.sin(segElapsed * 13) * swingDecay * (inProg < 1 ? 1 : 0.45);
+            rotRad = (swingDeg * Math.PI) / 180;
+            scX = 0.88 + 0.12 * clamp(p, 0, 1.06);
+            scY = scX;
+          } else if (recipe.animIn === 'pop') {
+            const p = easeOutBack(inProg);
+            scX = 0.25 + 0.75 * p;
+            scY = scX;
+          } else if (recipe.animIn === 'slide_up') {
+            dy = (1 - easeOutCubic(inProg)) * 68;
+          } else if (recipe.animIn === 'slide_down') {
+            dy = -(1 - easeOutCubic(inProg)) * 68;
+          } else if (recipe.animIn === 'slide_left') {
+            dx = (1 - easeOutCubic(inProg)) * 86;
+          } else if (recipe.animIn === 'slide_right') {
+            dx = -(1 - easeOutCubic(inProg)) * 86;
+          }
+
+          ctx2.save();
+          ctx2.globalAlpha = clamp(alpha, 0, 1);
+          ctx2.translate(cx + dx, cy + dy);
+          if (rotRad) ctx2.rotate(rotRad);
+          if (scX !== 1 || scY !== 1) ctx2.scale(scX, scY);
+          ctx2.translate(-cx, -cy);
+
+          if (recipe.useBox && recipe.perLineBox) {
+            const bw = Math.min(1010, lw + recipe.boxPadX * 2);
+            const bh = boxHeight;
+            drawStyledBox(ctx2, cx - bw / 2, cy - bh / 2, bw, bh, recipe, tSec, i);
+          }
+
+          // Like S-1105 preview: line 1 crisp warm white, line 2 warm gold accent when multi-line boxed without karaoke
+          const isSecondLineGold = Boolean(recipe.useBox && lines.length >= 2 && i >= 1 && !recipe.karaokeHighlight && recipe.highColor);
+          drawTextLayer(ctx2, ln, cx, cy, lw, recipe, activeWordIdx, lineWordLists[i], isSecondLineGold);
+          ctx2.restore();
+        }
+        return true;
+      }
+
+      async function canvasToPngUint8() {
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        const ab = await blob.arrayBuffer();
+        return new Uint8Array(ab);
+      }
+
+      const loadedFontFamilies = new Set();
+      let primaryCyrillicFontDataUrl = '';
+
+      async function loadFonts(fontPayloadList) {
+        if (!Array.isArray(fontPayloadList)) return;
+        for (const f of fontPayloadList) {
+          if (!f || !f.family || !f.dataUrl) continue;
+          if (!primaryCyrillicFontDataUrl) primaryCyrillicFontDataUrl = f.dataUrl;
+          try {
+            const ff = new FontFace(f.family, `url(${f.dataUrl})`, {
+              weight: f.weight || '100 900',
+              style: f.style || 'normal'
+            });
+            await ff.load();
+            document.fonts.add(ff);
+            loadedFontFamilies.add(String(f.family).toLowerCase());
+          } catch (_) {}
+        }
+        try { await document.fonts.ready; } catch (_) {}
+      }
+
+      function enrichSegmentsWithWords(segments) {
+        return (Array.isArray(segments) ? segments : []).map((seg) => {
+          const text = String(seg.edited_text || seg.text || '').trim();
+          const start = Number(seg.start) || 0;
+          const end = Math.max(start + 0.1, Number(seg.end) || (start + 2));
+          if (Array.isArray(seg.words) && seg.words.length > 0) {
+            return { ...seg, text, edited_text: text, start, end, _timeUnit: 'sec' };
+          }
+          const tokens = text.split(/\s+/).filter(Boolean);
+          const totalLen = tokens.reduce((acc, w) => acc + Math.max(1, w.length), 0) || 1;
+          const dur = Math.max(0.1, end - start);
+          let cur = start;
+          const words = tokens.map((w, idx) => {
+            const wDur = (Math.max(1, w.length) / totalLen) * dur;
+            const ws = cur;
+            const we = idx === tokens.length - 1 ? end : Math.min(end, cur + wDur);
+            cur = we;
+            return { word: w, start: Number(ws.toFixed(3)), end: Number(we.toFixed(3)) };
+          });
+          return { ...seg, text, edited_text: text, start, end, _timeUnit: 'sec', words };
+        });
+      }
+
+      function createBrowserAdventHost(originBase, options = {}) {
+        const cleanBase = String(originBase || 'https://vn-subtitle-cloud.fb-muse-dad32d.workers.dev').replace(/\/+$/, '');
+        const needCyrillic = Boolean(options.needCyrillic);
+        const diag = Array.isArray(options.diag) ? options.diag : [];
+        const imgCache = new Map();
+        const fontPromiseCache = new Map();
+
+        const makeFallbackCanvas = () => {
+          const c = document.createElement('canvas');
+          c.width = 1;
+          c.height = 1;
+          return c;
+        };
+
+        const createCanvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w || 1, height: h || 1 });
+
+        const registerFontFaceSafe = async (family, dataUrl, weight = '100 900', style = 'normal') => {
+          if (!family || !dataUrl) return false;
+          try {
+            const ff = new FontFace(family, `url(${dataUrl})`, {
+              weight: String(weight || '100 900'),
+              style: String(style || 'normal')
+            });
+            await ff.load();
+            document.fonts.add(ff);
+            loadedFontFamilies.add(String(family).toLowerCase());
+            return true;
+          } catch (_) {
+            return false;
+          }
+        };
+
+        const looksLikeFileOrUrl = (s) => {
+          const str = String(s || '').trim();
+          return /^https?:\/\//i.test(str) || /[\\/]/.test(str) || /\.(ttf|otf|woff2?|ttc)(?:[?#]|$)/i.test(str);
+        };
+
+        const loadFontFn = async (arg1, arg2, arg3, arg4) => {
+          try {
+            let family = '';
+            let fileRef = '';
+            let weight = '100 900';
+            let style = 'normal';
+
+            if (arg1 && typeof arg1 === 'object') {
+              family = String(arg1.family || arg1.name || arg1.fontFamily || '').trim();
+              fileRef = String(arg1.url || arg1.file || arg1.path || arg1.src || '').trim();
+              weight = String(arg1.weight || arg1.fontWeight || '100 900');
+              style = String(arg1.style || arg1.fontStyle || 'normal');
+            } else {
+              const s1 = String(arg1 || '').trim();
+              const s2 = String(arg2 || '').trim();
+              if (s1 && s2) {
+                if (looksLikeFileOrUrl(s1) && !looksLikeFileOrUrl(s2)) {
+                  fileRef = s1;
+                  family = s2;
+                } else {
+                  family = s1;
+                  fileRef = s2;
+                }
+              } else if (s1) {
+                if (looksLikeFileOrUrl(s1)) {
+                  fileRef = s1;
+                  const base = s1.split(/[\\/]/).pop().split('?')[0].replace(/\.[^.]+$/, '');
+                  family = base.replace(/[-_](regular|bold|italic|black|medium|semibold|light|variablefont.*)$/i, '').trim() || base;
+                } else {
+                  family = s1;
+                }
+              }
+              if (arg3) weight = String(arg3);
+              if (arg4) style = String(arg4);
+            }
+
+            if (!family && !fileRef) return '';
+            const cleanFamily = family.replace(/^['"]|['"]$/g, '').trim();
+            const cacheKey = `${cleanFamily.toLowerCase()}|${fileRef}|${weight}|${style}`;
+            if (fontPromiseCache.has(cacheKey)) return await fontPromiseCache.get(cacheKey);
+
+            const work = (async () => {
+              // 1) 若目标字体已在内置全西里尔字体库中加载过，直接复用，不再重复下载
+              if (cleanFamily && loadedFontFamilies.has(cleanFamily.toLowerCase())) {
+                return cleanFamily;
+              }
+
+              // 2) 若带文件/URL，经主进程代理下载并检测西里尔字形覆盖
+              if (fileRef && window.subRenderAPI && typeof window.subRenderAPI.fetchAssetDataUrl === 'function') {
+                const rel = fileRef.replace(/^\/+/, '');
+                const urlCandidates = /^https?:\/\//i.test(fileRef)
+                  ? [fileRef]
+                  : [
+                      `${cleanBase}/advent/${encodeURI(rel)}`,
+                      `${cleanBase}/r2/fonts/${encodeURI(rel)}`,
+                      `${cleanBase}/${encodeURI(rel)}`,
+                      `${cleanBase}/r2/${encodeURI(rel)}`
+                    ];
+                const fetched = await window.subRenderAPI.fetchAssetDataUrl({ urls: urlCandidates, kind: 'font' });
+                if (fetched && fetched.ok && fetched.dataUrl) {
+                  // 若文案包含俄语/乌克兰语但该云端字体不含西里尔字形，用内置西里尔字体别名接管该字体名
+                  if (needCyrillic && fetched.supportsCyrillic === false && primaryCyrillicFontDataUrl) {
+                    if (cleanFamily) {
+                      await registerFontFaceSafe(cleanFamily, primaryCyrillicFontDataUrl, weight, style);
+                      diag.push(`host.font(${cleanFamily})->cyrillic-alias`);
+                    }
+                    return cleanFamily || true;
+                  }
+                  const targetFam = cleanFamily || fetched.internalFamily || 'AdventCloudFont';
+                  await registerFontFaceSafe(targetFam, fetched.dataUrl, weight, style);
+                  if (fetched.internalFamily && fetched.internalFamily.toLowerCase() !== targetFam.toLowerCase()) {
+                    await registerFontFaceSafe(fetched.internalFamily, fetched.dataUrl, weight, style);
+                  }
+                  return targetFam;
+                }
+              }
+
+              // 3) 兜底：若远程字体名未命中且存在主西里尔字体，注册别名避免退回系统默认字
+              if (cleanFamily && primaryCyrillicFontDataUrl) {
+                await registerFontFaceSafe(cleanFamily, primaryCyrillicFontDataUrl, weight, style);
+              }
+              return cleanFamily || true;
+            })();
+
+            fontPromiseCache.set(cacheKey, work);
+            return await work;
+          } catch (fontErr) {
+            diag.push(`host.font err: ${fontErr?.message || fontErr}`);
+            return '';
+          }
+        };
+
+        return {
+          baseUrl: cleanBase,
+          create: createCanvas,
+          canvas: createCanvas,
+          font: loadFontFn,
+          loadFont: loadFontFn,
+          image: async (file) => {
+            const raw = String(file || '').trim();
+            if (!raw) return makeFallbackCanvas();
+            const rel = raw.replace(/^\/+/, '');
+            const urlCandidates = /^https?:\/\//i.test(raw)
+              ? [raw]
+              : [
+                  `${cleanBase}/advent/${encodeURI(rel)}`,
+                  `${cleanBase}/${encodeURI(rel)}`,
+                  `${cleanBase}/r2/${encodeURI(rel)}`
+                ];
+            const cacheKey = urlCandidates[0];
+            if (imgCache.has(cacheKey)) return imgCache.get(cacheKey);
+
+            // 优先通过主进程 Node 代理下载并缓存为 dataUrl，彻底规避 file:// 跨域与 Canvas 污染问题
+            let loadSrc = cacheKey;
+            try {
+              if (window.subRenderAPI && typeof window.subRenderAPI.fetchAssetDataUrl === 'function') {
+                const proxied = await window.subRenderAPI.fetchAssetDataUrl({ urls: urlCandidates, kind: 'image' });
+                if (proxied && proxied.ok && proxied.dataUrl) {
+                  loadSrc = proxied.dataUrl;
+                }
+              } else if (window.subRenderAPI && typeof window.subRenderAPI.fetchImageDataUrl === 'function') {
+                const proxied = await window.subRenderAPI.fetchImageDataUrl(cacheKey);
+                if (proxied && proxied.ok && proxied.dataUrl) {
+                  loadSrc = proxied.dataUrl;
+                }
+              }
+            } catch (_) {}
+
+            const result = await new Promise((resolve) => {
+              const im = new Image();
+              if (!loadSrc.startsWith('data:')) im.crossOrigin = 'anonymous';
+              im.onload = () => resolve(im);
+              im.onerror = () => resolve(makeFallbackCanvas());
+              im.src = loadSrc;
+            });
+            imgCache.set(cacheKey, result);
+            return result;
+          }
+        };
+      }
+
+      function toFileUrl(localPath) {
+        if (!localPath) return '';
+        if (/^file:\/\//i.test(localPath)) return localPath;
+        const norm = String(localPath).replace(/\\/g, '/');
+        const prefixed = norm.startsWith('/') ? norm : '/' + norm;
+        return 'file://' + encodeURI(prefixed).replace(/#/g, '%23').replace(/\?/g, '%3F');
+      }
+
+      async function loadNativeScriptFile(localPath, globalNames = [], diag = []) {
+        if (!localPath) return { loaded: false, mod: null };
+        const fileUrl = toFileUrl(localPath);
+
+        const checkGlobals = () => {
+          for (const g of globalNames) {
+            if (window[g]) return window[g];
+            if (globalThis[g]) {
+              window[g] = globalThis[g];
+              return window[g];
+            }
+          }
+          return null;
+        };
+
+        const existing = checkGlobals();
+        if (existing) return { loaded: true, mod: existing };
+
+        // 方式 1：经典 <script src="file://..."> 注入全局作用域（彻底规避 strict-mode eval 作用域隔离问题）
+        let classicErr = '';
+        await new Promise((resolve) => {
+          const s = document.createElement('script');
+          s.src = fileUrl;
+          s.async = false;
+          s.onload = () => resolve();
+          s.onerror = () => {
+            classicErr = 'script tag load error';
+            resolve();
+          };
+          document.head.appendChild(s);
+        });
+
+        const afterClassic = checkGlobals();
+        if (afterClassic) return { loaded: true, mod: afterClassic };
+
+        // 方式 2：若脚本是 ES Module (export ...)，通过原生 dynamic import() 加载并挂载到 window
+        try {
+          const esm = await import(fileUrl);
+          if (esm) {
+            for (const g of globalNames) {
+              if (esm[g]) window[g] = esm[g];
+            }
+            if (esm.default) {
+              if (typeof esm.default === 'object' || typeof esm.default === 'function') {
+                for (const g of globalNames) {
+                  if (!window[g]) window[g] = esm.default;
+                }
+              }
+            }
+            // 若是直接导出 draw / prepare 的 ES 模块，自动封装为 window.Advent
+            if (globalNames.includes('Advent') && !window.Advent && typeof esm.draw === 'function') {
+              window.Advent = { draw: esm.draw, prepare: esm.prepare, ...esm };
+            }
+            const afterEsm = checkGlobals();
+            if (afterEsm) return { loaded: true, mod: afterEsm };
+            return { loaded: true, mod: esm };
+          }
+        } catch (esmErr) {
+          diag.push(`ESM import(${localPath.split(/[\\/]/).pop()}) failed: ${esmErr?.message || esmErr}`);
+        }
+
+        if (classicErr) diag.push(`classic script(${localPath.split(/[\\/]/).pop()}) failed: ${classicErr}`);
+        return { loaded: Boolean(checkGlobals()), mod: checkGlobals() };
+      }
+
+      window.subRenderAPI.onStartJob(async (job) => {
+        const {
+          jobId,
+          width = 1080,
+          height = 1920,
+          fps = 30,
+          duration = 8,
+          segments = [],
+          subtitle = {},
+          rawCloudItem = null,
+          slotType = 'subtitle',
+          fonts = [],
+          engineScripts = null,
+          baseUrl = ''
+        } = job || {};
+        const diag = [];
+        try {
+          canvas.width = width;
+          canvas.height = height;
+          await loadFonts(fonts);
+
+          const totalFrames = Math.max(1, Math.ceil(Number(duration) * Number(fps)));
+          const enrichedSegs = enrichSegmentsWithWords(segments);
+          const fullScript = enrichedSegs.map((s) => s.text).join('\n');
+
+          // Pre-build a single cached fully-transparent PNG frame
+          ctx.clearRect(0, 0, width, height);
+          const emptyPng = await canvasToPngUint8();
+
+          const itemKeys = rawCloudItem ? Object.keys(rawCloudItem).slice(0, 12).join(',') : 'null';
+          const styleKeys = rawCloudItem?.style ? Object.keys(rawCloudItem.style).slice(0, 12).join(',') : 'none';
+          diag.push(`item=${rawCloudItem?.id || 'none'} keys=[${itemKeys}] styleKeys=[${styleKeys}]`);
+          diag.push(`scripts: advent=${engineScripts?.adventPlayerSize || 0}B vk=${engineScripts?.vkKernelSize || 0}B ae=${engineScripts?.reelsAeSize || 0}B`);
+
+          // =========================================================================
+          // Native Engine A: Website's exact /advent/player.js (1:1 pixel-identical)
+          // =========================================================================
+          const adventStyle = (rawCloudItem && rawCloudItem.style && typeof rawCloudItem.style === 'object')
+            ? rawCloudItem.style
+            : rawCloudItem;
+          const isAdventItem = Boolean(
+            adventStyle && (
+              rawCloudItem?.engine === 'advent-1' ||
+              adventStyle.engine === 'advent-1' ||
+              String(rawCloudItem?.engine || adventStyle.engine || '').toLowerCase().includes('advent') ||
+              adventStyle.selection ||
+              rawCloudItem?.selection ||
+              adventStyle.advent ||
+              adventStyle.png
+            )
+          );
+
+          if (isAdventItem && engineScripts && engineScripts.adventPlayerPath) {
+            try {
+              window.adventHost = createBrowserAdventHost(baseUrl || engineScripts.baseUrl, { needCyrillic: /[а-яА-ЯёЁіїєґІЇЄҐ]/.test(fullScript), diag });
+              await loadNativeScriptFile(engineScripts.adventPlayerPath, ['Advent', 'AdventPlayer'], diag);
+              const advApi = window.Advent || window.AdventPlayer;
+              if (advApi && typeof advApi.draw === 'function') {
+                const adventLang = 'vi';
+                const adventAdj = {
+                  dx: 0,
+                  dy: 0,
+                  scale: 1,
+                  ...(subtitle?.font_family ? { font: subtitle.font_family } : {})
+                };
+                if (typeof advApi.prepare === 'function') {
+                  await advApi.prepare(adventStyle, adventLang, adventAdj);
+                }
+                // 试渲染 1 帧验证无报错（尚未向 FFmpeg 推送任何帧）
+                const testT = enrichedSegs.length ? (enrichedSegs[0].start + 0.05) : 0.1;
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.clearRect(0, 0, width, height);
+                advApi.draw(canvas, adventStyle, testT, adventLang, adventAdj, enrichedSegs);
+                await canvasToPngUint8();
+
+                const firstStart = enrichedSegs.length ? enrichedSegs[0].start : 0;
+                const lastEnd = enrichedSegs.length ? enrichedSegs[enrichedSegs.length - 1].end : duration;
+                let pushedAny = false;
+                try {
+                  for (let f = 0; f < totalFrames; f++) {
+                    const tSec = f / fps;
+                    let frameBytes = emptyPng;
+                    if (!adventStyle.png && enrichedSegs.length && (tSec < firstStart - 0.35 || tSec > lastEnd + 0.45)) {
+                      frameBytes = emptyPng;
+                    } else {
+                      ctx.setTransform(1, 0, 0, 1, 0, 0);
+                      ctx.clearRect(0, 0, width, height);
+                      advApi.draw(canvas, adventStyle, tSec, adventLang, adventAdj, enrichedSegs);
+                      frameBytes = await canvasToPngUint8();
+                    }
+                    pushedAny = true;
+                    await window.subRenderAPI.pushFrame(jobId, frameBytes);
+                  }
+                } catch (midErr) {
+                  if (pushedAny) { midErr._afterPush = true; }
+                  throw midErr;
+                }
+                diag.push('engine=advent-native OK');
+                await window.subRenderAPI.finishJob(jobId, { frames: totalFrames, engine: 'advent-native', diag: diag.join(' | ') });
+                return;
+              } else {
+                diag.push(`Advent loaded but window.Advent.draw missing (keys=${Object.keys(advApi || {}).join(',')})`);
+              }
+            } catch (advErr) {
+              if (advErr && advErr._afterPush) throw advErr;
+              diag.push(`Advent error: ${advErr?.message || advErr}`);
+              console.warn('[Velo X] Native Advent engine failed before push:', advErr?.message || advErr);
+            }
+          } else if (isAdventItem) {
+            diag.push('isAdventItem=true but adventPlayerPath missing');
+          }
+
+          // =========================================================================
+          // Native Engine B: Website's exact vk-kernel ReelsCanvasRenderer (1:1 match)
+          // =========================================================================
+          const rawParams =
+            rawCloudItem?.style?.raw_style_params ||
+            rawCloudItem?.raw_style_params ||
+            (rawCloudItem?.style && !isAdventItem ? rawCloudItem.style : null);
+          if (slotType !== 'scroll' && rawParams && engineScripts && engineScripts.vkKernelPath) {
+            try {
+              await loadNativeScriptFile(engineScripts.vkKernelPath, ['ReelsCanvasRenderer'], diag);
+              if (engineScripts.reelsAePath) {
+                await loadNativeScriptFile(engineScripts.reelsAePath, ['ReelsAeTypography', 'REELS_AE_TYPOGRAPHY'], diag);
+              }
+              if (typeof window.ReelsCanvasRenderer === 'function') {
+                const vkRenderer = new window.ReelsCanvasRenderer(canvas);
+                const vStyle = {
+                  ...rawParams,
+                  ...(subtitle?.font_family ? { font_family: subtitle.font_family } : {})
+                };
+                if (typeof vkRenderer.prepareWritingCursorImage === 'function') {
+                  await vkRenderer.prepareWritingCursorImage(vStyle);
+                }
+                if (typeof vkRenderer.setContextSegments === 'function') {
+                  vkRenderer.setContextSegments(enrichedSegs, fullScript);
+                }
+                const designW = Number(rawCloudItem?.style?.canvas?.width) || 1080;
+                const designH = Number(rawCloudItem?.style?.canvas?.height) || 1920;
+                const hasKinetic = vStyle.anim_in_type === 'kinetic_glow_stack' && typeof vkRenderer.renderKineticGlowBackdrop === 'function';
+
+                // 试渲染首句验证 vk-kernel 无报错，再进入推帧循环
+                if (enrichedSegs.length > 0) {
+                  ctx.setTransform(1, 0, 0, 1, 0, 0);
+                  ctx.clearRect(0, 0, width, height);
+                  ctx.save();
+                  ctx.scale(width / designW, height / designH);
+                  vkRenderer.renderAmbientLightingBase?.(vStyle, designW, designH);
+                  if (hasKinetic) vkRenderer.renderKineticGlowBackdrop(vStyle, designW, designH);
+                  vkRenderer.renderSubtitle(vStyle, enrichedSegs[0], enrichedSegs[0].start + 0.05, designW, designH, false, hasKinetic);
+                  ctx.restore();
+                  await canvasToPngUint8();
+                }
+
+                let vkPushedAny = false;
+                try {
+                  for (let f = 0; f < totalFrames; f++) {
+                    const tSec = f / fps;
+                    let activeSeg = null;
+                    for (let s = 0; s < enrichedSegs.length; s++) {
+                      if (tSec >= enrichedSegs[s].start && tSec <= enrichedSegs[s].end) {
+                        activeSeg = enrichedSegs[s];
+                        break;
+                      }
+                    }
+                    let frameBytes = emptyPng;
+                    if (activeSeg) {
+                      ctx.setTransform(1, 0, 0, 1, 0, 0);
+                      ctx.clearRect(0, 0, width, height);
+                      ctx.save();
+                      ctx.scale(width / designW, height / designH);
+                      if (vStyle.global_mask_enabled && Number(vStyle.global_mask_opacity ?? 0.5) > 0) {
+                        ctx.save();
+                        ctx.globalAlpha = clamp(Number(vStyle.global_mask_opacity ?? 0.5), 0, 1);
+                        ctx.fillStyle = vStyle.global_mask_color || '#000000';
+                        ctx.fillRect(0, 0, designW, designH);
+                        ctx.restore();
+                      }
+                      vkRenderer.renderAmbientLightingBase?.(vStyle, designW, designH);
+                      if (hasKinetic) vkRenderer.renderKineticGlowBackdrop(vStyle, designW, designH);
+                      vkRenderer.renderSubtitle(vStyle, activeSeg, tSec, designW, designH, false, hasKinetic);
+                      ctx.restore();
+                      frameBytes = await canvasToPngUint8();
+                    }
+                    vkPushedAny = true;
+                    await window.subRenderAPI.pushFrame(jobId, frameBytes);
+                  }
+                } catch (vkMidErr) {
+                  if (vkPushedAny) { vkMidErr._afterPush = true; }
+                  throw vkMidErr;
+                }
+                diag.push('engine=vk-kernel-native OK');
+                await window.subRenderAPI.finishJob(jobId, { frames: totalFrames, engine: 'vk-kernel-native', diag: diag.join(' | ') });
+                return;
+              } else {
+                diag.push('vk-kernel loaded but window.ReelsCanvasRenderer is not a function');
+              }
+            } catch (vkErr) {
+              if (vkErr && vkErr._afterPush) throw vkErr;
+              diag.push(`vk-kernel error: ${vkErr?.message || vkErr}`);
+              console.warn('[Velo X] Native vk-kernel engine failed before push:', vkErr?.message || vkErr);
+            }
+          } else if (!isAdventItem) {
+            diag.push(`vk-kernel skipped: hasRawParams=${Boolean(rawParams)} hasVkPath=${Boolean(engineScripts?.vkKernelPath)} slotType=${slotType}`);
+          }
+
+          // =========================================================================
+          // Fallback Engine C: Built-in offline Canvas renderer
+          // =========================================================================
+          diag.push('engine=fallback-canvas');
+          const recipe = buildCanvasRecipe(subtitle, rawCloudItem, slotType);
+
+          const hasContinuousAnim = Boolean(recipe.enableSparkles || recipe.karaokeHighlight || recipe.isScroll || recipe.animIn === 'holy_glow' || recipe.animIn === 'pendulum_split');
+          let lastSegId = null;
+          let lastWasStatic = false;
+          let lastStaticPng = null;
+
+          for (let f = 0; f < totalFrames; f++) {
+            const tSec = f / fps;
+            let frameBytes = emptyPng;
+
+            if (recipe.isScroll) {
+              ctx.clearRect(0, 0, width, height);
+              const drew = renderScrollFrame(ctx, segments, recipe, tSec, duration);
+              frameBytes = drew ? await canvasToPngUint8() : emptyPng;
+            } else {
+              let segIdx = -1;
+              for (let s = 0; s < segments.length; s++) {
+                if (tSec >= segments[s].start && tSec <= segments[s].end) {
+                  segIdx = s;
+                  break;
+                }
+              }
+              if (segIdx < 0) {
+                lastSegId = null;
+                lastWasStatic = false;
+                lastStaticPng = null;
+                frameBytes = emptyPng;
+              } else {
+                const seg = segments[segIdx];
+                const inSteady = (tSec - seg.start) > (recipe.animInDur + 0.05) && (seg.end - tSec) > (recipe.animOutDur + 0.05);
+                if (!hasContinuousAnim && inSteady && lastSegId === segIdx && lastWasStatic && lastStaticPng) {
+                  frameBytes = lastStaticPng;
+                } else {
+                  ctx.clearRect(0, 0, width, height);
+                  const drew = renderSubtitleFrame(ctx, seg, recipe, tSec);
+                  frameBytes = drew ? await canvasToPngUint8() : emptyPng;
+                  if (!hasContinuousAnim && inSteady) {
+                    lastSegId = segIdx;
+                    lastWasStatic = true;
+                    lastStaticPng = frameBytes;
+                  } else {
+                    lastSegId = segIdx;
+                    lastWasStatic = false;
+                  }
+                }
+              }
+            }
+
+            await window.subRenderAPI.pushFrame(jobId, frameBytes);
+          }
+
+          await window.subRenderAPI.finishJob(jobId, { frames: totalFrames, engine: 'fallback-canvas', diag: diag.join(' | ') });
+        } catch (err) {
+          diag.push(`fatal: ${err?.message || err}`);
+          await window.subRenderAPI.failJob(jobId, `${err?.message || String(err)} [${diag.join(' | ')}]`);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -995,38 +995,64 @@ ipcMain.handle('viewer:openUrl', (_event, payload) => {
 });
 
 ipcMain.handle('viewer:pickCloudStyle', async (_event, payload = {}) => {
+  const code = String(payload.code || '').trim().toUpperCase();
+  if (!code) return { ok: false, error: '无效编号' };
+  let baseUrl = String(payload.baseUrl || '').trim() || 'https://vn-subtitle-cloud.fb-muse-dad32d.workers.dev';
+  let hostTag = 'VN';
+  let info = {
+    code,
+    baseUrl,
+    hostTag,
+    name: code,
+    category: '',
+    slotType: code.startsWith('E-') ? 'element' : (code.startsWith('O-') ? 'scroll' : (code.startsWith('PLAN-') ? 'plan' : 'subtitle')),
+    codes: []
+  };
   try {
-    const code = String(payload.code || '').trim().toUpperCase();
-    if (!code) return { ok: false, error: '无效编号' };
     const cloudSvc = getCloudWorkbenchService();
     const cacheDir = path.join(app.getPath('userData'), 'cloud-style-cache');
-    const baseUrl = payload.baseUrl || cloudSvc.DEFAULT_CLOUD_BASE;
-    const hostTag = cloudSvc.getHostTag(baseUrl).toUpperCase();
-    let info = { code, baseUrl, hostTag, name: code, category: '', slotType: 'subtitle', codes: [] };
+    baseUrl = payload.baseUrl || cloudSvc.DEFAULT_CLOUD_BASE;
+    hostTag = cloudSvc.getHostTag(baseUrl).toUpperCase();
+    info.baseUrl = baseUrl;
+    info.hostTag = hostTag;
+
     if (code.startsWith('PLAN-')) {
       try {
         const planRes = await cloudSvc.resolveCloudPlan(baseUrl, code);
         info.slotType = 'plan';
         info.codes = planRes.codes || [];
+        info.resolvedItems = [];
+        for (const subC of info.codes) {
+          try {
+            const rItem = await cloudSvc.resolveCloudItem(baseUrl, subC, cacheDir);
+            info.resolvedItems.push({ code: subC, slotType: rItem.slotType || 'element', name: rItem.item?.name || subC });
+          } catch (_) {
+            info.resolvedItems.push({
+              code: subC,
+              slotType: subC.startsWith('P-') ? 'particle' : (subC.startsWith('R-') ? 'border' : (/^[EM]-/i.test(subC) ? 'element' : (subC.startsWith('O-') ? 'scroll' : 'subtitle'))),
+              name: subC
+            });
+          }
+        }
         info.name = `云端方案 ${code}`;
       } catch (_) {}
-    } else if (/^[SOE]-\d+/i.test(code)) {
+    } else if (/^(?:[SOEPMR]-\d+|C-[A-Z0-9]+)/i.test(code)) {
       try {
         const itemRes = await cloudSvc.resolveCloudItem(baseUrl, code, cacheDir);
         info.slotType = itemRes.slotType;
         info.name = itemRes.item?.name || itemRes.item?.title || code;
         info.category = itemRes.item?.category || '';
       } catch (_) {
-        info.slotType = code.startsWith('E-') ? 'element' : (code.startsWith('O-') ? 'scroll' : 'subtitle');
+        info.slotType = code.startsWith('P-') ? 'particle' : (code.startsWith('R-') ? 'border' : (/^[EM]-/i.test(code) ? 'element' : (code.startsWith('O-') ? 'scroll' : 'subtitle')));
       }
     }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('cloud:stylePicked', { ...info, source: payload.source || 'viewer', url: payload.url || '' });
-    }
-    return { ok: true, ...info };
   } catch (err) {
-    return { ok: false, error: err.message || String(err) };
+    console.warn('[Velo X] viewer:pickCloudStyle resolve fallback:', err?.message || err);
   }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('cloud:stylePicked', { ...info, source: payload.source || 'viewer', url: payload.url || '' });
+  }
+  return { ok: true, ...info };
 });
 
 let keepAwakeBlockerId = null;
@@ -3002,7 +3028,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.33)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.43)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3018,16 +3044,64 @@ const STUDIO_CLI_PATH = () => {
   return path.join(__dirname, 'videokit-engine', 'bin', 'videokit-cli.cjs');
 };
 
+const STUDIO_SETTINGS_FILE = () => path.join(app.getPath('userData'), 'studio-settings.json');
+function loadStudioRuntimeSettings() {
+  const defaults = {
+    maxConcurrency: 1,
+    whisperAlign: { mode: 'offline', apiKey: '', baseUrl: '', model: '' }
+  };
+  try {
+    const fp = STUDIO_SETTINGS_FILE();
+    if (fs.existsSync(fp)) {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      const mc = Math.max(1, Math.min(4, parseInt(parsed?.maxConcurrency, 10) || 1));
+      return {
+        maxConcurrency: mc,
+        whisperAlign: { ...defaults.whisperAlign, ...(parsed?.whisperAlign || {}) }
+      };
+    }
+  } catch (_) {}
+  return defaults;
+}
+function saveStudioRuntimeSettings(patch = {}) {
+  const cur = loadStudioRuntimeSettings();
+  const next = {
+    maxConcurrency: patch.maxConcurrency !== undefined
+      ? Math.max(1, Math.min(4, parseInt(patch.maxConcurrency, 10) || 1))
+      : cur.maxConcurrency,
+    whisperAlign: patch.whisperAlign
+      ? { ...cur.whisperAlign, ...patch.whisperAlign }
+      : cur.whisperAlign
+  };
+  try {
+    fs.writeFileSync(STUDIO_SETTINGS_FILE(), JSON.stringify(next, null, 2), 'utf8');
+  } catch (_) {}
+  return next;
+}
+
 let studioQueue = [];
-let studioQueueRunning = false;
+let studioActiveWorkers = 0;
+let studioMaxConcurrency = 1;
+const reservedStudioOutputPaths = new Set();
+
+function getEffectiveStudioMaxConcurrency() {
+  try {
+    const saved = loadStudioRuntimeSettings();
+    studioMaxConcurrency = saved.maxConcurrency || 1;
+  } catch (_) {}
+  return Math.max(1, Math.min(4, studioMaxConcurrency || 1));
+}
 
 function broadcastStudioQueue() {
   try {
     const wins = BrowserWindow.getAllWindows();
+    const maxC = Math.max(1, Math.min(4, studioMaxConcurrency || 1));
     for (const w of wins) {
       if (w && !w.isDestroyed()) {
         w.webContents.send('studio:queueUpdate', {
-          running: studioQueueRunning,
+          running: studioActiveWorkers > 0,
+          activeWorkers: studioActiveWorkers,
+          maxConcurrency: maxC,
           queue: studioQueue.map(j => ({
             id: j.id,
             title: j.title,
@@ -3037,6 +3111,8 @@ function broadcastStudioQueue() {
             status: j.status,
             progress: j.progress,
             outputPath: j.outputPath,
+            renderEngine: j.renderEngine || '',
+            renderDiag: j.renderDiag || '',
             error: j.error,
             metrics: j.metrics || null,
             createdAt: j.createdAt,
@@ -3182,27 +3258,442 @@ function runFfmpegLoudnessAndFadeCheck(videoPath, autoFix = false) {
   });
 }
 
-async function processStudioQueue() {
-  if (studioQueueRunning) return;
-  const nextJob = studioQueue.find(j => j.status === 'queued');
-  if (!nextJob) {
-    broadcastStudioQueue();
-    return;
-  }
-  studioQueueRunning = true;
-  nextJob.status = 'running';
-  nextJob.progress = 5;
-  broadcastStudioQueue();
+// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.43) =====
+const activeSubRenderJobs = new Map(); // jobId -> { ffmpeg, resolve, reject, win, outPath, totalFrames, pushedFrames }
 
+function resolveLocalFfmpegBinForSubRender() {
+  const isWin = process.platform === 'win32';
+  const exe = isWin ? 'ffmpeg.exe' : 'ffmpeg';
+  const candidates = [];
+  if (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH)) candidates.push(process.env.FFMPEG_PATH);
+  try {
+    const rt = typeof detectLocalVideoKitRuntime === 'function' ? detectLocalVideoKitRuntime() : null;
+    if (rt?.ffmpegDir && fs.existsSync(path.join(rt.ffmpegDir, exe))) {
+      candidates.push(path.join(rt.ffmpegDir, exe));
+    }
+  } catch (_) {}
+  if (!isWin) {
+    candidates.push(
+      '/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg',
+      '/opt/homebrew/bin/ffmpeg',
+      '/usr/local/bin/ffmpeg',
+      '/usr/bin/ffmpeg'
+    );
+  }
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return exe;
+}
+
+function collectFontPayloadsForChromium(requestedFamily = '', extraFontFiles = []) {
+  const payloads = [];
+  const seen = new Set();
+  const addFontFile = (fp, familyHint = '', style = 'normal') => {
+    try {
+      if (!fp || seen.has(fp) || !fs.existsSync(fp)) return;
+      if (!/\.(ttf|otf)$/i.test(fp)) return;
+      const st = fs.statSync(fp);
+      if (st.size <= 0 || st.size > 12 * 1024 * 1024) return;
+      seen.add(fp);
+      const ext = path.extname(fp).toLowerCase();
+      const mime = ext === '.otf' ? 'font/otf' : 'font/ttf';
+      const b64 = fs.readFileSync(fp).toString('base64');
+      const fam = familyHint || path.basename(fp, ext);
+      payloads.push({
+        family: fam,
+        style,
+        weight: /black/i.test(fp) ? '900' : (/bold/i.test(fp) ? '700' : '100 900'),
+        dataUrl: `data:${mime};base64,${b64}`
+      });
+    } catch (_) {}
+  };
+
+  const unpackedFonts = path.join(process.resourcesPath || __dirname, 'app.asar.unpacked', 'videokit-engine', 'resources', 'fonts');
+  const devFonts = path.join(__dirname, 'videokit-engine', 'resources', 'fonts');
+  const bundledDir = fs.existsSync(unpackedFonts) ? unpackedFonts : devFonts;
+
+  const fontFileMap = [
+    { fam: 'Playfair Display', files: ['PlayfairDisplay-VariableFont_wght.ttf', 'PlayfairDisplay-Italic-VariableFont_wght.ttf'] },
+    { fam: 'Oswald', files: ['Oswald-VariableFont_wght.ttf'] },
+    { fam: 'Fira Sans Black', files: ['FiraSans-Black.ttf', 'FiraSans-BlackItalic.ttf'] },
+    { fam: 'Fira Sans', files: ['FiraSans-Bold.ttf', 'FiraSans-Black.ttf'] },
+    { fam: 'Rubik', files: ['Rubik-VariableFont-wght-Regular.ttf'] },
+    { fam: 'Nunito', files: ['Nunito-VariableFont-wght-Regular.ttf'] },
+    { fam: 'Raleway', files: ['Raleway-VariableFont-wght-Regular.ttf'] },
+    { fam: 'Montserrat', files: ['Montserrat-VariableFont-wght-Regular.ttf'] },
+    { fam: 'Inter', files: ['Inter-VariableFont-wght-Regular.ttf'] },
+    { fam: 'Roboto', files: ['Roboto-Bold.ttf', 'Roboto-Regular.ttf', 'Roboto-BoldItalic.ttf'] },
+    { fam: 'Open Sans', files: ['OpenSans-Bold.ttf', 'OpenSans-Regular.ttf'] },
+    { fam: 'Noto Sans', files: [path.join('Noto Sans', 'NotoSans-VariableFont-wght-Regular.ttf')] }
+  ];
+
+  // Load requested bundled Cyrillic font + Montserrat fallback
+  const reqLow = String(requestedFamily || '').toLowerCase();
+  for (const entry of fontFileMap) {
+    if (entry.fam.toLowerCase() === reqLow || entry.fam === 'Montserrat' || entry.fam === 'Roboto') {
+      for (const rel of entry.files) {
+        const full = path.join(bundledDir, rel);
+        addFontFile(full, entry.fam, /italic/i.test(rel) ? 'italic' : 'normal');
+      }
+    }
+  }
+
+  // Also load any downloaded Cyrillic-capable cloud TTF/OTF files
+  const svc = getCloudWorkbenchService();
+  for (const fp of (Array.isArray(extraFontFiles) ? extraFontFiles : [])) {
+    if (!fp || !fs.existsSync(fp)) continue;
+    const internal = typeof svc.readTtfInternalFamilyName === 'function' ? svc.readTtfInternalFamilyName(fp) : '';
+    addFontFile(fp, internal || requestedFamily || 'CloudFont', /italic/i.test(fp) ? 'italic' : 'normal');
+  }
+
+  return payloads;
+}
+
+const SUBRENDER_CYRILLIC_CPS = Array.from('АЯаяЁёЖжІіЇїЄєҐґ').map((c) => c.charCodeAt(0));
+
+ipcMain.handle('subrender:fetchAssetDataUrl', async (_event, payload = {}) => {
+  try {
+    const kind = String(payload?.kind || 'image').toLowerCase();
+    const rawUrls = Array.isArray(payload?.urls) && payload.urls.length > 0
+      ? payload.urls
+      : (payload?.url ? [payload.url] : []);
+    const urls = rawUrls.map((u) => String(u || '').trim()).filter((u) => /^https?:\/\//i.test(u));
+    if (urls.length === 0) return { ok: false };
+
+    const cacheSubDir = kind === 'font' ? 'fonts' : 'advent-assets';
+    const assetsDir = path.join(CLOUD_STYLE_CACHE_DIR(), cacheSubDir);
+    fs.mkdirSync(assetsDir, { recursive: true });
+
+    const allowedExts = kind === 'font'
+      ? ['.ttf', '.otf', '.woff2', '.woff']
+      : ['.png', '.webp', '.jpg', '.jpeg', '.gif', '.svg'];
+    const defaultExt = kind === 'font' ? '.ttf' : '.png';
+    const mimeMap = {
+      '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif', '.svg': 'image/svg+xml',
+      '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff2': 'font/woff2', '.woff': 'font/woff'
+    };
+
+    for (const url of urls) {
+      try {
+        const hash = crypto.createHash('sha1').update(url).digest('hex').slice(0, 18);
+        const extRaw = path.extname(url.split('?')[0]).toLowerCase();
+        const ext = allowedExts.includes(extRaw) ? extRaw : defaultExt;
+        const prefix = kind === 'font' ? 'fnt_' : 'adv_';
+        const dest = path.join(assetsDir, `${prefix}${hash}${ext}`);
+
+        let buf = null;
+        if (fs.existsSync(dest)) {
+          try {
+            const st = fs.statSync(dest);
+            if (st.size > 32) buf = fs.readFileSync(dest);
+          } catch (_) {}
+        }
+        if (!buf) {
+          const resp = await fetch(url, {
+            redirect: 'follow',
+            headers: { 'User-Agent': `Velo-X/${app.getVersion()}` }
+          });
+          if (!resp.ok) continue;
+          const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('text/html')) continue;
+          const arr = Buffer.from(await resp.arrayBuffer());
+          if (arr.length < 32) continue;
+          const headStr = arr.slice(0, 32).toString('utf8').trim().toLowerCase();
+          if (headStr.startsWith('<!doctype') || headStr.startsWith('<html')) continue;
+          buf = arr;
+          try { fs.writeFileSync(dest, buf); } catch (_) {}
+        }
+
+        let supportsCyrillic = null;
+        let internalFamily = '';
+        if (kind === 'font' && (ext === '.ttf' || ext === '.otf') && fs.existsSync(dest)) {
+          try {
+            const svc = getCloudWorkbenchService();
+            if (typeof svc.ttfSupportsCodepoints === 'function') {
+              supportsCyrillic = svc.ttfSupportsCodepoints(dest, SUBRENDER_CYRILLIC_CPS);
+            }
+            if (typeof svc.readTtfInternalFamilyName === 'function') {
+              internalFamily = svc.readTtfInternalFamilyName(dest) || '';
+            }
+          } catch (_) {}
+        }
+
+        const mime = mimeMap[ext] || (kind === 'font' ? 'font/ttf' : 'image/png');
+        return {
+          ok: true,
+          url,
+          dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+          supportsCyrillic,
+          internalFamily
+        };
+      } catch (_) {}
+    }
+    return { ok: false };
+  } catch (_) {
+    return { ok: false };
+  }
+});
+
+ipcMain.handle('subrender:fetchImageDataUrl', async (_event, payload = {}) => {
+  try {
+    const url = String(payload?.url || '').trim();
+    if (!url || !/^https?:\/\//i.test(url)) return { ok: false };
+    const assetsDir = path.join(CLOUD_STYLE_CACHE_DIR(), 'advent-assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    const hash = crypto.createHash('sha1').update(url).digest('hex').slice(0, 18);
+    const extRaw = path.extname(url.split('?')[0]).toLowerCase();
+    const ext = ['.png', '.webp', '.jpg', '.jpeg', '.gif', '.svg'].includes(extRaw) ? extRaw : '.png';
+    const dest = path.join(assetsDir, `adv_${hash}${ext}`);
+
+    let buf = null;
+    if (fs.existsSync(dest)) {
+      try {
+        const st = fs.statSync(dest);
+        if (st.size > 32) buf = fs.readFileSync(dest);
+      } catch (_) {}
+    }
+    if (!buf) {
+      const resp = await fetch(url, {
+        redirect: 'follow',
+        headers: { 'User-Agent': `Velo-X/${app.getVersion()}` }
+      });
+      if (!resp.ok) return { ok: false, status: resp.status };
+      const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html')) return { ok: false };
+      buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length < 32) return { ok: false };
+      try { fs.writeFileSync(dest, buf); } catch (_) {}
+    }
+    const mimeMap = { '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.svg': 'image/svg+xml' };
+    const mime = mimeMap[ext] || 'image/png';
+    return { ok: true, dataUrl: `data:${mime};base64,${buf.toString('base64')}` };
+  } catch (_) {
+    return { ok: false };
+  }
+});
+
+ipcMain.handle('subrender:pushFrame', async (_event, payload = {}) => {
+  const rec = activeSubRenderJobs.get(payload.jobId);
+  if (!rec || !rec.ffmpeg || !rec.ffmpeg.stdin || rec.ffmpeg.stdin.destroyed) {
+    return { ok: false };
+  }
+  const buf = Buffer.from(payload.frameData);
+  rec.pushedFrames += 1;
+  if (rec.onProgress && rec.totalFrames > 0 && rec.pushedFrames % 15 === 0) {
+    rec.onProgress(Math.min(1, rec.pushedFrames / rec.totalFrames));
+  }
+  const ok = rec.ffmpeg.stdin.write(buf);
+  if (!ok) {
+    await new Promise((resolve) => rec.ffmpeg.stdin.once('drain', resolve));
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('subrender:finishJob', async (_event, payload = {}) => {
+  const rec = activeSubRenderJobs.get(payload.jobId);
+  if (!rec) return { ok: false };
+  rec.engineUsed = String(payload.engine || '');
+  rec.diagText = String(payload.diag || '');
+  try {
+    if (rec.ffmpeg && rec.ffmpeg.stdin && !rec.ffmpeg.stdin.destroyed) {
+      rec.ffmpeg.stdin.end();
+    }
+  } catch (_) {}
+  return { ok: true };
+});
+
+ipcMain.handle('subrender:failJob', async (_event, payload = {}) => {
+  const rec = activeSubRenderJobs.get(payload.jobId);
+  if (!rec) return { ok: false };
+  rec.fail(new Error(payload.error || 'Chromium 字幕渲染失败'));
+  return { ok: true };
+});
+
+function renderCloudSubtitleOverlayWithElectron({
+  width = 1080,
+  height = 1920,
+  fps = 30,
+  duration = 8,
+  segments = [],
+  subtitle = {},
+  rawCloudItem = null,
+  slotType = 'subtitle',
+  localFontFiles = [],
+  engineScripts = null,
+  baseUrl = '',
+  tempDir,
+  onProgress
+}) {
+  return new Promise((resolve, reject) => {
+    const jobId = `subr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const outMovPath = path.join(tempDir, `${jobId}_sub_overlay.mov`);
+    const ffmpegBin = resolveLocalFfmpegBinForSubRender();
+    const { spawn } = require('child_process');
+
+    const ffArgs = [
+      '-y',
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-f', 'image2pipe',
+      '-vcodec', 'png',
+      '-framerate', String(fps),
+      '-i', 'pipe:0',
+      '-c:v', 'png',
+      '-pix_fmt', 'rgba',
+      '-r', String(fps),
+      outMovPath
+    ];
+
+    const ffmpeg = spawn(ffmpegBin, ffArgs, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+    let ffErr = '';
+    ffmpeg.stderr?.on('data', (d) => { ffErr += d.toString(); });
+
+    let win = null;
+    let settled = false;
+    const cleanup = () => {
+      activeSubRenderJobs.delete(jobId);
+      clearTimeout(timeoutTimer);
+      try { if (win && !win.isDestroyed()) win.destroy(); } catch (_) {}
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try { ffmpeg.kill('SIGKILL'); } catch (_) {}
+      cleanup();
+      reject(err);
+    };
+    const writeDiagLog = (statusTag) => {
+      try {
+        const logPath = path.join(app.getPath('userData'), 'subrender-last.log');
+        const lines = [
+          `[${new Date().toISOString()}] status=${statusTag} engine=${rec.engineUsed || 'unknown'} frames=${rec.pushedFrames}/${rec.totalFrames}`,
+          `diag: ${rec.diagText || '(none)'}`,
+          ...(rec.consoleLogs && rec.consoleLogs.length ? ['console:', ...rec.consoleLogs.slice(-20)] : [])
+        ];
+        fs.writeFileSync(logPath, lines.join('\n') + '\n', 'utf8');
+      } catch (_) {}
+    };
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      writeDiagLog('ok');
+      cleanup();
+      resolve({
+        ok: true,
+        overlayMovPath: outMovPath,
+        engineUsed: rec.engineUsed || '',
+        diagText: rec.diagText || '',
+        consoleLogs: rec.consoleLogs || []
+      });
+    };
+
+    const timeoutMs = Math.max(90000, Math.round(duration * 6000) + 45000);
+    const timeoutTimer = setTimeout(() => fail(new Error('Chromium 字幕渲染超时')), timeoutMs);
+
+    const rec = {
+      ffmpeg,
+      outPath: outMovPath,
+      totalFrames: Math.max(1, Math.ceil(duration * fps)),
+      pushedFrames: 0,
+      engineUsed: '',
+      diagText: '',
+      consoleLogs: [],
+      onProgress,
+      fail
+    };
+    activeSubRenderJobs.set(jobId, rec);
+
+    ffmpeg.on('error', (err) => fail(err));
+    ffmpeg.on('close', (code) => {
+      if (code === 0 && fs.existsSync(outMovPath) && fs.statSync(outMovPath).size > 256) {
+        succeed();
+      } else {
+        fail(new Error(`FFmpeg 合成透明字幕层失败 (code=${code}): ${ffErr.slice(-240)}`));
+      }
+    });
+
+    try {
+      win = new BrowserWindow({
+        show: false,
+        width,
+        height,
+        transparent: true,
+        frame: false,
+        skipTaskbar: true,
+        webPreferences: {
+          preload: path.join(__dirname, 'sub-render-preload.js'),
+          contextIsolation: true,
+          nodeIntegration: false,
+          backgroundThrottling: false
+        }
+      });
+      rec.win = win;
+      win.webContents.on('console-message', (_e, level, message, line) => {
+        if (rec.consoleLogs.length < 40) {
+          rec.consoleLogs.push(`[L${level}@${line}] ${String(message || '').slice(0, 260)}`);
+        }
+      });
+      win.on('closed', () => {
+        if (!settled) fail(new Error('隐藏渲染窗口意外关闭'));
+      });
+      win.loadFile(path.join(__dirname, 'renderer', 'cloud-subtitle-renderer.html'));
+      win.webContents.once('did-finish-load', () => {
+        const fonts = collectFontPayloadsForChromium(subtitle?.font_family || 'Montserrat', localFontFiles);
+        win.webContents.send('subrender:startJob', {
+          jobId,
+          width,
+          height,
+          fps,
+          duration,
+          segments,
+          subtitle,
+          rawCloudItem,
+          slotType,
+          fonts,
+          engineScripts,
+          baseUrl
+        });
+      });
+    } catch (err) {
+      fail(err);
+    }
+  });
+}
+
+function processStudioQueue() {
+  const maxC = getEffectiveStudioMaxConcurrency();
+  let startedAny = false;
+  while (studioActiveWorkers < maxC) {
+    const nextJob = studioQueue.find((j) => j.status === 'queued');
+    if (!nextJob) break;
+    nextJob.status = 'running';
+    nextJob.progress = 5;
+    studioActiveWorkers += 1;
+    startedAny = true;
+    runStudioJobWorker(nextJob);
+  }
+  broadcastStudioQueue();
+  return startedAny;
+}
+
+async function runStudioJobWorker(nextJob) {
   const tmpDir = path.join(app.getPath('temp'), 'velox-studio-jobs');
   fs.mkdirSync(tmpDir, { recursive: true });
   const taskJsonPath = path.join(tmpDir, `${nextJob.id}.json`);
+  let tempCanvasSubMov = '';
+  let reservedOutKey = '';
 
   try {
     const task = JSON.parse(JSON.stringify(nextJob.taskData || {}));
     const searchRoots = nextJob.searchRoots || [];
+    if (task.videoPath && !task.contentVideoPath && !task.bgPath) {
+      task.contentVideoPath = task.videoPath;
+      delete task.videoPath;
+    }
     if (task.bgPath) task.bgPath = resolveStudioMediaPath(task.bgPath, searchRoots);
-    if (task.videoPath) task.videoPath = resolveStudioMediaPath(task.videoPath, searchRoots);
+    if (task.contentVideoPath) task.contentVideoPath = resolveStudioMediaPath(task.contentVideoPath, searchRoots);
     if (task.audioPath) task.audioPath = resolveStudioMediaPath(task.audioPath, searchRoots);
     if (task.srtPath) task.srtPath = resolveStudioMediaPath(task.srtPath, searchRoots);
     if (task.bgmPath === '__AUTO_BGM__' && nextJob.bgmDir) {
@@ -3212,8 +3703,8 @@ async function processStudioQueue() {
     }
     if (Array.isArray(task.overlays)) {
       task.overlays = task.overlays
-        .filter(ov => ov && !ov.disabled)
-        .map(ov => {
+        .filter((ov) => ov && !ov.disabled)
+        .map((ov) => {
           if ((ov.type === 'image' || ov.type === 'video') && (ov.content || ov._mediaCheckedResolved || ov._mediaCheckedPath)) {
             let resolved = ov.content ? resolveStudioMediaPath(ov.content, searchRoots) : '';
             if (!resolved || !fs.existsSync(resolved)) {
@@ -3244,13 +3735,98 @@ async function processStudioQueue() {
     let outputPath = task.output && path.isAbsolute(task.output)
       ? task.output
       : path.join(outDir, `${safeName}.mp4`);
-    if (nextJob.antiOverwrite && fs.existsSync(outputPath)) {
+    // 并发防重名覆盖：同时检查磁盘与正在压制中的预留路径
+    if (nextJob.antiOverwrite && (fs.existsSync(outputPath) || reservedStudioOutputPaths.has(outputPath))) {
       let ver = 2;
-      while (fs.existsSync(path.join(outDir, `${safeName}_v${ver}.mp4`)) && ver < 999) ver++;
+      while ((fs.existsSync(path.join(outDir, `${safeName}_v${ver}.mp4`)) || reservedStudioOutputPaths.has(path.join(outDir, `${safeName}_v${ver}.mp4`))) && ver < 999) {
+        ver++;
+      }
       outputPath = path.join(outDir, `${safeName}_v${ver}.mp4`);
     }
+    reservedOutKey = outputPath;
+    reservedStudioOutputPaths.add(reservedOutKey);
     task.output = outputPath;
     nextJob.outputPath = outputPath;
+
+    // 🎨 Route A: 优先用 Electron 隐藏 Chromium 透明 Canvas + 网站原生引擎 1:1 渲染动态字幕
+    if (task.show_subtitle !== false && ((Array.isArray(task.segments) && task.segments.length > 0) || (task.srtPath && fs.existsSync(task.srtPath)))) {
+      try {
+        const svc = getCloudWorkbenchService();
+        const segsForCanvas = (Array.isArray(task.segments) && task.segments.length > 0)
+          ? task.segments
+          : (typeof svc.parseSrtFileToSegments === 'function' ? svc.parseSrtFileToSegments(task.srtPath) : []);
+        if (segsForCanvas.length > 0) {
+          let estDur = Number(task.duration) || 0;
+          if (estDur <= 0 && task.audioPath && fs.existsSync(task.audioPath)) {
+            estDur = typeof svc.probeMediaDurationSec === 'function' ? svc.probeMediaDurationSec(task.audioPath) : 0;
+          }
+          if (estDur <= 0) {
+            estDur = segsForCanvas.reduce((m, s) => Math.max(m, Number(s.end) || 0), 0) || 8;
+          }
+          const cMeta = nextJob.cloudRenderMeta || {};
+          let engineScripts = null;
+          if (cMeta.rawCloudItem && typeof svc.ensureCloudEngineScripts === 'function') {
+            try {
+              engineScripts = await svc.ensureCloudEngineScripts(cMeta.baseUrl || svc.DEFAULT_CLOUD_BASE, CLOUD_STYLE_CACHE_DIR());
+            } catch (_) {}
+          }
+          const renderRes = await renderCloudSubtitleOverlayWithElectron({
+            width: Number(task.width) || 1080,
+            height: Number(task.height) || 1920,
+            fps: Number(task.fps) || 30,
+            duration: estDur,
+            segments: segsForCanvas,
+            subtitle: task.subtitle || {},
+            rawCloudItem: cMeta.rawCloudItem || null,
+            slotType: cMeta.slotType || 'subtitle',
+            localFontFiles: cMeta.localFontFiles || [],
+            engineScripts,
+            baseUrl: cMeta.baseUrl || svc.DEFAULT_CLOUD_BASE,
+            tempDir: tmpDir,
+            onProgress: (ratio) => {
+              nextJob.progress = Math.max(nextJob.progress || 5, Math.min(48, Math.round(6 + ratio * 40)));
+              broadcastStudioQueue();
+            }
+          });
+          if (renderRes && renderRes.ok && renderRes.overlayMovPath && fs.existsSync(renderRes.overlayMovPath)) {
+            tempCanvasSubMov = renderRes.overlayMovPath;
+            nextJob.renderEngine = renderRes.engineUsed || 'canvas';
+            nextJob.renderDiag = renderRes.diagText || '';
+            broadcastStudioQueue();
+            if (!Array.isArray(task.overlays)) task.overlays = [];
+            const firstTextcardIdx = task.overlays.findIndex((o) => String(o?.type || '').toLowerCase() === 'textcard');
+            const canvasOverlayObj = {
+              id: 'velox_chromium_canvas_sub',
+              type: 'video',
+              content: tempCanvasSubMov,
+              no_loop: true,
+              x: 0,
+              y: 0,
+              w: Number(task.width) || 1080,
+              h: Number(task.height) || 1920,
+              scale: 1,
+              opacity: 255,
+              start: 0,
+              end: 9999,
+              blend_mode: 'source-over'
+            };
+            if (firstTextcardIdx >= 0) task.overlays.splice(firstTextcardIdx, 0, canvasOverlayObj);
+            else task.overlays.push(canvasOverlayObj);
+
+            task.show_subtitle = false;
+            if (!task.duration && !task.audioPath) task.duration = Number(estDur.toFixed(3));
+          }
+        }
+      } catch (canvasErr) {
+        nextJob.renderEngine = 'ass-fallback';
+        nextJob.renderDiag = String(canvasErr?.message || canvasErr).slice(0, 260);
+        try {
+          fs.writeFileSync(path.join(app.getPath('userData'), 'subrender-last.log'), `[${new Date().toISOString()}] ASS-FALLBACK: ${nextJob.renderDiag}\n`, 'utf8');
+        } catch (_) {}
+        broadcastStudioQueue();
+        console.warn('[Velo X] Route-A Chromium subtitle render fallback to ASS:', canvasErr?.message || canvasErr);
+      }
+    }
 
     fs.writeFileSync(taskJsonPath, JSON.stringify(task, null, 2), 'utf8');
 
@@ -3277,7 +3853,8 @@ async function processStudioQueue() {
         outBuf += s;
         const pm = s.match(/(\d+(?:\.\d+)?)%/);
         if (pm) {
-          nextJob.progress = Math.min(95, Math.max(10, Math.round(parseFloat(pm[1]))));
+          const cliPct = Math.round(parseFloat(pm[1]));
+          nextJob.progress = Math.min(95, Math.max(nextJob.progress || 10, tempCanvasSubMov ? Math.round(48 + cliPct * 0.47) : cliPct));
           broadcastStudioQueue();
         }
       });
@@ -3306,10 +3883,12 @@ async function processStudioQueue() {
     nextJob.error = err.message || String(err);
     nextJob.finishedAt = new Date().toISOString();
   } finally {
+    if (reservedOutKey) reservedStudioOutputPaths.delete(reservedOutKey);
     try { if (fs.existsSync(taskJsonPath)) fs.unlinkSync(taskJsonPath); } catch (_) {}
-    studioQueueRunning = false;
+    try { if (tempCanvasSubMov && fs.existsSync(tempCanvasSubMov)) fs.unlinkSync(tempCanvasSubMov); } catch (_) {}
+    studioActiveWorkers = Math.max(0, studioActiveWorkers - 1);
     broadcastStudioQueue();
-    setTimeout(() => processStudioQueue(), 300);
+    setTimeout(() => processStudioQueue(), 250);
   }
 }
 
@@ -3432,14 +4011,38 @@ ipcMain.handle('studio:enqueueJob', async (_event, payload = {}) => {
 
 ipcMain.handle('studio:getQueue', async () => ({
   ok: true,
-  running: studioQueueRunning,
+  running: studioActiveWorkers > 0,
+  activeWorkers: studioActiveWorkers,
+  maxConcurrency: getEffectiveStudioMaxConcurrency(),
   queue: studioQueue
 }));
 
 ipcMain.handle('studio:clearQueue', async () => {
-  studioQueue = studioQueue.filter(j => j.status === 'running');
+  studioQueue = studioQueue.filter((j) => j.status === 'running' || j.status === 'queued');
   broadcastStudioQueue();
   return { ok: true };
+});
+
+ipcMain.handle('studio:getSettings', async () => ({
+  ok: true,
+  settings: loadStudioRuntimeSettings()
+}));
+
+ipcMain.handle('studio:saveSettings', async (_event, payload = {}) => {
+  const saved = saveStudioRuntimeSettings(payload || {});
+  studioMaxConcurrency = saved.maxConcurrency;
+  broadcastStudioQueue();
+  processStudioQueue();
+  return { ok: true, settings: saved };
+});
+
+ipcMain.handle('studio:setConcurrency', async (_event, payload = {}) => {
+  const n = Math.max(1, Math.min(4, parseInt(payload?.maxConcurrency ?? payload, 10) || 1));
+  const saved = saveStudioRuntimeSettings({ maxConcurrency: n });
+  studioMaxConcurrency = saved.maxConcurrency;
+  broadcastStudioQueue();
+  processStudioQueue();
+  return { ok: true, maxConcurrency: saved.maxConcurrency };
 });
 
 ipcMain.handle('studio:getBgmLedger', async () => ({ ok: true, ledger: readBgmLedger() }));
@@ -3574,6 +4177,368 @@ ipcMain.handle('cloud:pickAnyFile', async (_event, payload = {}) => {
   return { ok: true, filePath, textContent };
 });
 
+function getCloudMediaCacheDir() {
+  const dir = path.join(app.getPath('userData'), 'cloud-media-cache');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function guessExtFromMimeAndUrl(contentType = '', contentDisp = '', rawUrl = '', fallbackKind = 'video') {
+  const dispMatch = String(contentDisp || '').match(/filename\*?=(?:UTF-8''|")?([^";\r\n]+)/i);
+  if (dispMatch && dispMatch[1]) {
+    const ext = path.extname(decodeURIComponent(dispMatch[1].replace(/"/g, '').trim())).toLowerCase();
+    if (ext && ext.length <= 6) return ext;
+  }
+  const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+  const mimeMap = {
+    'video/mp4': '.mp4',
+    'video/quicktime': '.mov',
+    'video/webm': '.webm',
+    'video/x-matroska': '.mkv',
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'audio/mpeg': '.mp3',
+    'audio/mp3': '.mp3',
+    'audio/wav': '.wav',
+    'audio/x-wav': '.wav',
+    'audio/mp4': '.m4a',
+    'audio/aac': '.aac',
+    'audio/ogg': '.ogg',
+    'text/plain': '.txt',
+    'application/x-subrip': '.srt'
+  };
+  if (mimeMap[ct]) return mimeMap[ct];
+  try {
+    const urlExt = path.extname(new URL(rawUrl).pathname).toLowerCase();
+    if (urlExt && urlExt.length <= 6 && /^\.[a-z0-9]+$/i.test(urlExt)) return urlExt;
+  } catch (_) {}
+  if (fallbackKind === 'audio' || fallbackKind === 'bgm') return '.mp3';
+  if (fallbackKind === 'text') return '.txt';
+  if (fallbackKind === 'image') return '.png';
+  return '.mp4';
+}
+
+async function downloadRemoteCloudMedia(rawInput, fallbackKind = 'video') {
+  const raw = String(rawInput || '').trim();
+  if (!raw) return '';
+  if (!/^https?:\/\//i.test(raw)) return raw; // Already a local path
+
+  const cacheDir = getCloudMediaCacheDir();
+  const hash = crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16);
+  // Check existing cached file with same hash
+  try {
+    const existing = fs.readdirSync(cacheDir).find((f) => f.startsWith(`cm_${hash}.`));
+    if (existing) {
+      const full = path.join(cacheDir, existing);
+      const st = fs.statSync(full);
+      if (st.isFile() && st.size > 128) return full;
+    }
+  } catch (_) {}
+
+  let buf = null;
+  let contentType = '';
+  let contentDisp = '';
+
+  const driveId = extractDriveFileId(raw);
+  if (driveId) {
+    // 1) Prefer Service Account Drive API v3 (works for private shared files without confirm wall)
+    if (loadServiceAccountCreds()) {
+      try {
+        const token = await getGoogleServiceAccountToken();
+        const metaResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${driveId}?fields=name,mimeType&supportsAllDrives=true`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (metaResp.ok) {
+          const meta = await metaResp.json().catch(() => ({}));
+          if (meta.mimeType) contentType = meta.mimeType;
+          if (meta.name) contentDisp = `filename="${meta.name}"`;
+        }
+        const fileResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${driveId}?alt=media&supportsAllDrives=true`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (fileResp.ok) {
+          if (!contentType) contentType = fileResp.headers.get('content-type') || '';
+          buf = Buffer.from(await fileResp.arrayBuffer());
+        }
+      } catch (_) {}
+    }
+
+    // 2) Fallback: public Google Drive download endpoints (including large-file usercontent bypass)
+    if (!buf) {
+      const urlsToTry = [
+        `https://drive.usercontent.google.com/download?id=${driveId}&export=download&confirm=t`,
+        `https://drive.google.com/uc?export=download&confirm=t&id=${driveId}`
+      ];
+      for (const u of urlsToTry) {
+        try {
+          const resp = await fetch(u, {
+            redirect: 'follow',
+            headers: { 'User-Agent': `Velo-X/${app.getVersion()}` }
+          });
+          if (!resp.ok) continue;
+          const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('text/html') && fallbackKind !== 'text') continue;
+          const arr = Buffer.from(await resp.arrayBuffer());
+          if (arr.length > 128) {
+            buf = arr;
+            contentType = ct;
+            contentDisp = resp.headers.get('content-disposition') || '';
+            break;
+          }
+        } catch (_) {}
+      }
+    }
+    if (!buf) {
+      throw new Error(`无法下载 Google Drive 文件 (${driveId})，请将文件设为「知道链接的任何人可查看」或导入服务账号密钥`);
+    }
+  } else {
+    const parsed = new URL(raw);
+    const h = parsed.hostname.toLowerCase();
+    if (h === 'localhost' || h === '::1' || /^127\./.test(h)) {
+      throw new Error('不支持下载本机回环地址');
+    }
+    const resp = await fetch(raw, {
+      redirect: 'follow',
+      headers: { 'User-Agent': `Velo-X/${app.getVersion()}` }
+    });
+    if (!resp.ok) {
+      throw new Error(`下载云端素材失败 (HTTP ${resp.status})`);
+    }
+    contentType = resp.headers.get('content-type') || '';
+    contentDisp = resp.headers.get('content-disposition') || '';
+    buf = Buffer.from(await resp.arrayBuffer());
+  }
+
+  if (!buf || buf.length < 32) {
+    throw new Error(`云端素材内容为空: ${raw.slice(0, 60)}`);
+  }
+
+  const ext = guessExtFromMimeAndUrl(contentType, contentDisp, raw, fallbackKind);
+  const destPath = path.join(cacheDir, `cm_${hash}${ext}`);
+  fs.writeFileSync(destPath, buf);
+  return destPath;
+}
+
+ipcMain.handle('cloud:listFolderFiles', async (_event, payload = {}) => {
+  try {
+    let dirPath = String(payload.dirPath || '').trim();
+    const kind = String(payload.kind || 'video');
+    if (!dirPath) {
+      const titleMap = {
+        video: '选择背景视频/图片素材文件夹',
+        audio: '选择人声配音文件夹',
+        bgm: '选择 BGM 背景音乐文件夹',
+        text: '选择文案/字幕 (.txt / .srt) 文件夹'
+      };
+      const picked = await dialog.showOpenDialog(mainWindow, {
+        title: titleMap[kind] || '选择素材文件夹',
+        properties: ['openDirectory']
+      });
+      if (picked.canceled || !picked.filePaths?.[0]) return { ok: false, canceled: true };
+      dirPath = picked.filePaths[0];
+    }
+    if (!fs.existsSync(dirPath)) return { ok: false, error: '文件夹不存在' };
+
+    const extsMap = {
+      video: new Set(['.mp4', '.mov', '.mkv', '.m4v', '.webm', '.avi', '.jpg', '.jpeg', '.png', '.webp', '.bmp']),
+      audio: new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus']),
+      bgm: new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus']),
+      text: new Set(['.txt', '.srt', '.md'])
+    };
+    const allowed = extsMap[kind] || extsMap.video;
+
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    const files = [];
+    for (const ent of entries) {
+      if (!ent.isFile() || ent.name.startsWith('.')) continue;
+      const ext = path.extname(ent.name).toLowerCase();
+      if (!allowed.has(ext)) continue;
+      const full = path.join(dirPath, ent.name);
+      const item = {
+        name: ent.name,
+        stem: ent.name.slice(0, ent.name.length - ext.length),
+        ext,
+        path: full,
+        isImage: ['.jpg', '.jpeg', '.png', '.webp', '.bmp'].includes(ext),
+        isSrt: ext === '.srt',
+        textContent: ''
+      };
+      if (kind === 'text' && ext !== '.srt') {
+        try {
+          item.textContent = fs.readFileSync(full, 'utf8').replace(/^\uFEFF/, '').trim();
+        } catch (_) {}
+      }
+      files.push(item);
+    }
+    files.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+    return { ok: true, dirPath, files };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err), files: [] };
+  }
+});
+
+ipcMain.handle('cloud:createPressTemplate', async () => {
+  const XLSX = loadXlsxModule();
+  if (!XLSX) {
+    return { ok: false, error: '未安装 xlsx 模块，请在项目目录运行 npm install' };
+  }
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: '保存智能压制工作台标准任务表模板 (.xlsx)',
+    defaultPath: `VeloX-智能压制任务表-${new Date().toISOString().slice(0, 10)}.xlsx`,
+    filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }]
+  });
+  if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+
+  const aoa = [
+    ['序号', '背景素材(本地或云端链接)', '人声配音(本地或云端链接)', '文案/字幕(可选，留空不加字幕)', '字幕样式', '粒子特效', '动态边框', '动画元素', 'BGM配乐(留空自动抽曲)', '水印语言', '导出时长(秒,留空跟人声/默认8秒)', '输出名(留空默认文案前20字)', '状态', '备注'],
+    ['001', 'https://drive.google.com/file/d/替换为图片ID/view', '', '', '', 'E-1308', 'E-1323', '', '自动', '乌语', '8', '纯图加粒子8秒示例', '待压制', '纯图片+粒子无需文案和人声，默认导出8秒'],
+    ['002', 'https://drive.google.com/file/d/替换为视频或图片ID/view', 'https://drive.google.com/file/d/替换为人声MP3的ID/view', '粘贴要生成的字幕文案（不需要字幕可完全留空）', 'S-1100', 'E-1308', 'E-1323', 'E-1294', '', '俄语', '', '', '', '有人声配音时留空时长即自动跟随人声长度']
+  ];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = [
+    { wch: 8 }, { wch: 42 }, { wch: 36 }, { wch: 38 }, { wch: 11 },
+    { wch: 11 }, { wch: 11 }, { wch: 11 }, { wch: 22 }, { wch: 10 },
+    { wch: 20 }, { wch: 24 }, { wch: 10 }, { wch: 30 }
+  ];
+  XLSX.utils.book_append_sheet(wb, ws, '压制任务表');
+  XLSX.writeFile(wb, res.filePath);
+  return { ok: true, filePath: res.filePath };
+});
+
+ipcMain.handle('cloud:importPressTable', async (_event, payload = {}) => {
+  try {
+    const mode = String(payload.sourceMode || 'excel');
+    const onlyPending = Boolean(payload.onlyPending);
+    let rows = [];
+
+    if (mode === 'excel') {
+      const fp = String(payload.excelFilePath || '').trim();
+      if (!fp || !fs.existsSync(fp)) return { ok: false, error: '请先选择有效的 Excel (.xlsx) 文件' };
+      const XLSX = loadXlsxModule();
+      if (!XLSX) return { ok: false, error: '未安装 xlsx 模块，请先运行 npm install' };
+      const wb = XLSX.readFile(fp);
+      const sheetName = (payload.sheetTabName && wb.SheetNames.includes(payload.sheetTabName))
+        ? payload.sheetTabName
+        : wb.SheetNames[0];
+      rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: '' });
+    } else if (mode === 'gsheet_sa') {
+      const sheetId = extractSpreadsheetId(payload.cloudSheetUrl);
+      if (!sheetId) return { ok: false, error: '请填写有效的 Google 表格链接' };
+      const token = await getGoogleServiceAccountToken();
+      let tabName = String(payload.sheetTabName || '').trim();
+      if (!tabName) {
+        const metaResp = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        const metaJson = await metaResp.json().catch(() => ({}));
+        if (!metaResp.ok) return { ok: false, error: `读取表格失败 (${metaResp.status})，请确认已将表格共享给服务账号邮箱` };
+        tabName = metaJson?.sheets?.[0]?.properties?.title || 'Sheet1';
+      }
+      const range = `'${tabName.replace(/'/g, "''")}'!A1:Z1000`;
+      const valResp = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(range)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const valJson = await valResp.json().catch(() => ({}));
+      if (!valResp.ok) return { ok: false, error: `读取失败: ${valJson?.error?.message || valResp.status}` };
+      rows = Array.isArray(valJson.values) ? valJson.values : [];
+    } else {
+      const csvUrl = buildGoogleSheetCsvUrl(payload.cloudSheetUrl);
+      if (!csvUrl) return { ok: false, error: '请先填写 Google 表格链接' };
+      const resp = await fetch(csvUrl, { redirect: 'follow', headers: { 'User-Agent': `Velo-X/${app.getVersion()}` } });
+      if (!resp.ok) return { ok: false, error: `拉取表格失败 (HTTP ${resp.status})` };
+      const text = await resp.text();
+      if (text.trim().startsWith('<!DOCTYPE html') || text.trim().startsWith('<html')) {
+        return { ok: false, error: '该谷歌表未开启公开查看，请切换「原生谷歌表直连」或开启查看权限' };
+      }
+      rows = parseCsvRows(text).filter((r) => r.some((c) => String(c || '').trim() !== ''));
+    }
+
+    if (!Array.isArray(rows) || rows.length < 2) {
+      return { ok: false, error: '表格内容为空或缺少数据行' };
+    }
+
+    const headers = rows[0].map((h) => String(h || '').trim().toLowerCase());
+    const findCol = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
+    const idxMedia = findCol(['背景素材', '背景', '视频', '图片', '素材', 'media', 'video', 'bg']);
+    const idxAudio = findCol(['人声', '配音', '音频', 'voice', 'audio']);
+    const idxScript = findCol(['文案', '字幕内容', '脚本', '台词', 'script', 'text', 'srt']);
+    const idxSub = findCol(['字幕样式', '字幕编号', 'subtitle']);
+    const idxPart = findCol(['粒子', 'particle']);
+    const idxBord = findCol(['边框', 'border']);
+    const idxElem = findCol(['动画元素', '元素', 'element']);
+    const idxBgm = findCol(['bgm', '配乐', '音乐', 'music']);
+    const idxWm = findCol(['水印', 'watermark', '语言']);
+    const idxDur = findCol(['时长', '秒数', 'duration', 'seconds', 'sec']);
+    const idxOut = findCol(['输出名', '文件名', '标题', 'output', 'name', 'title']);
+    const idxStatus = findCol(['状态', 'status']);
+
+    const tasks = [];
+    for (let i = 1; i < rows.length; i += 1) {
+      const r = rows[i] || [];
+      const mediaRaw = String((idxMedia >= 0 ? r[idxMedia] : r[1]) || '').trim();
+      const audioRaw = String((idxAudio >= 0 ? r[idxAudio] : r[2]) || '').trim();
+      const scriptRaw = String((idxScript >= 0 ? r[idxScript] : r[3]) || '').trim();
+      if (!mediaRaw && !scriptRaw && !audioRaw) continue;
+
+      const stRaw = String((idxStatus >= 0 ? r[idxStatus] : '') || '').trim().toLowerCase();
+      if (onlyPending && !(stRaw === '待压制' || stRaw === '待制作' || stRaw === 'pending' || stRaw === 'todo')) {
+        continue;
+      }
+
+      const isImg = /\.(jpg|jpeg|png|webp|bmp)(?:[?#]|$)/i.test(mediaRaw);
+      const isSrt = /\.srt(?:[?#]|$)/i.test(scriptRaw);
+      const bgmRaw = String((idxBgm >= 0 ? r[idxBgm] : '') || '').trim();
+      let bgmMode = 'auto';
+      let bgmPath = '';
+      if (/^(无|关|关闭|none|off)$/i.test(bgmRaw)) {
+        bgmMode = 'none';
+      } else if (bgmRaw && !/^(自动|随机|auto|random)$/i.test(bgmRaw)) {
+        bgmMode = 'custom';
+        bgmPath = bgmRaw;
+      }
+
+      const wmRaw = String((idxWm >= 0 ? r[idxWm] : '') || '').trim().toLowerCase();
+      let watermarkLang = 'auto';
+      if (wmRaw.includes('乌') || wmRaw === 'uk') watermarkLang = 'uk';
+      else if (wmRaw.includes('俄') || wmRaw === 'ru') watermarkLang = 'ru';
+      else if (wmRaw.includes('自') || wmRaw === 'custom') watermarkLang = 'custom';
+      else if (wmRaw.includes('无') || wmRaw.includes('关') || wmRaw === 'none') watermarkLang = 'none';
+
+      const outName = String((idxOut >= 0 ? r[idxOut] : '') || '').trim();
+      const rawDur = idxDur >= 0 ? parseFloat(String(r[idxDur] || '').replace(/[^0-9.]/g, '')) : NaN;
+      const durationSec = Number.isFinite(rawDur) && rawDur >= 1 && rawDur <= 600 ? rawDur : '';
+      tasks.push({
+        videoPath: isImg ? '' : mediaRaw,
+        bgPath: isImg ? mediaRaw : '',
+        audioPath: audioRaw,
+        srtPath: isSrt ? scriptRaw : '',
+        scriptText: isSrt ? '' : scriptRaw,
+        subtitleCode: String((idxSub >= 0 ? r[idxSub] : '') || '').trim().toUpperCase(),
+        particleCode: String((idxPart >= 0 ? r[idxPart] : '') || '').trim().toUpperCase(),
+        borderCode: String((idxBord >= 0 ? r[idxBord] : '') || '').trim().toUpperCase(),
+        elementCode: String((idxElem >= 0 ? r[idxElem] : '') || '').trim().toUpperCase(),
+        bgmMode,
+        bgmPath,
+        watermarkLang,
+        durationSec,
+        nameMode: outName ? 'custom' : '',
+        outputName: outName
+      });
+    }
+
+    return { ok: true, tasks };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err), tasks: [] };
+  }
+});
+
 ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
   try {
     const svc = getCloudWorkbenchService();
@@ -3591,39 +4556,91 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
       overlays: []
     };
 
-    if (media.videoPath) taskData.videoPath = media.videoPath;
-    else if (media.bgPath) taskData.bgPath = media.bgPath;
-    else throw new Error('缺少背景视频或背景图片');
-
-    if (media.audioPath) {
-      taskData.audioPath = media.audioPath;
-      taskData.bgVolume = Number.isFinite(Number(payload.bgVolume)) ? Number(payload.bgVolume) : 0;
-      taskData.voiceVolume = Number.isFinite(Number(payload.voiceVolume)) ? Number(payload.voiceVolume) : 1;
+    // 0) 自动识别并静默下载云端图片/视频/人声/BGM/字幕链接到本地缓存
+    const rawPrimary = String(media.videoPath || media.bgPath || '').trim();
+    if (!rawPrimary) throw new Error('缺少背景视频或背景图片');
+    const localPrimary = await downloadRemoteCloudMedia(rawPrimary, media.bgPath ? 'image' : 'video');
+    const isPrimaryImage = /\.(jpg|jpeg|png|webp|bmp)$/i.test(localPrimary);
+    if (isPrimaryImage) {
+      taskData.bgPath = localPrimary;
+    } else {
+      // 关键修复：videokit-cli.cjs 校验 contentVideoPath / bgPath，不认 videoPath
+      taskData.contentVideoPath = localPrimary;
     }
 
-    if (media.bgmPath && fs.existsSync(media.bgmPath)) {
-      taskData.bgmPath = media.bgmPath;
-      taskData.bgmVolume = Number.isFinite(Number(payload.bgmVolume)) ? Number(payload.bgmVolume) : 0.16;
+    // 时长规则：1) 单行手动填了固定秒数 -> 按手动秒数；2) 有人声配音 -> 跟随人声时长；3) 视频自带原声 -> 跟随视频原声；4) 无人声(如纯图+粒子或无声素材) -> 默认8秒(可自行修改)
+    const customDurationSec = Number(payload.durationSec);
+    const hasCustomDuration = Number.isFinite(customDurationSec) && customDurationSec >= 0.5 && customDurationSec <= 600;
+    const defaultNoVoiceSec = Number.isFinite(Number(payload.defaultDurationSec)) && Number(payload.defaultDurationSec) >= 0.5
+      ? Math.min(600, Number(payload.defaultDurationSec))
+      : 8;
+
+    let localAudioPath = '';
+    let hasAnyVoice = false;
+    if (media.audioPath && String(media.audioPath).trim()) {
+      localAudioPath = await downloadRemoteCloudMedia(media.audioPath, 'audio');
+      taskData.audioPath = localAudioPath;
+      taskData.bgVolume = Number.isFinite(Number(payload.bgVolume)) ? Number(payload.bgVolume) : 0;
+      taskData.voiceVolume = Number.isFinite(Number(payload.voiceVolume)) ? Number(payload.voiceVolume) : 1;
+      hasAnyVoice = true;
+    } else if (!isPrimaryImage && typeof svc.probeHasAudioStream === 'function' && svc.probeHasAudioStream(localPrimary)) {
+      // 背景视频自带音轨时自动保留原声并跟随其时长
+      taskData.audioPath = localPrimary;
+      taskData.voiceVolume = 1;
+      hasAnyVoice = true;
+    }
+
+    if (hasCustomDuration) {
+      taskData.duration = Number(customDurationSec.toFixed(3));
+    } else if (!hasAnyVoice) {
+      // 无独立人声也无视频原声（如：图片直接加粒子/边框/元素）-> 使用默认时长（默认 8 秒，可自行修改）
+      taskData.duration = Number(defaultNoVoiceSec.toFixed(3));
+    }
+
+    if (media.bgmPath && String(media.bgmPath).trim()) {
+      const localBgm = await downloadRemoteCloudMedia(media.bgmPath, 'bgm');
+      if (localBgm && fs.existsSync(localBgm)) {
+        taskData.bgmPath = localBgm;
+        taskData.bgmVolume = Number.isFinite(Number(payload.bgmVolume)) ? Number(payload.bgmVolume) : 0.16;
+      }
     } else if (payload.useAutoBgm && payload.bgmDir) {
       taskData.bgmPath = '__AUTO_BGM__';
       taskData.bgmVolume = Number.isFinite(Number(payload.bgmVolume)) ? Number(payload.bgmVolume) : 0.16;
     }
 
-    // 1) Resolve cloud subtitle style (S-* / O-*) from its exact origin website
+    // 1) Resolve cloud subtitle style (S-* / O-*) from its exact origin website (with full RU/UK Cyrillic font auto-matching)
+    const rawScriptHint = String(payload.scriptText || media.scriptText || '').trim();
+    const forceFont = String(payload.subtitleFontOverride || recipe.fontOverride || '').trim();
     const subCode = String(recipe.subtitleCode || '').trim().toUpperCase();
+    let cloudRenderMeta = { subCode, rawCloudItem: null, slotType: 'subtitle', localFontFiles: [] };
     if (subCode) {
       const subRes = await svc.resolveCloudItem(recipe.subtitleUrl || baseUrl, subCode, cacheDir);
-      taskData.subtitle = svc.convertCloudStyleToSubtitleConfig(subRes.item);
+      cloudRenderMeta = {
+        subCode,
+        baseUrl: subRes.baseUrl || recipe.subtitleUrl || baseUrl,
+        rawCloudItem: subRes.item || null,
+        slotType: subRes.slotType || 'subtitle',
+        localFontFiles: subRes.localFontFiles || []
+      };
+      taskData.subtitle = svc.convertCloudStyleToSubtitleConfig(subRes.item, {
+        scriptText: rawScriptHint,
+        localFontFiles: subRes.localFontFiles || [],
+        forceFont,
+        preferCyrillic: true
+      });
     } else {
+      const defaultFont = (forceFont && forceFont !== 'auto') ? forceFont : 'Montserrat';
       taskData.subtitle = {
-        font_family: 'Roboto',
-        fontsize: 68,
+        font_family: defaultFont,
+        fontsize: 72,
         bold: true,
         color_text: '#FFFFFF',
         color_outline: '#000000',
-        border_width: 3,
-        pos_y: 1380,
-        animation: 'fade'
+        border_width: 4,
+        shadow_blur: 4,
+        pos_y: 0.72,
+        anim_in_type: 'fade',
+        anim_out_type: 'fade'
       };
     }
 
@@ -3636,23 +4653,65 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
     const overlayCodes = overlaySpecs.map((x) => String(x.code).trim().toUpperCase());
     for (const ovEntry of overlaySpecs) {
       const ovRes = await svc.resolveCloudItem(ovEntry.url, ovEntry.code, cacheDir);
-      if (ovRes.localWebmPath) {
-        const spec = svc.buildCloudOverlaySpec(ovRes.item, ovRes.localWebmPath, ovRes.slotType);
+      const ovMedia = ovRes.localWebmPath || ovRes.localImagePath || '';
+      if (ovMedia) {
+        const spec = svc.buildCloudOverlaySpec(ovRes.item, ovMedia, ovRes.slotType);
         if (spec) taskData.overlays.push(spec);
       }
     }
 
-    // 3) Subtitles: prefer .srt if present, otherwise auto-generate timed segments from plain-text script
-    const scriptText = String(payload.scriptText || media.scriptText || '').trim();
-    if (media.srtPath && fs.existsSync(media.srtPath)) {
-      taskData.srtPath = media.srtPath;
-    } else if (scriptText) {
-      const refMedia = media.audioPath || media.videoPath || '';
-      const gen = svc.generateSegmentsFromPlainText(scriptText, refMedia, {
-        secPerLine: Number(payload.secPerLine) || 2.6
-      });
-      if (gen.segments.length > 0) {
-        taskData.segments = gen.segments;
+    // 3) Subtitles (完全可选：留空不生成字幕；有文案且有人声/原声时自动做静音停顿检测对齐)
+    let localSrtPath = '';
+    if (media.srtPath && String(media.srtPath).trim()) {
+      localSrtPath = await downloadRemoteCloudMedia(media.srtPath, 'text');
+    }
+    let scriptText = String(payload.scriptText || media.scriptText || '').trim();
+    if (!localSrtPath && /^https?:\/\/\S+$/i.test(scriptText)) {
+      try {
+        const dlTxt = await downloadRemoteCloudMedia(scriptText, 'text');
+        if (dlTxt && /\.srt$/i.test(dlTxt)) {
+          localSrtPath = dlTxt;
+          scriptText = '';
+        } else if (dlTxt && fs.existsSync(dlTxt)) {
+          scriptText = fs.readFileSync(dlTxt, 'utf8').replace(/^\uFEFF/, '').trim();
+        }
+      } catch (_) {}
+    }
+
+    if (localSrtPath && fs.existsSync(localSrtPath)) {
+      taskData.srtPath = localSrtPath;
+      taskData.show_subtitle = true;
+    } else {
+      const refMedia = localAudioPath || (!isPrimaryImage ? localPrimary : '');
+      const runtimeCfg = loadStudioRuntimeSettings();
+      const whisperCfg = runtimeCfg.whisperAlign || { mode: 'offline' };
+      let whisperAligned = null;
+
+      // 若用户配置了本机/云端 Whisper 对齐且存在人声音轨，先用词级强制对齐实现 100% 毫秒级匹配
+      if (refMedia && whisperCfg.mode && whisperCfg.mode !== 'offline' && typeof svc.alignScriptWithWhisper === 'function') {
+        if (scriptText || Boolean(payload.autoTranscribeEmpty)) {
+          try {
+            whisperAligned = await svc.alignScriptWithWhisper(scriptText, refMedia, { whisperCfg });
+          } catch (_) {}
+        }
+      }
+
+      if (whisperAligned && Array.isArray(whisperAligned.segments) && whisperAligned.segments.length > 0) {
+        taskData.segments = whisperAligned.segments;
+        taskData.show_subtitle = true;
+      } else if (scriptText) {
+        const gen = svc.generateSegmentsFromPlainText(scriptText, refMedia, {
+          secPerLine: Number(payload.secPerLine) || 2.6,
+          targetDuration: taskData.duration || 0
+        });
+        if (gen.segments.length > 0) {
+          taskData.segments = gen.segments;
+          taskData.show_subtitle = true;
+        } else {
+          taskData.show_subtitle = false;
+        }
+      } else {
+        taskData.show_subtitle = false;
       }
     }
 
@@ -3672,16 +4731,22 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
           id: 'wm_tr_smart',
           type: 'textcard',
           title: trText.trim(),
+          title_text: trText.trim(),
+          title_fontsize: 24,
+          body_fontsize: 24,
+          title_color: '#FFFFFF',
+          body_color: '#FFFFFF',
+          title_align: 'right',
           body_align: 'right',
           position: 'top-right',
+          tight_box: true,
+          card_enabled: false,
+          card_opacity: 0,
           x: 40,
-          y: 52,
+          y: 44,
           w: 1000,
           h: 80,
-          font_size: 24,
-          color: '#FFFFFF',
-          opacity: 205,
-          bg_color: 'rgba(0,0,0,0)'
+          opacity: 215
         });
       }
       if (blText.trim()) {
@@ -3689,16 +4754,22 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
           id: 'wm_bl_smart',
           type: 'textcard',
           title: blText.trim(),
+          title_text: blText.trim(),
+          title_fontsize: 22,
+          body_fontsize: 22,
+          title_color: '#FFFFFF',
+          body_color: '#FFFFFF',
+          title_align: 'left',
           body_align: 'left',
           position: 'bottom-left',
-          x: 44,
+          tight_box: true,
+          card_enabled: false,
+          card_opacity: 0,
+          x: 40,
           y: 1765,
           w: 980,
           h: 110,
-          font_size: 24,
-          color: '#FFFFFF',
-          opacity: 205,
-          bg_color: 'rgba(0,0,0,0)'
+          opacity: 215
         });
       }
     }
@@ -3732,6 +4803,7 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
       accountId: '',
       accountName: '',
       taskData,
+      cloudRenderMeta,
       outputDir: payload.outputDir || '',
       bgmDir: payload.bgmDir || '',
       searchRoots: payload.searchRoots || [],
@@ -3918,7 +4990,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.33 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.43 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -3981,7 +5053,7 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.33: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 🤖 Velo X v0.16.43: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
  * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
@@ -4317,7 +5389,7 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           service: 'Velo X Local Control',
-          version: '0.16.33',
+          version: '0.16.43',
           port: cfg.port,
           paused: Boolean(localControlConfig.paused)
         });
@@ -4667,7 +5739,7 @@ app.whenReady().then(() => {
 });
 
 /* ============================================================================
- * 🖼️ Velo X v0.16.33: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
+ * 🖼️ Velo X v0.16.43: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
  * ============================================================================ */
 ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
   try {
@@ -4735,7 +5807,7 @@ ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
 });
 
 /* ============================================================================
- * 🔄 Velo X v0.16.33: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
+ * 🔄 Velo X v0.16.43: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
  * ============================================================================ */
 const BUILTIN_UPDATER_REPO = 'wangming19910213-sudo/velo-x';
 
@@ -4973,7 +6045,7 @@ ipcMain.handle('updater:revealFile', (_event, filePath) => {
 });
 
 /* ============================================================================
- * 🧩 Velo X v0.16.33: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
+ * 🧩 Velo X v0.16.43: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
  * ============================================================================ */
 const loadedExtBySession = new WeakMap(); // Session -> Set<extPath>
 
@@ -5110,7 +6182,7 @@ ipcMain.handle('extensions:remove', (_event, id) => {
 });
 
 /* ============================================================================
- * 📦 Velo X v0.16.33: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
+ * 📦 Velo X v0.16.43: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
  *    + 云端垫图抓取 + 按日期/需求者分类上传至指定 Google Drive 链接 + 外接网页剪辑器管理
  * ============================================================================ */
 let cachedGoogleAccessToken = { token: '', exp: 0, keyEmail: '' };

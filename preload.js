@@ -42,6 +42,9 @@ contextBridge.exposeInMainWorld('deskAPI', {
   studioEnqueueJob: (payload) => ipcRenderer.invoke('studio:enqueueJob', payload),
   studioGetQueue: () => ipcRenderer.invoke('studio:getQueue'),
   studioClearQueue: () => ipcRenderer.invoke('studio:clearQueue'),
+  studioGetSettings: () => ipcRenderer.invoke('studio:getSettings'),
+  studioSaveSettings: (payload) => ipcRenderer.invoke('studio:saveSettings', payload),
+  studioSetConcurrency: (payload) => ipcRenderer.invoke('studio:setConcurrency', payload),
   studioGetBgmLedger: () => ipcRenderer.invoke('studio:getBgmLedger'),
   studioClearBgmLedger: () => ipcRenderer.invoke('studio:clearBgmLedger'),
   studioPollDropbox: (payload) => ipcRenderer.invoke('studio:pollDropbox', payload),
@@ -59,6 +62,9 @@ contextBridge.exposeInMainWorld('deskAPI', {
   cloudEnqueueSmartJob: (payload) => ipcRenderer.invoke('cloud:enqueueSmartJob', payload),
   cloudPickWatermarkImage: () => ipcRenderer.invoke('cloud:pickWatermarkImage'),
   cloudPickAnyFile: (payload) => ipcRenderer.invoke('cloud:pickAnyFile', payload),
+  cloudListFolderFiles: (payload) => ipcRenderer.invoke('cloud:listFolderFiles', payload),
+  cloudCreatePressTemplate: () => ipcRenderer.invoke('cloud:createPressTemplate'),
+  cloudImportPressTable: (payload) => ipcRenderer.invoke('cloud:importPressTable', payload),
   getPathForFile: (file) => {
     try {
       if (webUtils && typeof webUtils.getPathForFile === 'function' && file) {

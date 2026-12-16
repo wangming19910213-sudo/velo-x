@@ -1,6 +1,6 @@
 {
   "name": "velo-x",
-  "version": "0.16.33",
+  "version": "0.16.43",
   "description": "Velo X 桌面端（Windows & macOS 自动打包）",
   "main": "main.js",
   "scripts": {
@@ -24,6 +24,7 @@
       "main.js",
       "preload.js",
       "viewer-preload.js",
+      "sub-render-preload.js",
       "renderer/**/*",
       "package.json",
       "build/icon.png",

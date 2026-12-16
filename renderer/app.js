@@ -9701,11 +9701,22 @@ function renderStudioQueue(queue = []) {
     el.className = 'studio-queue-item';
     const badge = j.status === 'done' ? '✅ 完成' : j.status === 'running' ? `⏳ 压制中 ${j.progress || 0}%` : j.status === 'error' ? '❌ 失败' : '🕒 排队中';
     const lufsStr = j.metrics?.checked && j.metrics.lufs !== null ? ` · 响度 ${j.metrics.lufs.toFixed(1)} LUFS${j.metrics.fixed ? '(已自动兜底)' : ''}` : '';
+    const engMap = {
+      'advent-native': '🔥 网站原生 Advent 引擎',
+      'vk-kernel-native': '🔥 网站原生 VK 内核',
+      'fallback-canvas': '⚠️ 离线兜底 Canvas',
+      'ass-fallback': '⚠️ ASS 平面兜底'
+    };
+    const engTag = j.renderEngine ? ` · ${engMap[j.renderEngine] || j.renderEngine}` : '';
+    const diagLine = (j.renderEngine && (j.renderEngine === 'fallback-canvas' || j.renderEngine === 'ass-fallback') && j.renderDiag)
+      ? `<div style="font-size:10.5px;color:#fbbf24;margin-top:2px;word-break:break-all;">诊断：${escapeHtml(j.renderDiag.slice(0, 220))}</div>`
+      : '';
     el.innerHTML = `
       <div class="q-head">
-        <strong>${j.title}${j.accountName ? ` · [${j.accountName}]` : ''}</strong>
+        <strong>${j.title}${j.accountName ? ` · [${j.accountName}]` : ''}${engTag}</strong>
         <span>${badge}</span>
       </div>
+      ${diagLine}
       ${j.outputPath && j.status === 'done' ? `<div class="q-ok">输出：${j.outputPath}${lufsStr}</div>` : ''}
       ${j.error ? `<div class="q-err">${j.error}</div>` : ''}
     `;
@@ -9778,11 +9789,30 @@ async function initStudioWorkspace() {
   renderStudioPresetForm();
   renderStudioMemberChips();
 
+  const syncStudioQueueMetaUI = (payload = {}) => {
+    const active = Number(payload?.activeWorkers ?? (Array.isArray(payload?.queue) ? payload.queue.filter((x) => x.status === 'running').length : 0));
+    const maxC = Number(payload?.maxConcurrency) || 1;
+    const badge = document.getElementById('studioQueueConcurrencyBadge');
+    if (badge) badge.textContent = `运行 ${active}/${maxC}`;
+    const sel = document.getElementById('studioConcurrencySelect');
+    if (sel && String(sel.value) !== String(maxC)) sel.value = String(maxC);
+  };
   window.deskAPI.onStudioQueueUpdate?.((payload) => {
     renderStudioQueue(payload?.queue || []);
+    syncStudioQueueMetaUI(payload || {});
   });
   const qRes = await window.deskAPI.studioGetQueue?.();
-  if (qRes?.queue) renderStudioQueue(qRes.queue);
+  if (qRes?.queue) {
+    renderStudioQueue(qRes.queue);
+    syncStudioQueueMetaUI(qRes);
+  }
+  document.getElementById('studioConcurrencySelect')?.addEventListener('change', async (e) => {
+    const n = Math.max(1, Math.min(4, parseInt(e.target.value, 10) || 1));
+    const res = await window.deskAPI.studioSetConcurrency?.({ maxConcurrency: n });
+    if (res && res.ok) {
+      showToast(`⚡ 后台压制并发数已设为同时运行 ${res.maxConcurrency} 个任务`);
+    }
+  });
 
   document.getElementById('studioPresetSelect')?.addEventListener('change', (e) => {
     studioCurrentPresetId = e.target.value;
@@ -13797,8 +13827,8 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
   }
 })();
 
-// ===== 🎬 智能压制工作台 · 全宽表格版（拖拽素材 + 4 站同源自动回填防串台 + 收藏预设 + 自定义输出名 v0.16.33） =====
-(function initSmartWorkbenchTableV1633() {
+// ===== 🎬 智能压制工作台 · 全宽表格版（修复压制校验 + 表头文件夹批量/随机填充 + 云端表格自动下载 + 搜索分类预设库 v0.16.34） =====
+(function initSmartWorkbenchTableV1634() {
   const DEFAULT_SITE = 'https://vn-subtitle-cloud.fb-muse-dad32d.workers.dev/';
   const $ = (id) => document.getElementById(id);
   const toast = (msg, ms = 3000) => {
@@ -13809,7 +13839,9 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     rows: [],
     favorites: [],
     activeRowId: '',
-    defaultNameMode: 'script20', // 'script20' | 'media' | 'audio' | 'custom'
+    defaultNameMode: 'script20',
+    defaultDurationSec: 8,
+    subtitleFontOverride: 'auto',
     wmCustomTr: '',
     wmCustomBl: '',
     wmImgEnable: false,
@@ -13817,9 +13849,17 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     wmImgPos: 'top-right',
     bgVolume: 0,
     bgmVolume: 0.16,
-    selectedSite: DEFAULT_SITE
+    selectedSite: DEFAULT_SITE,
+    importMode: 'excel',
+    importExcelPath: '',
+    importSheetUrl: '',
+    importTabName: '',
+    lastFolderByKind: { video: '', audio: '', text: '', bgm: '' }
   };
-  let rowJobMap = new Map(); // jobId -> rowId
+  let rowJobMap = new Map();
+  let pmActiveCategory = 'all';
+  let editingFavId = '';
+  let savingSourceRow = null;
 
   function getDroppedFilePath(file) {
     if (!file) return '';
@@ -13830,6 +13870,10 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       }
     } catch (_) {}
     return file.path ? String(file.path) : '';
+  }
+
+  function isCloudUrl(val) {
+    return /^https?:\/\//i.test(String(val || '').trim());
   }
 
   function createEmptyRow(partial = {}) {
@@ -13853,11 +13897,12 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       elementCode: '',
       elementUrl: '',
       elementTag: '',
-      bgmMode: 'auto', // 'auto' | 'custom' | 'none'
+      bgmMode: 'auto',
       bgmPath: '',
       bgmVolume: 0.16,
-      watermarkLang: 'auto', // 'auto' | 'uk' | 'ru' | 'custom' | 'none'
-      nameMode: tableState.defaultNameMode || 'script20', // 'script20' | 'media' | 'audio' | 'custom'
+      watermarkLang: 'auto',
+      nameMode: tableState.defaultNameMode || 'script20',
+      durationSec: '',
       outputName: '',
       outputPath: '',
       statusText: '待压制',
@@ -13867,12 +13912,38 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
 
   function shortBase(p) {
     if (!p) return '';
-    const norm = String(p).replace(/\\/g, '/');
+    const s = String(p).trim();
+    if (isCloudUrl(s)) {
+      const m = s.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+      if (m) return `云端文件_${m[1].slice(0, 6)}`;
+      try {
+        const seg = new URL(s).pathname.split('/').filter(Boolean).pop();
+        return seg ? decodeURIComponent(seg) : '云端链接';
+      } catch (_) {
+        return '云端链接';
+      }
+    }
+    const norm = s.replace(/\\/g, '/');
     return norm.split('/').pop() || norm;
   }
 
   function stemOfPath(p) {
     return shortBase(p).replace(/\.[^.]+$/, '').trim();
+  }
+
+  // 长文件名智能中间省略，保留开头和扩展名，防止撑宽挤压右侧列（完整名称放 title 悬停查看）
+  function compactDisplayName(p, maxLen = 15) {
+    const base = shortBase(p);
+    if (!base) return '';
+    const chars = Array.from(base);
+    if (chars.length <= maxLen) return base;
+    const dotIdx = base.lastIndexOf('.');
+    const ext = dotIdx > 0 && base.length - dotIdx <= 6 ? base.slice(dotIdx) : '';
+    const stemChars = Array.from(ext ? base.slice(0, dotIdx) : base);
+    const keepHead = Math.max(4, Math.min(8, maxLen - ext.length - 4));
+    const keepTail = Math.max(2, Math.min(4, maxLen - ext.length - keepHead - 1));
+    if (stemChars.length <= keepHead + keepTail + 1) return base;
+    return `${stemChars.slice(0, keepHead).join('')}…${stemChars.slice(-keepTail).join('')}${ext}`;
   }
 
   function cleanFileNamePart(str) {
@@ -13885,7 +13956,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
 
   function scriptFirst20(text) {
     const cleaned = cleanFileNamePart(text);
-    if (!cleaned) return '';
+    if (!cleaned || isCloudUrl(cleaned)) return '';
     return Array.from(cleaned).slice(0, 20).join('').trim();
   }
 
@@ -13900,7 +13971,6 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     if (mode === 'custom') return fromCustom || fromScript || fromMedia || fromAudio || fallback;
     if (mode === 'media') return fromMedia || fromScript || fromAudio || fromCustom || fallback;
     if (mode === 'audio') return fromAudio || fromMedia || fromScript || fromCustom || fallback;
-    // 默认：文案前20个字符
     return fromScript || fromMedia || fromAudio || fromCustom || fallback;
   }
 
@@ -13923,6 +13993,9 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     tableState.bgmVolume = parseFloat($('swBgmVolInput')?.value || '0.16') || 0.16;
     tableState.selectedSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
     tableState.defaultNameMode = $('swDefaultNameModeSelect')?.value || tableState.defaultNameMode || 'script20';
+    const dVal = parseFloat($('swDefaultDurationInput')?.value || '8');
+    tableState.defaultDurationSec = (Number.isFinite(dVal) && dVal >= 1 && dVal <= 600) ? dVal : 8;
+    tableState.subtitleFontOverride = $('swSubtitleFontSelect')?.value || 'auto';
     try {
       await window.deskAPI?.cloudSaveWorkbenchState?.(tableState);
     } catch (_) {}
@@ -13943,9 +14016,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
 
   function getSyncTargetRows() {
     const checkedRows = tableState.rows.filter((r) => r.checked);
-    // 全选或勾选多行时，自动同步到全部勾选行；仅勾选 1 行时填该行；未勾选任何行时填当前焦点行
-    if (checkedRows.length >= 2) return checkedRows;
-    if (checkedRows.length === 1) return checkedRows;
+    if (checkedRows.length >= 1) return checkedRows;
     const activeRow = tableState.rows.find((r) => r.id === tableState.activeRowId);
     return activeRow ? [activeRow] : (tableState.rows[0] ? [tableState.rows[0]] : []);
   }
@@ -13971,117 +14042,347 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     });
   }
 
-  function renderFavoritesBar() {
-    const listEl = $('swFavList');
-    if (!listEl) return;
-    const favs = Array.isArray(tableState.favorites) ? tableState.favorites : [];
-    if (favs.length === 0) {
-      listEl.innerHTML = '<span class="muted" style="font-size:11px;">暂无收藏预设，在下方任务行末尾点「⭐ 存预设」即可保存当前云端样式组合</span>';
-      return;
-    }
-    listEl.innerHTML = '';
-    favs.forEach((fav) => {
-      const codes = [fav.subtitleCode, fav.particleCode, fav.borderCode, fav.elementCode].filter(Boolean).join(' · ');
-      const chip = document.createElement('div');
-      chip.style.cssText = 'display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:999px;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.38);font-size:11.5px;color:#fef3c7;';
-      chip.title = `点击一键套用到勾选行\n包含样式：${codes || '无'}`;
-
-      const applyBtn = document.createElement('button');
-      applyBtn.type = 'button';
-      applyBtn.textContent = fav.name;
-      applyBtn.style.cssText = 'background:none;border:none;color:#fef3c7;cursor:pointer;font-size:11.5px;font-weight:600;padding:0 2px;';
-      applyBtn.addEventListener('click', () => {
-        const targets = getSyncTargetRows();
-        if (!targets.length) return toast('⚠️ 请先新增任务行');
-        targets.forEach((r) => {
-          ['subtitle', 'particle', 'border', 'element'].forEach((p) => {
-            r[`${p}Code`] = fav[`${p}Code`] || '';
-            r[`${p}Url`] = fav[`${p}Url`] || '';
-            r[`${p}Tag`] = fav[`${p}Tag`] || '';
-          });
-        });
-        saveState();
-        renderTable();
-        toast(`⭐ 已将收藏预设「${fav.name}」套用到 ${targets.length} 个任务行`);
-      });
-      chip.appendChild(applyBtn);
-
-      if (codes) {
-        const sub = document.createElement('span');
-        sub.textContent = `(${codes})`;
-        sub.style.cssText = 'font-size:10px;opacity:0.72;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-        chip.appendChild(sub);
-      }
-
-      const renBtn = document.createElement('button');
-      renBtn.type = 'button';
-      renBtn.textContent = '✏️';
-      renBtn.title = '重命名收藏预设';
-      renBtn.style.cssText = 'background:none;border:none;cursor:pointer;font-size:10.5px;padding:0 2px;opacity:0.8;';
-      renBtn.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        if (!window.showV166Prompt) return;
-        const nextName = await window.showV166Prompt('重命名收藏预设', fav.name, '输入新的预设名称');
-        if (nextName && nextName.trim()) {
-          fav.name = nextName.trim();
-          saveState();
-          renderFavoritesBar();
-          toast(`✏️ 已重命名为「${fav.name}」`);
-        }
-      });
-      chip.appendChild(renBtn);
-
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.textContent = '×';
-      delBtn.title = '删除此收藏预设';
-      delBtn.style.cssText = 'background:none;border:none;color:#fca5a5;cursor:pointer;font-size:12px;padding:0 2px;line-height:1;';
-      delBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        tableState.favorites = (tableState.favorites || []).filter((x) => x.id !== fav.id);
-        saveState();
-        renderFavoritesBar();
-        toast(`🗑️ 已删除收藏预设「${fav.name}」`);
-      });
-      chip.appendChild(delBtn);
-
-      listEl.appendChild(chip);
+  // ===== 📚 可扩展收藏预设库（快捷下拉 + 独立搜索分组管理弹窗） =====
+  function getSortedFavorites() {
+    const favs = Array.isArray(tableState.favorites) ? [...tableState.favorites] : [];
+    return favs.sort((a, b) => {
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+      return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
     });
   }
 
-  async function saveRowAsFavoritePreset(row) {
-    const parts = [row.subtitleCode, row.particleCode, row.borderCode, row.elementCode].filter(Boolean);
-    if (parts.length === 0) {
-      return toast('⚠️ 该行尚未配置任何云端样式编号（字幕/粒子/边框/元素），请先从资源库选款');
-    }
-    const defaultTitle = parts.join(' + ');
-    let presetName = defaultTitle;
-    if (window.showV166Prompt) {
-      const input = await window.showV166Prompt('保存为我的收藏预设', defaultTitle, '输入易记的预设名称（如：爆款金字+樱花）');
-      if (input === null) return;
-      presetName = input.trim() || defaultTitle;
-    }
-    if (!Array.isArray(tableState.favorites)) tableState.favorites = [];
-    tableState.favorites.unshift({
-      id: `fav_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: presetName,
-      subtitleCode: row.subtitleCode || '',
-      subtitleUrl: row.subtitleUrl || '',
-      subtitleTag: row.subtitleTag || '',
-      particleCode: row.particleCode || '',
-      particleUrl: row.particleUrl || '',
-      particleTag: row.particleTag || '',
-      borderCode: row.borderCode || '',
-      borderUrl: row.borderUrl || '',
-      borderTag: row.borderTag || '',
-      elementCode: row.elementCode || '',
-      elementUrl: row.elementUrl || '',
-      elementTag: row.elementTag || '',
-      createdAt: new Date().toISOString()
+  function applyFavoriteToTargets(fav) {
+    if (!fav) return;
+    const targets = getSyncTargetRows();
+    if (!targets.length) return toast('⚠️ 请先新增任务行');
+    targets.forEach((r) => {
+      ['subtitle', 'particle', 'border', 'element'].forEach((p) => {
+        r[`${p}Code`] = fav[`${p}Code`] || '';
+        r[`${p}Url`] = fav[`${p}Url`] || '';
+        r[`${p}Tag`] = fav[`${p}Tag`] || '';
+      });
     });
     saveState();
-    renderFavoritesBar();
-    toast(`⭐ 已保存收藏预设「${presetName}」，点击顶部收藏栏即可一键套用`);
+    renderTable();
+    toast(`⭐ 已将预设「${fav.name}」套用到 ${targets.length} 个任务行`);
+  }
+
+  function renderFavoritesQuickControls() {
+    const favs = getSortedFavorites();
+    const sel = $('swFavQuickSelect');
+    const mgrBtn = $('swOpenPresetMgrBtn');
+    const pmBadge = $('swPmCountBadge');
+    if (mgrBtn) mgrBtn.textContent = `📚 预设库 (${favs.length})`;
+    if (pmBadge) pmBadge.textContent = `${favs.length} 个预设`;
+    if (sel) {
+      sel.innerHTML = `<option value="">⭐ 快速套用预设 (${favs.length})...</option>`;
+      favs.forEach((f) => {
+        const opt = document.createElement('option');
+        opt.value = f.id;
+        const pin = f.pinned ? '📌 ' : '';
+        const grp = f.group ? `[${f.group}] ` : '';
+        const codes = [f.subtitleCode, f.particleCode, f.borderCode, f.elementCode].filter(Boolean).join('+');
+        opt.textContent = `${pin}${grp}${f.name}${codes ? ' (' + codes + ')' : ''}`;
+        sel.appendChild(opt);
+      });
+    }
+  }
+
+  function renderPresetManagerModal() {
+    const favs = getSortedFavorites();
+    const catsWrap = $('swPmCategoryTabs');
+    const listEl = $('swPmList');
+    const kw = ($('swPmSearchInput')?.value || '').trim().toLowerCase();
+    if (!catsWrap || !listEl) return;
+
+    const groupSet = new Set();
+    favs.forEach((f) => { if (f.group) groupSet.add(f.group); });
+    const tabs = [
+      { key: 'all', label: `全部 (${favs.length})` },
+      { key: '__pinned__', label: `📌 置顶 (${favs.filter((f) => f.pinned).length})` },
+      ...Array.from(groupSet).map((g) => ({ key: g, label: `${g} (${favs.filter((f) => f.group === g).length})` }))
+    ];
+    if (!tabs.some((t) => t.key === pmActiveCategory)) pmActiveCategory = 'all';
+
+    catsWrap.innerHTML = '';
+    tabs.forEach((t) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = t.key === pmActiveCategory ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
+      b.textContent = t.label;
+      b.addEventListener('click', () => {
+        pmActiveCategory = t.key;
+        renderPresetManagerModal();
+      });
+      catsWrap.appendChild(b);
+    });
+
+    const filtered = favs.filter((f) => {
+      if (pmActiveCategory === '__pinned__' && !f.pinned) return false;
+      if (pmActiveCategory !== 'all' && pmActiveCategory !== '__pinned__' && (f.group || '') !== pmActiveCategory) return false;
+      if (kw) {
+        const hay = [f.name, f.group, f.subtitleCode, f.particleCode, f.borderCode, f.elementCode].join(' ').toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = '<div class="muted" style="text-align:center;padding:28px;font-size:12px;">暂无匹配的收藏预设。在表格行末尾点「⭐ 存预设」即可添加。</div>';
+      return;
+    }
+
+    listEl.innerHTML = '';
+    filtered.forEach((f) => {
+      const card = document.createElement('div');
+      card.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:9px;background:rgba(30,41,59,0.62);border:1px solid rgba(148,163,184,0.2);flex-wrap:wrap;';
+      const pills = [
+        f.subtitleCode ? `<span class="badge" style="font-size:10.5px;">💬 ${escapeHtml(f.subtitleCode)}</span>` : '',
+        f.particleCode ? `<span class="badge" style="font-size:10.5px;">✨ ${escapeHtml(f.particleCode)}</span>` : '',
+        f.borderCode ? `<span class="badge" style="font-size:10.5px;">🖼️ ${escapeHtml(f.borderCode)}</span>` : '',
+        f.elementCode ? `<span class="badge" style="font-size:10.5px;">🎀 ${escapeHtml(f.elementCode)}</span>` : ''
+      ].filter(Boolean).join(' ');
+
+      card.innerHTML = `
+        <div style="flex:1;min-width:240px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            ${f.pinned ? '<span style="color:#fbbf24;">📌</span>' : ''}
+            <strong style="font-size:13px;">${escapeHtml(f.name)}</strong>
+            ${f.group ? `<span class="badge" style="font-size:10px;color:#7dd3fc;background:rgba(56,189,248,0.14);">${escapeHtml(f.group)}</span>` : ''}
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:5px;">${pills || '<span class="muted">无样式编号</span>'}</div>
+        </div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          <button type="button" class="btn-primary xs-btn pm-apply">⚡ 套用到勾选行</button>
+          <button type="button" class="btn-ghost xs-btn pm-pin">${f.pinned ? '取消置顶' : '📌 置顶'}</button>
+          <button type="button" class="btn-secondary xs-btn pm-edit">✏️ 改名/分组</button>
+          <button type="button" class="btn-ghost xs-btn pm-del" style="color:#fca5a5;">🗑</button>
+        </div>
+      `;
+
+      card.querySelector('.pm-apply')?.addEventListener('click', () => {
+        applyFavoriteToTargets(f);
+        $('swPresetManagerModal')?.classList.add('hidden');
+      });
+      card.querySelector('.pm-pin')?.addEventListener('click', () => {
+        f.pinned = !f.pinned;
+        saveState();
+        renderFavoritesQuickControls();
+        renderPresetManagerModal();
+      });
+      card.querySelector('.pm-edit')?.addEventListener('click', () => openSaveFavModal(null, f));
+      card.querySelector('.pm-del')?.addEventListener('click', () => {
+        tableState.favorites = (tableState.favorites || []).filter((x) => x.id !== f.id);
+        saveState();
+        renderFavoritesQuickControls();
+        renderPresetManagerModal();
+      });
+      listEl.appendChild(card);
+    });
+  }
+
+  function openSaveFavModal(row, existingFav = null) {
+    savingSourceRow = row || null;
+    editingFavId = existingFav ? existingFav.id : '';
+    const src = existingFav || row;
+    if (!src) return;
+    const parts = [src.subtitleCode, src.particleCode, src.borderCode, src.elementCode].filter(Boolean);
+    if (!existingFav && parts.length === 0) {
+      return toast('⚠️ 该行尚未选择任何云端样式编号（字幕/粒子/边框/元素）');
+    }
+    if ($('swSfTitle')) $('swSfTitle').textContent = existingFav ? '✏️ 编辑收藏预设' : '⭐ 保存为收藏预设';
+    if ($('swSfPreviewCodes')) $('swSfPreviewCodes').textContent = `包含样式：${parts.join(' · ') || '无'}`;
+    if ($('swSfNameInput')) $('swSfNameInput').value = existingFav ? existingFav.name : parts.join(' + ');
+    if ($('swSfGroupInput')) $('swSfGroupInput').value = existingFav ? (existingFav.group || '') : '通用';
+    if ($('swSfPinChk')) $('swSfPinChk').checked = Boolean(existingFav?.pinned);
+    $('swSaveFavModal')?.classList.remove('hidden');
+    setTimeout(() => $('swSfNameInput')?.focus(), 40);
+  }
+
+  // ===== 📁 表头文件夹批量/随机填充引擎（询问用户打开/扩充多少行 v0.16.36） =====
+  let pendingFolderBatch = null;
+
+  function openFolderBatchModal(kind, dirPath, files, defaultOrder = 'seq') {
+    const kindLabels = { video: '背景素材(视频/图片)', audio: '人声配音', text: '文案/字幕(.txt/.srt)', bgm: 'BGM 背景音乐' };
+    const checkedCnt = tableState.rows.filter((r) => r.checked).length;
+    const folderShort = shortBase(dirPath) || dirPath;
+    pendingFolderBatch = { kind, dirPath, files };
+
+    if ($('swFbTitle')) $('swFbTitle').textContent = `📁 批量导入${kindLabels[kind] || '素材'}`;
+    if ($('swFbSummary')) {
+      $('swFbSummary').innerHTML =
+        `已选文件夹：<b>${escapeHtml(folderShort)}</b><br/>` +
+        `共扫描到 <b style="color:#38bdf8;">${files.length}</b> 个可用文件 · 当前表格共 <b>${tableState.rows.length}</b> 行（已勾选 <b>${checkedCnt}</b> 行）`;
+    }
+    if ($('swFbRowCountInput')) {
+      $('swFbRowCountInput').value = String(Math.max(1, files.length));
+    }
+    if ($('swFbCheckedLabel')) {
+      $('swFbCheckedLabel').textContent = `仅填充当前已勾选的 ${checkedCnt > 0 ? checkedCnt : tableState.rows.length} 行（不新增行）`;
+    }
+    // 默认：若文件数 > 1 且当前表格较少（或导入背景素材），默认选中「打开/扩充多行」；BGM 若已有多行勾选则也可自由切换
+    const preferExpand = kind === 'video' || tableState.rows.length <= 1 || checkedCnt < files.length;
+    if ($('swFbScopeExpandRadio')) $('swFbScopeExpandRadio').checked = preferExpand;
+    if ($('swFbScopeCheckedRadio')) $('swFbScopeCheckedRadio').checked = !preferExpand;
+
+    if ($('swFbOrderSeqRadio')) $('swFbOrderSeqRadio').checked = defaultOrder !== 'rnd';
+    if ($('swFbOrderRndRadio')) $('swFbOrderRndRadio').checked = defaultOrder === 'rnd';
+
+    const matchWrap = $('swFbMatchStemWrap');
+    if (matchWrap) {
+      const showMatch = kind === 'audio' || kind === 'text';
+      matchWrap.classList.toggle('hidden', !showMatch);
+      if ($('swFbMatchStemChk')) $('swFbMatchStemChk').checked = showMatch && defaultOrder !== 'rnd';
+    }
+
+    $('swFolderBatchModal')?.classList.remove('hidden');
+  }
+
+  function applyPendingFolderBatch() {
+    if (!pendingFolderBatch) return;
+    const { kind, files } = pendingFolderBatch;
+    const scope = $('swFbScopeCheckedRadio')?.checked ? 'checked' : 'expand';
+    const desiredRows = Math.max(1, Math.min(500, parseInt($('swFbRowCountInput')?.value || String(files.length), 10) || files.length));
+    const orderMode = $('swFbOrderRndRadio')?.checked ? 'rnd' : 'seq';
+    const matchStem = Boolean($('swFbMatchStemChk')?.checked) && (kind === 'audio' || kind === 'text') && orderMode === 'seq';
+
+    const tpl = tableState.rows.find((r) => r.checked) || tableState.rows[0] || createEmptyRow();
+    const copyStyleFromTpl = (extra = {}) => createEmptyRow({
+      subtitleCode: tpl.subtitleCode, subtitleUrl: tpl.subtitleUrl, subtitleTag: tpl.subtitleTag,
+      particleCode: tpl.particleCode, particleUrl: tpl.particleUrl, particleTag: tpl.particleTag,
+      borderCode: tpl.borderCode, borderUrl: tpl.borderUrl, borderTag: tpl.borderTag,
+      elementCode: tpl.elementCode, elementUrl: tpl.elementUrl, elementTag: tpl.elementTag,
+      watermarkLang: tpl.watermarkLang || 'auto',
+      ...extra
+    });
+
+    let targets = [];
+    if (scope === 'expand') {
+      const allBlank = tableState.rows.every((r) => !r.videoPath && !r.bgPath && !r.audioPath && !r.scriptText && !r.srtPath && !r.bgmPath);
+      if (allBlank) {
+        tableState.rows = Array.from({ length: desiredRows }, () => copyStyleFromTpl());
+        tableState.activeRowId = tableState.rows[0]?.id || '';
+        targets = tableState.rows;
+      } else {
+        targets = tableState.rows.filter((r) => r.checked);
+        if (targets.length === 0) targets = [...tableState.rows];
+        while (targets.length < desiredRows) {
+          const nr = copyStyleFromTpl();
+          tableState.rows.push(nr);
+          targets.push(nr);
+        }
+        targets = targets.slice(0, desiredRows);
+      }
+    } else {
+      targets = tableState.rows.filter((r) => r.checked);
+      if (targets.length === 0) targets = tableState.rows;
+      if (targets.length === 0) {
+        const nr = copyStyleFromTpl();
+        tableState.rows.push(nr);
+        targets = [nr];
+      }
+    }
+
+    const makeShuffled = (arr) => {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    };
+
+    if (kind === 'bgm') {
+      const pool = orderMode === 'rnd' ? makeShuffled(files) : files;
+      targets.forEach((r, i) => {
+        const f = pool[i % pool.length];
+        r.bgmMode = 'custom';
+        r.bgmPath = f.path;
+      });
+      toast(`🎵 已${orderMode === 'rnd' ? '随机' : '按顺序'}为 ${targets.length} 行分配背景音乐`);
+    } else if (kind === 'video') {
+      const pool = orderMode === 'rnd' ? makeShuffled(files) : files;
+      targets.forEach((r, i) => {
+        const f = pool[i % pool.length];
+        r.videoPath = f.isImage ? '' : f.path;
+        r.bgPath = f.isImage ? f.path : '';
+      });
+      toast(`🎬 已${orderMode === 'rnd' ? '随机' : '按顺序'}为 ${targets.length} 行填充背景素材`);
+    } else if (kind === 'audio' || kind === 'text') {
+      const byStem = new Map(files.map((f) => [f.stem.toLowerCase(), f]));
+      const usedPaths = new Set();
+      let matched = 0;
+
+      if (matchStem) {
+        targets.forEach((r) => {
+          const refStem = stemOfPath(r.videoPath || r.bgPath || r.audioPath || '').toLowerCase();
+          if (refStem && byStem.has(refStem)) {
+            const f = byStem.get(refStem);
+            if (kind === 'audio') r.audioPath = f.path;
+            else if (f.isSrt) r.srtPath = f.path;
+            else r.scriptText = f.textContent || '';
+            usedPaths.add(f.path);
+            matched++;
+          }
+        });
+      }
+
+      const pool = orderMode === 'rnd'
+        ? makeShuffled(files)
+        : (matchStem ? files.filter((f) => !usedPaths.has(f.path)) : files);
+      let idx = 0;
+      targets.forEach((r) => {
+        if (matchStem) {
+          const already = kind === 'audio' ? Boolean(r.audioPath) : Boolean(r.srtPath || r.scriptText);
+          if (already) return;
+        }
+        if (pool.length === 0) return;
+        const f = pool[idx % pool.length];
+        idx++;
+        if (kind === 'audio') r.audioPath = f.path;
+        else if (f.isSrt) r.srtPath = f.path;
+        else r.scriptText = f.textContent || '';
+      });
+
+      const label = kind === 'audio' ? '人声配音' : '文案/字幕';
+      toast(`✅ 已批量填充 ${label} 到 ${targets.length} 行${matched > 0 ? `（含 ${matched} 条同名精准匹配）` : ''}`);
+    }
+
+    pendingFolderBatch = null;
+    $('swFolderBatchModal')?.classList.add('hidden');
+    saveState();
+    renderTable();
+  }
+
+  async function batchFillColumnFromFolder(kind, mode = 'seq') {
+    if (!window.deskAPI?.cloudListFolderFiles) return;
+    let initialDir = '';
+    if (mode === 'rnd') {
+      if (kind === 'bgm') {
+        initialDir = ($('studioBgmDirInput')?.value || tableState.lastFolderByKind?.bgm || '').trim();
+      } else {
+        initialDir = (tableState.lastFolderByKind?.[kind] || '').trim();
+      }
+    }
+
+    const res = await window.deskAPI.cloudListFolderFiles({ dirPath: initialDir, kind });
+    if (!res || !res.ok) {
+      if (!res?.canceled) toast(`⚠️ ${res?.error || '读取文件夹失败'}`);
+      return;
+    }
+    const files = Array.isArray(res.files) ? res.files : [];
+    if (files.length === 0) {
+      return toast(`⚠️ 所选文件夹里没有对应的${{ video: '视频/图片', audio: '人声音频', text: '文案/SRT', bgm: 'BGM音乐' }[kind]}文件`);
+    }
+
+    if (!tableState.lastFolderByKind) tableState.lastFolderByKind = {};
+    tableState.lastFolderByKind[kind] = res.dirPath;
+    if (kind === 'bgm' && $('studioBgmDirInput') && !$('studioBgmDirInput').value.trim()) {
+      $('studioBgmDirInput').value = res.dirPath;
+    }
+
+    // 弹出友好确认窗，询问用户要打开/扩充多少行以及顺序/随机方式
+    openFolderBatchModal(kind, res.dirPath, files, mode);
   }
 
   function renderStyleCell(row, prefix, placeholder) {
@@ -14090,13 +14391,16 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     const td = document.createElement('td');
     td.style.cssText = 'padding:6px 5px;vertical-align:middle;';
     const wrap = document.createElement('div');
-    wrap.style.cssText = 'display:flex;align-items:center;gap:3px;background:rgba(15,23,42,0.75);border:1px solid rgba(148,163,184,0.22);border-radius:6px;padding:3px 5px;';
+    wrap.style.cssText = code
+      ? 'display:flex;align-items:center;gap:3px;background:rgba(14,165,233,0.14);border:1px solid rgba(56,189,248,0.55);border-radius:6px;padding:3px 5px;'
+      : 'display:flex;align-items:center;gap:3px;background:rgba(15,23,42,0.55);border:1px dashed rgba(148,163,184,0.22);border-radius:6px;padding:3px 5px;';
 
     const inp = document.createElement('input');
     inp.type = 'text';
     inp.value = code;
     inp.placeholder = placeholder;
-    inp.style.cssText = 'width:62px;min-width:0;flex:1;background:transparent;border:none;color:#f1f5f9;font-size:11.5px;outline:none;';
+    inp.title = code ? `已选样式：${code}（来源：${row[`${prefix}Url`] || tag || '默认站'}）` : '未选样式：点上方「打开选款窗」选款自动回填，或手动输入编号';
+    inp.style.cssText = `width:56px;min-width:0;flex:1;background:transparent;border:none;color:${code ? '#f8fafc' : '#94a3b8'};font-weight:${code ? '600' : '400'};font-size:11.5px;outline:none;`;
     inp.addEventListener('change', () => {
       const v = inp.value.trim().toUpperCase();
       row[`${prefix}Code`] = v;
@@ -14219,14 +14523,33 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       });
       tr.appendChild(tdAct);
 
-      // 4) Background Video / Image
+      // 4) Background Video / Image (local OR cloud URL, compact name + single-item × clear button)
       const tdMedia = document.createElement('td');
-      tdMedia.style.cssText = 'padding:6px;';
+      tdMedia.style.cssText = 'padding:5px;overflow:hidden;';
       const mediaPath = row.videoPath || row.bgPath || '';
+      const mediaCloud = isCloudUrl(mediaPath);
       const mediaBox = document.createElement('div');
-      mediaBox.style.cssText = 'display:flex;align-items:center;gap:4px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.28);cursor:pointer;';
-      mediaBox.title = mediaPath || '点击选择或直接拖入视频 / 图片';
-      mediaBox.innerHTML = `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${mediaPath ? '#e2e8f0' : '#64748b'};">${mediaPath ? '🎬 ' + shortBase(mediaPath) : '+ 拖入或点击选视频/图'}</span>`;
+      mediaBox.style.cssText = 'display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.28);cursor:pointer;overflow:hidden;';
+      mediaBox.title = (mediaPath ? `${shortBase(mediaPath)}\n${mediaPath}` : '点击选择或拖入视频/图片') + '\n右键可粘贴云端链接';
+      const mediaSpan = document.createElement('span');
+      mediaSpan.style.cssText = `display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:${mediaPath ? (mediaCloud ? '#7dd3fc' : '#e2e8f0') : '#64748b'};`;
+      mediaSpan.textContent = mediaPath ? `${mediaCloud ? '☁️ ' : '🎬 '}${compactDisplayName(mediaPath, 15)}` : '+ 选视频/图片';
+      mediaBox.appendChild(mediaSpan);
+      if (mediaPath) {
+        const clrMediaBtn = document.createElement('button');
+        clrMediaBtn.type = 'button';
+        clrMediaBtn.textContent = '×';
+        clrMediaBtn.title = '删掉本行背景素材';
+        clrMediaBtn.style.cssText = 'background:none;border:none;color:#f87171;cursor:pointer;font-size:13px;padding:0 2px;line-height:1;flex-shrink:0;';
+        clrMediaBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          row.videoPath = '';
+          row.bgPath = '';
+          saveState();
+          renderTable();
+        });
+        mediaBox.appendChild(clrMediaBtn);
+      }
       mediaBox.addEventListener('click', async (e) => {
         e.stopPropagation();
         const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'video', title: '选择背景视频或图片' });
@@ -14238,6 +14561,19 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
             row.videoPath = res.filePath;
             row.bgPath = '';
           }
+          saveState();
+          renderTable();
+        }
+      });
+      mediaBox.addEventListener('contextmenu', async (e) => {
+        e.preventDefault();
+        if (!window.showV166Prompt) return;
+        const url = await window.showV166Prompt('粘贴云端图片/视频链接（自动下载压制）', mediaCloud ? mediaPath : '', 'https://drive.google.com/file/d/...');
+        if (url !== null) {
+          const v = url.trim();
+          const isImg = /\.(jpg|jpeg|png|webp|bmp)(?:[?#]|$)/i.test(v);
+          row.videoPath = isImg ? '' : v;
+          row.bgPath = isImg ? v : '';
           saveState();
           renderTable();
         }
@@ -14261,18 +14597,10 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
             tableState.rows.push(createEmptyRow({
               videoPath: isImg ? '' : ep,
               bgPath: isImg ? ep : '',
-              subtitleCode: row.subtitleCode,
-              subtitleUrl: row.subtitleUrl,
-              subtitleTag: row.subtitleTag,
-              particleCode: row.particleCode,
-              particleUrl: row.particleUrl,
-              particleTag: row.particleTag,
-              borderCode: row.borderCode,
-              borderUrl: row.borderUrl,
-              borderTag: row.borderTag,
-              elementCode: row.elementCode,
-              elementUrl: row.elementUrl,
-              elementTag: row.elementTag
+              subtitleCode: row.subtitleCode, subtitleUrl: row.subtitleUrl, subtitleTag: row.subtitleTag,
+              particleCode: row.particleCode, particleUrl: row.particleUrl, particleTag: row.particleTag,
+              borderCode: row.borderCode, borderUrl: row.borderUrl, borderTag: row.borderTag,
+              elementCode: row.elementCode, elementUrl: row.elementUrl, elementTag: row.elementTag
             }));
             added++;
           });
@@ -14284,18 +14612,46 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       tdMedia.appendChild(mediaBox);
       tr.appendChild(tdMedia);
 
-      // 5) Voiceover Audio
+      // 5) Voiceover Audio (local OR cloud URL, compact name + single-item × clear button)
       const tdVoice = document.createElement('td');
-      tdVoice.style.cssText = 'padding:6px;';
+      tdVoice.style.cssText = 'padding:5px;overflow:hidden;';
+      const audioCloud = isCloudUrl(row.audioPath);
       const voiceBox = document.createElement('div');
-      voiceBox.style.cssText = 'display:flex;align-items:center;gap:4px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.25);cursor:pointer;';
-      voiceBox.title = row.audioPath || '点击或拖入人声 .mp3 / .wav（留空则用视频原声）';
-      voiceBox.innerHTML = `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${row.audioPath ? '#a7f3d0' : '#64748b'};">${row.audioPath ? '🎙️ ' + shortBase(row.audioPath) : '+ 拖入人声(可选)'}</span>`;
+      voiceBox.style.cssText = 'display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.25);cursor:pointer;overflow:hidden;';
+      voiceBox.title = (row.audioPath ? `${shortBase(row.audioPath)}\n${row.audioPath}` : '点击或拖入人声 .mp3 / .wav（留空则保留视频原声）') + '\n右键可粘贴云端链接';
+      const voiceSpan = document.createElement('span');
+      voiceSpan.style.cssText = `display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:${row.audioPath ? (audioCloud ? '#7dd3fc' : '#a7f3d0') : '#64748b'};`;
+      voiceSpan.textContent = row.audioPath ? `${audioCloud ? '☁️ ' : '🎙️ '}${compactDisplayName(row.audioPath, 14)}` : '+ 选人声(可选)';
+      voiceBox.appendChild(voiceSpan);
+      if (row.audioPath) {
+        const clrVoiceBtn = document.createElement('button');
+        clrVoiceBtn.type = 'button';
+        clrVoiceBtn.textContent = '×';
+        clrVoiceBtn.title = '删掉本行人声配音';
+        clrVoiceBtn.style.cssText = 'background:none;border:none;color:#f87171;cursor:pointer;font-size:13px;padding:0 2px;line-height:1;flex-shrink:0;';
+        clrVoiceBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          row.audioPath = '';
+          saveState();
+          renderTable();
+        });
+        voiceBox.appendChild(clrVoiceBtn);
+      }
       voiceBox.addEventListener('click', async (e) => {
         e.stopPropagation();
         const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'audio', title: '选择人声配音文件' });
         if (res && res.ok && res.filePath) {
           row.audioPath = res.filePath;
+          saveState();
+          renderTable();
+        }
+      });
+      voiceBox.addEventListener('contextmenu', async (e) => {
+        e.preventDefault();
+        if (!window.showV166Prompt) return;
+        const url = await window.showV166Prompt('粘贴云端人声链接（留空清空）', audioCloud ? row.audioPath : '', 'https://drive.google.com/file/d/...');
+        if (url !== null) {
+          row.audioPath = url.trim();
           saveState();
           renderTable();
         }
@@ -14311,21 +14667,18 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       tdVoice.appendChild(voiceBox);
       tr.appendChild(tdVoice);
 
-      // 6) Plain-text Script / SRT
+      // 6) Plain-text Script / SRT (optional!)
       const tdScript = document.createElement('td');
       tdScript.style.cssText = 'padding:6px;';
       const ta = document.createElement('textarea');
       ta.rows = 2;
       ta.value = row.scriptText || '';
-      ta.placeholder = row.srtPath ? `已绑定字幕: ${shortBase(row.srtPath)}` : '粘贴一段文案（自动切句生字幕）或拖入 .txt/.srt';
+      ta.placeholder = row.srtPath ? `已绑定字幕: ${shortBase(row.srtPath)}` : '可选：留空不加字幕；粘贴文案将自动对齐人声停顿，或拖入 .srt/.txt';
       ta.style.cssText = 'width:100%;font-size:11px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.22);resize:vertical;line-height:1.35;';
       ta.addEventListener('change', () => {
         row.scriptText = ta.value;
         saveState();
-        // 文案变动后刷新「文案前20字」自动输出名预览
-        if ((row.nameMode || tableState.defaultNameMode || 'script20') === 'script20') {
-          renderTable();
-        }
+        if ((row.nameMode || tableState.defaultNameMode || 'script20') === 'script20') renderTable();
       });
       bindDropZone(ta, (files) => {
         const f = files[0];
@@ -14346,25 +14699,62 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
           reader.readAsText(f);
         }
       });
-      tdScript.appendChild(ta);
+      const scriptWrap = document.createElement('div');
+      scriptWrap.style.cssText = 'position:relative;display:flex;align-items:flex-start;gap:2px;width:100%;min-width:0;';
+      scriptWrap.appendChild(ta);
+      if (row.scriptText || row.srtPath) {
+        const clrScriptBtn = document.createElement('button');
+        clrScriptBtn.type = 'button';
+        clrScriptBtn.textContent = '×';
+        clrScriptBtn.title = '清空本行文案 / 字幕';
+        clrScriptBtn.style.cssText = 'background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.22);border-radius:4px;color:#f87171;cursor:pointer;font-size:12px;padding:1px 4px;line-height:1;flex-shrink:0;';
+        clrScriptBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          row.scriptText = '';
+          row.srtPath = '';
+          saveState();
+          renderTable();
+        });
+        scriptWrap.appendChild(clrScriptBtn);
+      }
+      tdScript.appendChild(scriptWrap);
       tr.appendChild(tdScript);
 
-      // 7-10) Cloud Style Cells (origin-isolated!)
-      tr.appendChild(renderStyleCell(row, 'subtitle', 'S-1100'));
-      tr.appendChild(renderStyleCell(row, 'particle', 'E-1308'));
-      tr.appendChild(renderStyleCell(row, 'border', 'E-1266'));
-      tr.appendChild(renderStyleCell(row, 'element', 'E-1294'));
+      // 7-10) Cloud Style Cells
+      tr.appendChild(renderStyleCell(row, 'subtitle', '未选'));
+      tr.appendChild(renderStyleCell(row, 'particle', '未选'));
+      tr.appendChild(renderStyleCell(row, 'border', '未选'));
+      tr.appendChild(renderStyleCell(row, 'element', '未选'));
 
-      // 11) BGM Cell
+      // 11) BGM Cell (compact name + dedicated single-row × delete music button)
       const tdBgm = document.createElement('td');
-      tdBgm.style.cssText = 'padding:6px;';
+      tdBgm.style.cssText = 'padding:5px;overflow:hidden;';
+      const bgmCloud = isCloudUrl(row.bgmPath);
       const bgmBox = document.createElement('div');
-      bgmBox.style.cssText = 'display:flex;align-items:center;gap:4px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.22);cursor:pointer;';
+      bgmBox.style.cssText = 'display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.22);cursor:pointer;overflow:hidden;';
       const bgmLabel = row.bgmMode === 'none'
         ? '🔇 无 BGM'
-        : (row.bgmPath ? '🎵 ' + shortBase(row.bgmPath) : '🎲 自动防重抽曲');
-      bgmBox.innerHTML = `<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${row.bgmPath ? '#fde68a' : '#cbd5e1'};">${bgmLabel}</span>`;
-      bgmBox.title = '点击选择指定 BGM，或拖入音乐文件；右键切换自动/关闭';
+        : (row.bgmPath ? `${bgmCloud ? '☁️ ' : '🎵 '}${compactDisplayName(row.bgmPath, 13)}` : '🎲 自动抽曲');
+      const bgmSpan = document.createElement('span');
+      bgmSpan.style.cssText = `display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:${row.bgmMode === 'none' ? '#64748b' : (row.bgmPath ? (bgmCloud ? '#7dd3fc' : '#fde68a') : '#cbd5e1')};`;
+      bgmSpan.textContent = bgmLabel;
+      bgmBox.appendChild(bgmSpan);
+      if (row.bgmPath || row.bgmMode !== 'none') {
+        const clrBgmBtn = document.createElement('button');
+        clrBgmBtn.type = 'button';
+        clrBgmBtn.textContent = '×';
+        clrBgmBtn.title = row.bgmPath ? '删掉本行音乐（设为无BGM；右键可恢复自动抽曲）' : '关闭本行BGM（设为无BGM）';
+        clrBgmBtn.style.cssText = 'background:none;border:none;color:#f87171;cursor:pointer;font-size:13px;padding:0 2px;line-height:1;flex-shrink:0;';
+        clrBgmBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          row.bgmPath = '';
+          row.bgmMode = 'none';
+          saveState();
+          renderTable();
+        });
+        bgmBox.appendChild(clrBgmBtn);
+      }
+      bgmBox.title = (row.bgmPath ? `${shortBase(row.bgmPath)}\n${row.bgmPath}` : '点击选择指定 BGM，或拖入音乐文件') + '\n点 × 删掉单行音乐；右键切换自动抽曲/无BGM';
       bgmBox.addEventListener('click', async (e) => {
         e.stopPropagation();
         const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'audio', title: '选择指定背景音乐 BGM' });
@@ -14413,7 +14803,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       tdWm.appendChild(wmSel);
       tr.appendChild(tdWm);
 
-      // 13) Output name rule + Editable output name + Status + "⭐ 存预设" button
+      // 13) Output name rule + Editable output name + Status + "⭐ 存预设"
       const tdOut = document.createElement('td');
       tdOut.style.cssText = 'padding:6px;';
       const curMode = row.nameMode || tableState.defaultNameMode || 'script20';
@@ -14423,7 +14813,6 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       topLine.style.cssText = 'display:flex;gap:4px;align-items:center;margin-bottom:4px;';
       const modeSel = document.createElement('select');
       modeSel.style.cssText = 'flex:1;min-width:0;font-size:10.5px;padding:2px 4px;border-radius:5px;background:rgba(15,23,42,0.88);color:#cbd5e1;border:1px solid rgba(148,163,184,0.22);';
-      modeSel.title = '选择该行成品输出名的命名方式';
       modeSel.innerHTML = `
         <option value="script20" ${curMode === 'script20' ? 'selected' : ''}>文案前20字</option>
         <option value="media" ${curMode === 'media' ? 'selected' : ''}>背景素材名</option>
@@ -14433,9 +14822,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       modeSel.addEventListener('click', (e) => e.stopPropagation());
       modeSel.addEventListener('change', () => {
         row.nameMode = modeSel.value;
-        if (row.nameMode === 'custom' && !row.outputName) {
-          row.outputName = resolvedName;
-        }
+        if (row.nameMode === 'custom' && !row.outputName) row.outputName = resolvedName;
         saveState();
         renderTable();
       });
@@ -14444,11 +14831,11 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       favBtn.type = 'button';
       favBtn.className = 'btn-ghost xs-btn';
       favBtn.textContent = '⭐ 存预设';
-      favBtn.title = '将此行云端样式组合保存到顶部「我的收藏预设」';
+      favBtn.title = '保存此行云端样式到「预设库」';
       favBtn.style.cssText = 'padding:2px 6px;font-size:10.5px;color:#fbbf24;border:1px solid rgba(251,191,36,0.32);white-space:nowrap;';
       favBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        saveRowAsFavoritePreset(row);
+        openSaveFavModal(row, null);
       });
 
       topLine.appendChild(modeSel);
@@ -14458,26 +14845,61 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       outInp.type = 'text';
       outInp.value = curMode === 'custom' ? (row.outputName || '') : resolvedName;
       outInp.placeholder = resolvedName;
-      outInp.title = '直接输入会自动切换为「自己输入」模式';
       outInp.style.cssText = 'width:100%;font-size:11px;padding:3px 5px;border-radius:5px;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.2);';
       outInp.addEventListener('click', (e) => e.stopPropagation());
       outInp.addEventListener('change', () => {
         const val = outInp.value.trim();
         row.outputName = val;
-        if (val) {
-          row.nameMode = 'custom';
-        }
+        if (val) row.nameMode = 'custom';
         saveState();
         renderTable();
       });
 
+      const botLine = document.createElement('div');
+      botLine.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:5px;margin-top:4px;';
+
       const stDiv = document.createElement('div');
-      stDiv.style.cssText = 'font-size:10.5px;margin-top:3px;color:#94a3b8;display:flex;justify-content:space-between;align-items:center;';
+      stDiv.style.cssText = 'font-size:10.5px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;';
       stDiv.textContent = row.statusText || '待压制';
+      stDiv.title = row.statusText || '待压制';
+
+      const durWrap = document.createElement('label');
+      durWrap.style.cssText = 'display:inline-flex;align-items:center;gap:2px;font-size:10.5px;color:#7dd3fc;flex-shrink:0;';
+      const defSec = Number(tableState.defaultDurationSec) || 8;
+      const autoHint = row.audioPath ? '跟人声' : (row.videoPath ? `原声/${defSec}s` : `默认${defSec}s`);
+      durWrap.title = '留空按自动规则（有人声跟人声，无人声按默认秒数）；填数字可单独覆盖本行时长';
+      const durInp = document.createElement('input');
+      durInp.type = 'number';
+      durInp.min = '1';
+      durInp.max = '600';
+      durInp.step = '0.5';
+      durInp.value = row.durationSec !== '' && row.durationSec !== undefined && row.durationSec !== null ? String(row.durationSec) : '';
+      durInp.placeholder = autoHint;
+      durInp.style.cssText = 'width:58px;font-size:10.5px;padding:1px 4px;border-radius:4px;background:rgba(15,23,42,0.82);color:#7dd3fc;border:1px solid rgba(56,189,248,0.28);text-align:center;';
+      durInp.addEventListener('click', (e) => e.stopPropagation());
+      durInp.addEventListener('change', () => {
+        const raw = durInp.value.trim();
+        if (!raw) {
+          row.durationSec = '';
+        } else {
+          const n = parseFloat(raw);
+          row.durationSec = (Number.isFinite(n) && n >= 1 && n <= 600) ? n : '';
+        }
+        saveState();
+        renderTable();
+      });
+      const durUnit = document.createElement('span');
+      durUnit.textContent = '秒';
+      durUnit.style.cssText = 'opacity:0.75;';
+      durWrap.appendChild(durInp);
+      durWrap.appendChild(durUnit);
+
+      botLine.appendChild(stDiv);
+      botLine.appendChild(durWrap);
 
       tdOut.appendChild(topLine);
       tdOut.appendChild(outInp);
-      tdOut.appendChild(stDiv);
+      tdOut.appendChild(botLine);
       tr.appendChild(tdOut);
 
       tbody.appendChild(tr);
@@ -14493,35 +14915,24 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       tableState.rows.push(first);
       tableState.activeRowId = first.id;
     }
-
-    // 全选或勾选多行时，自动同步到全部勾选行的对应样式框！
     const targets = getSyncTargetRows();
     if (!targets.length) return;
 
     const originUrl = info.baseUrl || $('swCloudSiteSelect')?.value || DEFAULT_SITE;
     const hostTag = info.hostTag || inferHostTag(originUrl);
-
-    const slotPrefixMap = {
-      subtitle: 'subtitle',
-      scroll: 'subtitle',
-      particle: 'particle',
-      border: 'border',
-      element: 'element'
-    };
+    const slotPrefixMap = { subtitle: 'subtitle', scroll: 'subtitle', particle: 'particle', border: 'border', element: 'element' };
     const prefix = slotPrefixMap[info.slotType] || (info.code.startsWith('E-') ? 'element' : 'subtitle');
 
     targets.forEach((r) => {
-      if (info.slotType === 'plan' && Array.isArray(info.codes)) {
-        info.codes.forEach((c) => {
-          if (c.startsWith('S-') || c.startsWith('O-')) {
-            r.subtitleCode = c;
-            r.subtitleUrl = originUrl;
-            r.subtitleTag = hostTag;
-          } else if (c.startsWith('E-') && !r.elementCode) {
-            r.elementCode = c;
-            r.elementUrl = originUrl;
-            r.elementTag = hostTag;
-          }
+      if (info.slotType === 'plan') {
+        const list = Array.isArray(info.resolvedItems) && info.resolvedItems.length > 0
+          ? info.resolvedItems
+          : (Array.isArray(info.codes) ? info.codes.map((c) => ({ code: c, slotType: c.startsWith('P-') ? 'particle' : (c.startsWith('R-') ? 'border' : (/^[EM]-/i.test(c) ? 'element' : 'subtitle')) })) : []);
+        list.forEach((it) => {
+          const pKey = slotPrefixMap[it.slotType] || (it.code.startsWith('E-') ? 'element' : 'subtitle');
+          r[`${pKey}Code`] = it.code;
+          r[`${pKey}Url`] = originUrl;
+          r[`${pKey}Tag`] = hostTag;
         });
       } else {
         r[`${prefix}Code`] = info.code;
@@ -14532,23 +14943,18 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
 
     const colLabel = { subtitle: '💬 字幕', particle: '✨ 粒子', border: '🖼️ 边框', element: '🎀 元素' }[prefix] || '样式';
     const badge = $('swPickStatusBadge');
-    if (targets.length > 1) {
-      const msg = `⚡ 已同步到全部 ${targets.length} 个勾选行 [${colLabel}]：${info.code} (${hostTag})`;
-      if (badge) badge.textContent = msg;
-      toast(msg);
-    } else {
-      const rowIdx = tableState.rows.findIndex((r) => r.id === targets[0].id) + 1;
-      const msg = `⚡ 已回填到第 ${rowIdx} 行 [${colLabel}]：${info.code} (${hostTag})`;
-      if (badge) badge.textContent = msg;
-      toast(msg);
-    }
+    const msg = targets.length > 1
+      ? `⚡ 已同步到全部 ${targets.length} 个勾选行 [${colLabel}]：${info.code} (${hostTag})`
+      : `⚡ 已回填到第 ${tableState.rows.findIndex((r) => r.id === targets[0].id) + 1} 行 [${colLabel}]：${info.code} (${hostTag})`;
+    if (badge) badge.textContent = msg;
+    toast(msg);
     saveState();
     renderTable();
   }
 
   async function enqueueSingleRow(row, rowIndex = -1) {
     if (!row.videoPath && !row.bgPath) {
-      toast('⚠️ 请先为该行拖入或选择背景视频/图片');
+      toast('⚠️ 请先为该行拖入/选择背景视频或图片（或填写云端链接）');
       return false;
     }
     const idx = rowIndex >= 0 ? rowIndex : Math.max(0, tableState.rows.findIndex((x) => x.id === row.id));
@@ -14579,7 +14985,8 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       imageOpacity: 0.88
     };
 
-    row.statusText = '⏳ 入队中...';
+    const hasRemote = isCloudUrl(row.videoPath || row.bgPath) || isCloudUrl(row.audioPath) || isCloudUrl(row.bgmPath);
+    row.statusText = hasRemote ? '☁️ 下载云端素材中...' : '⏳ 入队中...';
     row.outputPath = '';
     renderTable();
 
@@ -14588,14 +14995,10 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       title: finalTitle,
       recipe: {
         name: [row.subtitleCode, row.particleCode, row.borderCode, row.elementCode].filter(Boolean).join(' + ') || '默认样式',
-        subtitleCode: row.subtitleCode,
-        subtitleUrl: row.subtitleUrl,
-        particleCode: row.particleCode,
-        particleUrl: row.particleUrl,
-        borderCode: row.borderCode,
-        borderUrl: row.borderUrl,
-        elementCode: row.elementCode,
-        elementUrl: row.elementUrl
+        subtitleCode: row.subtitleCode, subtitleUrl: row.subtitleUrl,
+        particleCode: row.particleCode, particleUrl: row.particleUrl,
+        borderCode: row.borderCode, borderUrl: row.borderUrl,
+        elementCode: row.elementCode, elementUrl: row.elementUrl
       },
       media: {
         videoPath: row.videoPath,
@@ -14612,6 +15015,9 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       antiOverwrite,
       autoLoudnessCheck,
       useAutoBgm: row.bgmMode === 'auto',
+      durationSec: (row.durationSec !== '' && Number(row.durationSec) > 0) ? Number(row.durationSec) : 0,
+      defaultDurationSec: Math.max(1, Number($('swDefaultDurationInput')?.value || tableState.defaultDurationSec) || 8),
+      subtitleFontOverride: ($('swSubtitleFontSelect')?.value || tableState.subtitleFontOverride || 'auto'),
       bgVolume,
       bgmVolume,
       watermark
@@ -14625,7 +15031,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     } else {
       row.statusText = `❌ ${res?.error || '入队失败'}`;
       renderTable();
-      toast(`⚠️ 入队失败：${res?.error || '未知错误'}`);
+      toast(`⚠️ 入队失败：${res?.error || '未知错误'}`, 4500);
       return false;
     }
   }
@@ -14633,7 +15039,6 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
   async function wireTableWorkbench() {
     if (!$('swBatchTable')) return;
 
-    // Load persisted state
     try {
       const loaded = await window.deskAPI?.cloudLoadWorkbenchState?.();
       if (loaded && loaded.ok && loaded.state) {
@@ -14642,10 +15047,14 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
           ...loaded.state,
           rows: Array.isArray(loaded.state.rows) ? loaded.state.rows : [],
           favorites: Array.isArray(loaded.state.favorites) ? loaded.state.favorites : [],
-          defaultNameMode: loaded.state.defaultNameMode || 'script20'
+          lastFolderByKind: loaded.state.lastFolderByKind || { video: '', audio: '', text: '', bgm: '' },
+          defaultNameMode: loaded.state.defaultNameMode || 'script20',
+          defaultDurationSec: (Number(loaded.state.defaultDurationSec) >= 1) ? Number(loaded.state.defaultDurationSec) : 8
         };
         if ($('swCloudSiteSelect') && tableState.selectedSite) $('swCloudSiteSelect').value = tableState.selectedSite;
         if ($('swDefaultNameModeSelect')) $('swDefaultNameModeSelect').value = tableState.defaultNameMode || 'script20';
+        if ($('swDefaultDurationInput')) $('swDefaultDurationInput').value = String(tableState.defaultDurationSec || 8);
+        if ($('swSubtitleFontSelect')) $('swSubtitleFontSelect').value = tableState.subtitleFontOverride || 'auto';
         if ($('swWmCustomTr')) $('swWmCustomTr').value = tableState.wmCustomTr || '';
         if ($('swWmCustomBl')) $('swWmCustomBl').value = tableState.wmCustomBl || '';
         if ($('swWmImgEnableChk')) $('swWmImgEnableChk').checked = Boolean(tableState.wmImgEnable);
@@ -14653,6 +15062,9 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         if ($('swWmImgPosSelect')) $('swWmImgPosSelect').value = tableState.wmImgPos || 'top-right';
         if ($('swBgVolInput')) $('swBgVolInput').value = String(tableState.bgVolume ?? 0);
         if ($('swBgmVolInput')) $('swBgmVolInput').value = String(tableState.bgmVolume ?? 0.16);
+        if ($('swTiExcelPathInput')) $('swTiExcelPathInput').value = tableState.importExcelPath || '';
+        if ($('swTiSheetUrlInput')) $('swTiSheetUrlInput').value = tableState.importSheetUrl || '';
+        if ($('swTiTabNameInput')) $('swTiTabNameInput').value = tableState.importTabName || '';
       }
     } catch (_) {}
 
@@ -14662,20 +15074,17 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     } else if (!tableState.activeRowId) {
       tableState.activeRowId = tableState.rows[0].id;
     }
-    renderFavoritesBar();
+    renderFavoritesQuickControls();
     renderTable();
 
-    // Open selected cloud website in built-in viewer
     $('swOpenCloudSiteBtn')?.addEventListener('click', () => {
       const url = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
       const selOpt = $('swCloudSiteSelect')?.selectedOptions?.[0]?.textContent || '云端样式库';
       window.deskAPI?.openInViewer?.({ url, title: `${selOpt} · 点复制编号自动填表` });
     });
 
-    // Listen to style picks from built-in viewer
     window.deskAPI?.onCloudStylePicked?.((payload) => handleCloudStylePicked(payload));
 
-    // Listen to queue progress to update row statuses & revealable outputPath
     window.deskAPI?.onStudioQueueUpdate?.((payload) => {
       const q = Array.isArray(payload?.queue) ? payload.queue : [];
       let changed = false;
@@ -14686,7 +15095,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         if (!row) return;
         const nextText = job.status === 'done'
           ? '✅ 已完成'
-          : (job.status === 'error' ? `❌ ${String(job.error || '失败').slice(0, 20)}` : (job.status === 'running' ? `⚡ 压制中 ${job.progress || 0}%` : '🕒 排队中'));
+          : (job.status === 'error' ? `❌ ${String(job.error || '失败').slice(0, 26)}` : (job.status === 'running' ? `⚡ 压制中 ${job.progress || 0}%` : '🕒 排队中'));
         if (row.statusText !== nextText) {
           row.statusText = nextText;
           changed = true;
@@ -14702,7 +15111,183 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       }
     });
 
-    // Toolbar actions
+    // 表头 📁 / 🎲 文件夹一键批量填充按钮
+    $('swBatchFillMediaSeqBtn')?.addEventListener('click', () => batchFillColumnFromFolder('video', 'seq'));
+    $('swBatchFillMediaRndBtn')?.addEventListener('click', () => batchFillColumnFromFolder('video', 'rnd'));
+    $('swBatchFillAudioSeqBtn')?.addEventListener('click', () => batchFillColumnFromFolder('audio', 'seq'));
+    $('swBatchFillAudioRndBtn')?.addEventListener('click', () => batchFillColumnFromFolder('audio', 'rnd'));
+    $('swBatchFillScriptBtn')?.addEventListener('click', () => batchFillColumnFromFolder('text', 'seq'));
+    $('swBatchFillBgmSeqBtn')?.addEventListener('click', () => batchFillColumnFromFolder('bgm', 'seq'));
+    $('swBatchFillBgmRndBtn')?.addEventListener('click', () => batchFillColumnFromFolder('bgm', 'rnd'));
+
+    const closeFbModal = () => {
+      pendingFolderBatch = null;
+      $('swFolderBatchModal')?.classList.add('hidden');
+    };
+    $('swFbCloseBtn')?.addEventListener('click', closeFbModal);
+    $('swFbCancelBtn')?.addEventListener('click', closeFbModal);
+    $('swFbConfirmBtn')?.addEventListener('click', applyPendingFolderBatch);
+    $('swFbRowCountInput')?.addEventListener('focus', () => {
+      if ($('swFbScopeExpandRadio')) $('swFbScopeExpandRadio').checked = true;
+    });
+
+    // 收藏预设快捷下拉 + 独立管理弹窗 + 保存弹窗
+    $('swFavQuickSelect')?.addEventListener('change', (e) => {
+      const id = e.target.value;
+      if (!id) return;
+      const fav = (tableState.favorites || []).find((x) => x.id === id);
+      if (fav) applyFavoriteToTargets(fav);
+      e.target.value = '';
+    });
+    $('swOpenPresetMgrBtn')?.addEventListener('click', () => {
+      renderPresetManagerModal();
+      $('swPresetManagerModal')?.classList.remove('hidden');
+      setTimeout(() => $('swPmSearchInput')?.focus(), 40);
+    });
+    $('swPmCloseBtn')?.addEventListener('click', () => $('swPresetManagerModal')?.classList.add('hidden'));
+    $('swPmSearchInput')?.addEventListener('input', renderPresetManagerModal);
+
+    const closeSfModal = () => $('swSaveFavModal')?.classList.add('hidden');
+    $('swSfCloseBtn')?.addEventListener('click', closeSfModal);
+    $('swSfCancelBtn')?.addEventListener('click', closeSfModal);
+    $('swSfConfirmBtn')?.addEventListener('click', () => {
+      const name = ($('swSfNameInput')?.value || '').trim();
+      const group = ($('swSfGroupInput')?.value || '').trim();
+      const pinned = Boolean($('swSfPinChk')?.checked);
+      if (!name) return toast('⚠️ 请输入预设名称');
+
+      if (!Array.isArray(tableState.favorites)) tableState.favorites = [];
+      if (editingFavId) {
+        const target = tableState.favorites.find((x) => x.id === editingFavId);
+        if (target) {
+          target.name = name;
+          target.group = group;
+          target.pinned = pinned;
+        }
+      } else if (savingSourceRow) {
+        tableState.favorites.unshift({
+          id: `fav_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          group,
+          pinned,
+          subtitleCode: savingSourceRow.subtitleCode || '', subtitleUrl: savingSourceRow.subtitleUrl || '', subtitleTag: savingSourceRow.subtitleTag || '',
+          particleCode: savingSourceRow.particleCode || '', particleUrl: savingSourceRow.particleUrl || '', particleTag: savingSourceRow.particleTag || '',
+          borderCode: savingSourceRow.borderCode || '', borderUrl: savingSourceRow.borderUrl || '', borderTag: savingSourceRow.borderTag || '',
+          elementCode: savingSourceRow.elementCode || '', elementUrl: savingSourceRow.elementUrl || '', elementTag: savingSourceRow.elementTag || '',
+          createdAt: new Date().toISOString()
+        });
+      }
+      saveState();
+      renderFavoritesQuickControls();
+      if (!$('swPresetManagerModal')?.classList.contains('hidden')) renderPresetManagerModal();
+      closeSfModal();
+      toast(`⭐ 已保存预设「${name}」`);
+    });
+
+    // 📊 压制表格导入 / 一键建模板弹窗
+    const tiModal = $('swTableImportModal');
+    const applyTiMode = (m) => {
+      tableState.importMode = m;
+      const isExcel = m === 'excel';
+      if ($('swTiModeExcelBtn')) $('swTiModeExcelBtn').className = m === 'excel' ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
+      if ($('swTiModeSaBtn')) $('swTiModeSaBtn').className = m === 'gsheet_sa' ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
+      if ($('swTiModeCsvBtn')) $('swTiModeCsvBtn').className = m === 'csv' ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
+      if ($('swTiPaneExcel')) {
+        $('swTiPaneExcel').classList.toggle('hidden', !isExcel);
+        $('swTiPaneExcel').style.display = isExcel ? 'flex' : 'none';
+      }
+      if ($('swTiPaneSheet')) {
+        $('swTiPaneSheet').classList.toggle('hidden', isExcel);
+        $('swTiPaneSheet').style.display = isExcel ? 'none' : 'flex';
+      }
+    };
+    $('swOpenTableImportBtn')?.addEventListener('click', () => {
+      applyTiMode(tableState.importMode || 'excel');
+      tiModal?.classList.remove('hidden');
+    });
+    const closeTi = () => tiModal?.classList.add('hidden');
+    $('swTiCloseBtn')?.addEventListener('click', closeTi);
+    $('swTiCancelBtn')?.addEventListener('click', closeTi);
+    $('swTiModeExcelBtn')?.addEventListener('click', () => applyTiMode('excel'));
+    $('swTiModeSaBtn')?.addEventListener('click', () => applyTiMode('gsheet_sa'));
+    $('swTiModeCsvBtn')?.addEventListener('click', () => applyTiMode('csv'));
+
+    $('swTiPickExcelBtn')?.addEventListener('click', async () => {
+      const r = await window.deskAPI?.batchPickExcelFile?.();
+      if (r && r.ok && r.filePath) {
+        if ($('swTiExcelPathInput')) $('swTiExcelPathInput').value = r.filePath;
+        tableState.importExcelPath = r.filePath;
+        saveState();
+      }
+    });
+
+    $('swTiCreateTplBtn')?.addEventListener('click', async () => {
+      const r = await window.deskAPI?.cloudCreatePressTemplate?.();
+      if (r && r.ok && r.filePath) {
+        if ($('swTiExcelPathInput')) $('swTiExcelPathInput').value = r.filePath;
+        tableState.importExcelPath = r.filePath;
+        saveState();
+        window.deskAPI?.updaterRevealFile?.(r.filePath);
+        toast('📄 已生成压制工作台标准 Excel 模板并自动绑定', 4000);
+      } else if (r && !r.canceled) {
+        toast(`❌ ${r.error || '生成失败'}`);
+      }
+    });
+
+    $('swTiConfirmBtn')?.addEventListener('click', async () => {
+      tableState.importExcelPath = ($('swTiExcelPathInput')?.value || '').trim();
+      tableState.importSheetUrl = ($('swTiSheetUrlInput')?.value || '').trim();
+      tableState.importTabName = ($('swTiTabNameInput')?.value || '').trim();
+      const onlyPending = Boolean($('swTiOnlyPendingChk')?.checked);
+      saveState();
+
+      if ($('swTiStatusMsg')) $('swTiStatusMsg').textContent = '⏳ 正在解析表格...';
+      const res = await window.deskAPI?.cloudImportPressTable?.({
+        sourceMode: tableState.importMode || 'excel',
+        excelFilePath: tableState.importExcelPath,
+        cloudSheetUrl: tableState.importSheetUrl,
+        sheetTabName: tableState.importTabName,
+        onlyPending
+      });
+      if (!res || !res.ok) {
+        if ($('swTiStatusMsg')) $('swTiStatusMsg').innerHTML = `<span style="color:#fca5a5;">❌ ${escapeHtml(res?.error || '导入失败')}</span>`;
+        return;
+      }
+      const list = Array.isArray(res.tasks) ? res.tasks : [];
+      if (list.length === 0) {
+        if ($('swTiStatusMsg')) $('swTiStatusMsg').textContent = '⚠️ 表格中没有符合条件的任务行';
+        return;
+      }
+      const curSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
+      const curTag = inferHostTag(curSite);
+      const imported = list.map((it) => createEmptyRow({
+        videoPath: it.videoPath || '',
+        bgPath: it.bgPath || '',
+        audioPath: it.audioPath || '',
+        srtPath: it.srtPath || '',
+        scriptText: it.scriptText || '',
+        subtitleCode: it.subtitleCode || '', subtitleUrl: it.subtitleCode ? curSite : '', subtitleTag: it.subtitleCode ? curTag : '',
+        particleCode: it.particleCode || '', particleUrl: it.particleCode ? curSite : '', particleTag: it.particleCode ? curTag : '',
+        borderCode: it.borderCode || '', borderUrl: it.borderCode ? curSite : '', borderTag: it.borderCode ? curTag : '',
+        elementCode: it.elementCode || '', elementUrl: it.elementCode ? curSite : '', elementTag: it.elementCode ? curTag : '',
+        bgmMode: it.bgmMode || 'auto',
+        bgmPath: it.bgmPath || '',
+        watermarkLang: it.watermarkLang || 'auto',
+        durationSec: it.durationSec || '',
+        nameMode: it.nameMode || tableState.defaultNameMode || 'script20',
+        outputName: it.outputName || ''
+      }));
+
+      const hasContent = tableState.rows.some((r) => r.videoPath || r.bgPath || r.scriptText || r.audioPath);
+      tableState.rows = hasContent ? [...tableState.rows, ...imported] : imported;
+      tableState.activeRowId = tableState.rows[0]?.id || '';
+      saveState();
+      renderTable();
+      closeTi();
+      toast(`📊 已导入 ${imported.length} 条压制任务（含云端链接的任务压制时自动下载）`, 4200);
+    });
+
+    // 基础行工具栏事件
     $('swAddRowBtn')?.addEventListener('click', () => {
       const r = createEmptyRow();
       tableState.rows.push(r);
@@ -14722,9 +15307,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       const mode = e.target.value || 'script20';
       tableState.defaultNameMode = mode;
       tableState.rows.forEach((r) => {
-        if (r.checked || r.nameMode !== 'custom') {
-          r.nameMode = mode;
-        }
+        if (r.checked || r.nameMode !== 'custom') r.nameMode = mode;
       });
       saveState();
       renderTable();
@@ -14768,9 +15351,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       }
       if (!rootDir) return;
       const scan = await window.deskAPI?.cloudScanDateFolders?.({ rootDir });
-      if (!scan || !scan.ok || !scan.folders?.length) {
-        return toast('⚠️ 未在所选目录中扫描到视频/图片素材');
-      }
+      if (!scan || !scan.ok || !scan.folders?.length) return toast('⚠️ 未在所选目录中扫描到视频/图片素材');
       const targetFolder = scan.folders[0];
       const imported = (targetFolder.items || []).map((it) => createEmptyRow({
         videoPath: it.videoPath || '',
@@ -14789,7 +15370,6 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       toast(`📁 已从「${targetFolder.name}」自动导入 ${imported.length} 条任务行`);
     });
 
-    // In-app Bulk Script Paste Modal (works natively in Electron without window.prompt)
     const bulkModal = $('swBulkScriptModal');
     const bulkTa = $('swBulkScriptTextarea');
     const closeBulkModal = () => bulkModal?.classList.add('hidden');
@@ -14805,10 +15385,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       if (!raw) return toast('⚠️ 请先粘贴至少一段文案');
       const blocks = raw.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
       if (!blocks.length) return;
-      const newRows = blocks.map((txt) => createEmptyRow({
-        scriptText: txt,
-        nameMode: tableState.defaultNameMode || 'script20'
-      }));
+      const newRows = blocks.map((txt) => createEmptyRow({ scriptText: txt, nameMode: tableState.defaultNameMode || 'script20' }));
       const hasContent = tableState.rows.some((r) => r.videoPath || r.bgPath || r.scriptText);
       tableState.rows = hasContent ? [...tableState.rows, ...newRows] : newRows;
       tableState.activeRowId = tableState.rows[0].id;
@@ -14838,8 +15415,61 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       }
     });
 
-    ['swCloudSiteSelect', 'swWmCustomTr', 'swWmCustomBl', 'swWmImgEnableChk', 'swWmImgPathInput', 'swWmImgPosSelect', 'swBgVolInput', 'swBgmVolInput'].forEach((id) => {
+    $('swDefaultDurationInput')?.addEventListener('change', () => {
+      const n = parseFloat($('swDefaultDurationInput')?.value || '8');
+      tableState.defaultDurationSec = (Number.isFinite(n) && n >= 1 && n <= 600) ? n : 8;
+      if ($('swDefaultDurationInput')) $('swDefaultDurationInput').value = String(tableState.defaultDurationSec);
+      saveState();
+      renderTable();
+      toast(`⏱ 无人声默认导出时长已设为 ${tableState.defaultDurationSec} 秒`);
+    });
+
+    ['swCloudSiteSelect', 'swSubtitleFontSelect', 'swWmCustomTr', 'swWmCustomBl', 'swWmImgEnableChk', 'swWmImgPathInput', 'swWmImgPosSelect', 'swBgVolInput', 'swBgmVolInput'].forEach((id) => {
       $(id)?.addEventListener('change', saveState);
+    });
+
+    // 🎙️ 加载并绑定人声精准对齐设置（Whisper / 离线 DP）
+    const alignModeLabels = {
+      offline: '当前：离线智能停顿吸附',
+      local_whisper: '当前：本机 Whisper 毫秒级对齐',
+      groq: '当前：Groq Whisper 云端毫秒级对齐',
+      openai: '当前：OpenAI Whisper 毫秒级对齐',
+      custom: '当前：自定义 Whisper API 对齐'
+    };
+    const updateWhisperFieldsVis = (mode) => {
+      const needKey = mode === 'groq' || mode === 'openai' || mode === 'custom';
+      const needUrl = mode === 'custom';
+      if ($('swWhisperApiKeyInput')) $('swWhisperApiKeyInput').style.display = needKey ? '' : 'none';
+      if ($('swWhisperBaseUrlInput')) $('swWhisperBaseUrlInput').style.display = needUrl ? '' : 'none';
+      if ($('swAlignModeBadge')) $('swAlignModeBadge').textContent = alignModeLabels[mode] || alignModeLabels.offline;
+    };
+    try {
+      const stRes = await window.deskAPI?.studioGetSettings?.();
+      const st = stRes?.settings || {};
+      if ($('studioConcurrencySelect') && st.maxConcurrency) {
+        $('studioConcurrencySelect').value = String(st.maxConcurrency);
+      }
+      const wa = st.whisperAlign || { mode: 'offline', apiKey: '', baseUrl: '' };
+      if ($('swWhisperModeSelect')) $('swWhisperModeSelect').value = wa.mode || 'offline';
+      if ($('swWhisperApiKeyInput')) $('swWhisperApiKeyInput').value = wa.apiKey || '';
+      if ($('swWhisperBaseUrlInput')) $('swWhisperBaseUrlInput').value = wa.baseUrl || '';
+      updateWhisperFieldsVis(wa.mode || 'offline');
+    } catch (_) {}
+
+    $('swWhisperModeSelect')?.addEventListener('change', (e) => {
+      updateWhisperFieldsVis(e.target.value || 'offline');
+    });
+    $('swSaveWhisperCfgBtn')?.addEventListener('click', async () => {
+      const mode = $('swWhisperModeSelect')?.value || 'offline';
+      const apiKey = ($('swWhisperApiKeyInput')?.value || '').trim();
+      const baseUrl = ($('swWhisperBaseUrlInput')?.value || '').trim();
+      const res = await window.deskAPI?.studioSaveSettings?.({
+        whisperAlign: { mode, apiKey, baseUrl }
+      });
+      if (res && res.ok) {
+        updateWhisperFieldsVis(mode);
+        toast(`✅ 已保存人声对齐设置（${alignModeLabels[mode] || mode}）`);
+      }
     });
   }
 
