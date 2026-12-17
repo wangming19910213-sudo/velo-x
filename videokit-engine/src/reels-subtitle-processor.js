@@ -726,15 +726,48 @@ function generateEnhancedASS(segments, style, opts = {}) {
     const italic = s.italic ? -1 : 0;
     const spacing = s.letter_spacing || 0;
 
-    function toASSColor(hex, alpha = 0) {
-        if (!hex) hex = '#FFFFFF';
-        hex = hex.replace('#', '');
-        if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
-        const r = hex.substr(0, 2);
-        const g = hex.substr(2, 2);
-        const b = hex.substr(4, 2);
-        const a = alpha.toString(16).padStart(2, '0').toUpperCase();
-        return `&H${a}${b}${g}${r}`;
+    function toASSColor(input, alpha = 0) {
+        let str = String(input || '').trim();
+        let aVal = Number.isFinite(Number(alpha)) ? Math.max(0, Math.min(255, Math.round(Number(alpha)))) : 0;
+        const named = {
+            white: '#FFFFFF', black: '#000000', yellow: '#FFFF00', gold: '#FFD700',
+            red: '#FF0000', orange: '#FFA500', cyan: '#00FFFF', aqua: '#00FFFF',
+            lime: '#00FF00', green: '#008000', blue: '#0000FF', pink: '#FFC0CB',
+            magenta: '#FF00FF', purple: '#800080', silver: '#C0C0C0', gray: '#808080', grey: '#808080'
+        };
+        if (named[str.toLowerCase()]) str = named[str.toLowerCase()];
+
+        // Extract first hex color if gradient or comma-separated list
+        let rHex = 'FF', gHex = 'FF', bHex = 'FF';
+        const rgbaMatch = str.match(/rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*[,/]\s*([0-9.]+))?\s*\)/i);
+        if (rgbaMatch) {
+            const clamp255 = (v) => Math.max(0, Math.min(255, Math.round(parseFloat(v) || 0)));
+            rHex = clamp255(rgbaMatch[1]).toString(16).padStart(2, '0').toUpperCase();
+            gHex = clamp255(rgbaMatch[2]).toString(16).padStart(2, '0').toUpperCase();
+            bHex = clamp255(rgbaMatch[3]).toString(16).padStart(2, '0').toUpperCase();
+            if (rgbaMatch[4] !== undefined && alpha === 0) {
+                const cssA = Math.max(0, Math.min(1, parseFloat(rgbaMatch[4])));
+                aVal = Math.round((1 - cssA) * 255);
+            }
+        } else {
+            const hexMatch = str.match(/#([0-9a-fA-F]{3,8})\b/) || str.match(/^([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/);
+            if (hexMatch) {
+                let h = hexMatch[1].toUpperCase();
+                if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+                else if (h.length === 4) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+                if (h.length >= 6) {
+                    rHex = h.slice(0, 2);
+                    gHex = h.slice(2, 4);
+                    bHex = h.slice(4, 6);
+                }
+                if (h.length === 8 && alpha === 0) {
+                    const cssAlpha = parseInt(h.slice(6, 8), 16);
+                    if (Number.isFinite(cssAlpha)) aVal = 255 - cssAlpha;
+                }
+            }
+        }
+        const aHex = aVal.toString(16).padStart(2, '0').toUpperCase();
+        return `&H${aHex}${bHex}${gHex}${rHex}`;
     }
 
     const colorTextHex = s.color_text || s.primary_color || '#FFFFFF';
@@ -755,11 +788,12 @@ function generateEnhancedASS(segments, style, opts = {}) {
         s.shadow_blur ? Math.max(1, Math.round(s.shadow_blur * 0.5)) : 0
     );
 
-    // BorderStyle: 1=outline+shadow, 3=opaque box
+    // BorderStyle: 1=outline+shadow, 3=opaque box (libass uses OutlineColour as the opaque box fill color!)
     const borderStyle = s.use_box ? 3 : 1;
-    const backColor = s.use_box
-        ? toASSColor(s.color_bg || '#000000', Math.round(255 - (s.opacity_bg ?? 150)))
-        : shadowColor;
+    const boxAssColor = toASSColor(s.color_bg || '#000000', Math.round(255 - (s.opacity_bg ?? 210)));
+    const effectiveOutlineColor = s.use_box ? boxAssColor : outlineColor;
+    const effectiveBorderW = s.use_box ? Math.max(10, borderW) : borderW;
+    const backColor = s.use_box ? shadowColor : shadowColor;
 
     // 下划线
     const useUnderline = s.use_underline ? -1 : 0;
@@ -975,7 +1009,7 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,${fontFamily},${fontSize},${primaryColor},${secondaryColor},${outlineColor},${backColor},${bold},${italic},${useUnderline},0,100,100,${spacing},0,${borderStyle},${borderW},${shadowDist},5,0,0,0,1${seStyles}${creditStyleLine}
+Style: Default,${fontFamily},${fontSize},${primaryColor},${secondaryColor},${effectiveOutlineColor},${backColor},${bold},${italic},${useUnderline},0,100,100,${spacing},0,${borderStyle},${effectiveBorderW},${shadowDist},5,0,0,0,1${seStyles}${creditStyleLine}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`;

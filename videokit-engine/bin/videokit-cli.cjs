@@ -534,9 +534,61 @@ function resolveSingleFontFamily(fontFamilyRaw, taskId = null) {
         }
     }
 
+    const readTtfAssFamilyName = (fp) => {
+        try {
+            if (!fp || !fs.existsSync(fp)) return '';
+            const buf = fs.readFileSync(fp);
+            if (buf.length < 12) return '';
+            const numTables = buf.readUInt16BE(4);
+            let nameOff = -1;
+            for (let i = 0; i < numTables; i++) {
+                const off = 12 + i * 16;
+                if (off + 16 > buf.length) break;
+                if (buf.toString('ascii', off, off + 4) === 'name') {
+                    nameOff = buf.readUInt32BE(off + 8);
+                    break;
+                }
+            }
+            if (nameOff < 0 || nameOff + 6 > buf.length) return '';
+            const count = buf.readUInt16BE(nameOff + 2);
+            const strOff = buf.readUInt16BE(nameOff + 4);
+            let name16 = '';
+            let name1 = '';
+            for (let i = 0; i < count; i++) {
+                const rec = nameOff + 6 + i * 12;
+                if (rec + 12 > buf.length) break;
+                const pid = buf.readUInt16BE(rec);
+                const lid = buf.readUInt16BE(rec + 4);
+                const nid = buf.readUInt16BE(rec + 6);
+                const len = buf.readUInt16BE(rec + 8);
+                const off2 = buf.readUInt16BE(rec + 10);
+                if (nid !== 1 && nid !== 16) continue;
+                const start = nameOff + strOff + off2;
+                if (start + len > buf.length) continue;
+                let s = '';
+                if (pid === 3 || pid === 0) {
+                    const chars = [];
+                    for (let k = 0; k + 1 < len; k += 2) chars.push(buf.readUInt16BE(start + k));
+                    s = String.fromCharCode(...chars);
+                } else if (pid === 1) {
+                    s = buf.toString('latin1', start, start + len);
+                }
+                s = s.trim();
+                if (!s) continue;
+                if (nid === 16 && (!name16 || (pid === 3 && lid === 0x0409))) name16 = s;
+                if (nid === 1 && (!name1 || (pid === 3 && lid === 0x0409))) name1 = s;
+            }
+            return name16 || name1 || '';
+        } catch (_) {
+            return '';
+        }
+    };
+
     if (matchedFiles.length > 0) {
+        const internalName = readTtfAssFamilyName(matchedFiles[0]);
         return {
             fontFamily: requestedFamily,
+            assFontFamily: internalName || requestedFamily,
             fontFiles: matchedFiles,
         };
     }
@@ -667,6 +719,31 @@ function resolveSingleFontFamily(fontFamilyRaw, taskId = null) {
     }
 
     if (matchedFiles.length === 0) {
+        // Graceful fallback to bundled Cyrillic-capable font instead of failing render
+        const fallbackOrder = [
+            { re: /Montserrat/i, fam: 'Montserrat' },
+            { re: /FiraSans-Bold|FiraSans-Black/i, fam: 'Fira Sans' },
+            { re: /Roboto-Bold|Roboto-Regular/i, fam: 'Roboto' },
+            { re: /NotoSans/i, fam: 'Noto Sans' },
+            { re: /OpenSans/i, fam: 'Open Sans' },
+        ];
+        for (const item of fallbackOrder) {
+            const hits = bundledFiles.filter(f => item.re.test(path.basename(f)));
+            if (hits.length > 0) {
+                return {
+                    fontFamily: requestedFamily,
+                    assFontFamily: readTtfAssFamilyName(hits[0]) || item.fam,
+                    fontFiles: hits,
+                };
+            }
+        }
+        if (bundledFiles.length > 0) {
+            return {
+                fontFamily: requestedFamily,
+                assFontFamily: readTtfAssFamilyName(bundledFiles[0]) || 'Roboto',
+                fontFiles: [bundledFiles[0]],
+            };
+        }
         throw new CLIError(
             'FONT_NOT_FOUND',
             `Font family '${requestedFamily}' was not found in bundled fonts or system fonts`,
@@ -1249,6 +1326,12 @@ function validateTaskFile(taskFilePath, cliArgs = {}) {
     const voiceVolume = Number.isFinite(Number(task.voiceVolume)) ? Math.max(0, Number(task.voiceVolume)) : undefined;
     const bgVolume = Number.isFinite(Number(task.bgVolume)) ? Math.max(0, Number(task.bgVolume)) : undefined;
     const bgmVolume = Number.isFinite(Number(task.bgmVolume)) ? Math.max(0, Number(task.bgmVolume)) : undefined;
+    const keepVideoAudio = Boolean(task.keepVideoAudio);
+    const primaryVideoHasAudio = Boolean(task.primaryVideoHasAudio);
+    const bgmDucking = Boolean(task.bgmDucking);
+    const bgmFade = task.bgmFade !== false;
+    const autoCropFill = task.autoCropFill !== false;
+    const antiDup = (task.antiDup && typeof task.antiDup === 'object') ? task.antiDup : {};
 
     // Ensure scroll overlays default their end time cleanly when not explicitly bounded
     const scrollAutoEnd = bodyDuration > 0 ? bodyDuration : targetDuration;
@@ -1321,6 +1404,12 @@ function validateTaskFile(taskFilePath, cliArgs = {}) {
         voiceVolume,
         bgVolume,
         bgmVolume,
+        keepVideoAudio,
+        primaryVideoHasAudio,
+        bgmDucking,
+        bgmFade,
+        autoCropFill,
+        antiDup,
         outputPath,
     };
 }
@@ -1488,7 +1577,14 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
         subtitle,
         introDelaySec,
         voiceVolume,
+        bgVolume,
         bgmVolume,
+        keepVideoAudio,
+        primaryVideoHasAudio,
+        bgmDucking,
+        bgmFade,
+        autoCropFill,
+        antiDup,
         targetDuration,
         binaries,
     } = plan;
@@ -1504,19 +1600,33 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
     const inputs = ['-y'];
     const filterParts = [];
     let inputIdx = 0;
+    let primaryVideoInputIdx = -1;
 
-    const hasAssOverlay = segments.length > 0 || Boolean(subtitle && subtitle.credit);
+    const hasAssOverlay = (plan.showSubtitle !== false && segments.length > 0) || Boolean(subtitle && subtitle.credit);
 
     // 1. Visual Inputs -> [vbase]
+    const fitScaleExpr = autoCropFill
+        ? `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}`
+        : `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`;
+    const adMirror = Boolean(antiDup && antiDup.mirror);
+    const adSpeed = Boolean(antiDup && antiDup.speed);
+    const adColor = Boolean(antiDup && antiDup.color);
+    const adVideoChain = [
+        adMirror ? 'hflip' : '',
+        adColor ? 'eq=contrast=1.03:saturation=1.05:brightness=0.01' : ''
+    ].filter(Boolean).join(',');
+    const adSuffix = adVideoChain ? `,${adVideoChain}` : '';
+
     if (bgClipPool && bgClipPool.length > 0) {
         const expandedClips = [];
         let accDur = 0;
         let safetyCounter = 0;
+        const imgClipSec = Math.max(2.5, Math.min(6, targetDuration / Math.max(1, bgClipPool.length)));
         while (accDur < targetDuration && safetyCounter < 200) {
             for (const clipPath of bgClipPool) {
                 expandedClips.push(clipPath);
                 const clipDur = isImagePath(clipPath)
-                    ? 5.0
+                    ? imgClipSec
                     : (probeMediaDuration(binaries.ffprobe, clipPath) || 5.0);
                 accDur += clipDur;
                 safetyCounter++;
@@ -1528,14 +1638,20 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
         for (let i = 0; i < expandedClips.length; i++) {
             const clipPath = expandedClips[i];
             if (isImagePath(clipPath)) {
-                inputs.push('-loop', '1', '-framerate', String(fps), '-t', '5', '-i', clipPath);
+                inputs.push('-loop', '1', '-framerate', String(fps), '-t', imgClipSec.toFixed(2), '-i', clipPath);
+                const idx = inputIdx++;
+                let clipMotion = `${fitScaleExpr},setsar=1,fps=${fps}`;
+                if (motion === 'zoom_in' || motion === 'ken_burns') {
+                    const totalF = Math.max(1, Math.round(imgClipSec * fps));
+                    clipMotion = `${fitScaleExpr},zoompan=z='min(1+0.12*on/${totalF},1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps},setsar=1`;
+                }
+                filterParts.push(`[${idx}:v]${clipMotion}${adSuffix},format=yuv420p[vclip${i}]`);
             } else {
                 inputs.push('-i', clipPath);
+                const idx = inputIdx++;
+                const spdF = adSpeed ? ',setpts=PTS/1.02' : '';
+                filterParts.push(`[${idx}:v]${fitScaleExpr}${spdF},setsar=1,fps=${fps}${adSuffix},format=yuv420p[vclip${i}]`);
             }
-            const idx = inputIdx++;
-            filterParts.push(
-                `[${idx}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p[vclip${i}]`
-            );
             concatLabels.push(`[vclip${i}]`);
         }
 
@@ -1547,11 +1663,10 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
         if (isImagePath(primaryVisual)) {
             inputs.push('-loop', '1', '-framerate', String(fps), '-t', durStr, '-i', primaryVisual);
             const idx = inputIdx++;
-            let motionFilter = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps}`;
+            let motionFilter = `${fitScaleExpr},setsar=1,fps=${fps}`;
             if (motion === 'zoom_in' || motion === 'ken_burns') {
-                const sw = Math.round(width * 1.16);
-                const sh = Math.round(height * 1.16);
-                motionFilter = `scale=${sw}:${sh}:force_original_aspect_ratio=increase,crop=${sw}:${sh},crop=w=${width}:h=${height}:x='(iw-ow)/2':y='(ih-oh)/2',setsar=1,fps=${fps}`;
+                const totalF = Math.max(1, Math.round(targetDuration * fps));
+                motionFilter = `${fitScaleExpr},zoompan=z='min(1+0.14*on/${totalF},1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps},setsar=1`;
             } else if (motion === 'pan_up') {
                 const sw = Math.round(width * 1.12);
                 const sh = Math.round(height * 1.12);
@@ -1561,12 +1676,14 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
                 const sh = Math.round(height * 1.12);
                 motionFilter = `scale=${sw}:${sh}:force_original_aspect_ratio=increase,crop=${sw}:${sh},crop=w=${width}:h=${height}:x='(iw-ow)/2':y='(ih-oh)*min(1,t/${durStr})',setsar=1,fps=${fps}`;
             }
-            filterParts.push(`[${idx}:v]${motionFilter},format=yuv420p[vbase]`);
+            filterParts.push(`[${idx}:v]${motionFilter}${adSuffix},format=yuv420p[vbase]`);
         } else {
             inputs.push('-stream_loop', '-1', '-t', durStr, '-i', primaryVisual);
             const idx = inputIdx++;
+            primaryVideoInputIdx = idx;
+            const spdF = adSpeed ? ',setpts=PTS/1.02' : '';
             filterParts.push(
-                `[${idx}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p[vbase]`
+                `[${idx}:v]${fitScaleExpr}${spdF},setsar=1,fps=${fps}${adSuffix},format=yuv420p[vbase]`
             );
         }
     }
@@ -1627,7 +1744,13 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
                 inputs.push('-loop', '1', '-framerate', String(fps), '-t', durStr, '-i', ovPath);
             } else {
                 const isWebm = /\.webm$/i.test(ovPath);
-                if (isWebm) {
+                if (ov.no_loop === true) {
+                    if (isWebm) {
+                        inputs.push('-c:v', 'libvpx-vp9', '-t', durStr, '-i', ovPath);
+                    } else {
+                        inputs.push('-t', durStr, '-i', ovPath);
+                    }
+                } else if (isWebm) {
                     inputs.push('-c:v', 'libvpx-vp9', '-stream_loop', '-1', '-t', durStr, '-i', ovPath);
                 } else {
                     inputs.push('-stream_loop', '-1', '-t', durStr, '-i', ovPath);
@@ -1787,12 +1910,33 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
     const effectiveBgmVol = Number.isFinite(Number(bgmVolume)) ? Math.max(0, Number(bgmVolume)) : 0.20;
     const audioMixLabels = [];
 
+    const useDucking = Boolean(bgmDucking && audioPath && bgmPath);
+
+    if (keepVideoAudio && primaryVideoHasAudio && primaryVideoInputIdx >= 0) {
+        const effBgVol = Number.isFinite(Number(bgVolume))
+            ? Math.max(0, Number(bgVolume))
+            : (audioPath ? 0.30 : 1.0);
+        if (effBgVol > 0.001) {
+            const bgTempo = adSpeed ? ',atempo=1.02' : '';
+            filterParts.push(
+                `[${primaryVideoInputIdx}:a]aresample=48000${bgTempo},volume=${effBgVol.toFixed(2)},apad=whole_dur=${durStr},atrim=0:${durStr},asetpts=PTS-STARTPTS[bgva]`
+            );
+            audioMixLabels.push('[bgva]');
+        }
+    }
+
     if (audioPath) {
         inputs.push('-i', audioPath);
         const voiceIdx = inputIdx++;
-        filterParts.push(
-            `[${voiceIdx}:a]aresample=48000,${voiceDelayFilter}apad=whole_dur=${durStr},atrim=0:${durStr},asetpts=PTS-STARTPTS${voiceVolFilter}[voice]`
-        );
+        if (useDucking) {
+            filterParts.push(
+                `[${voiceIdx}:a]aresample=48000,${voiceDelayFilter}apad=whole_dur=${durStr},atrim=0:${durStr},asetpts=PTS-STARTPTS${voiceVolFilter},asplit=2[voice][voice_sc]`
+            );
+        } else {
+            filterParts.push(
+                `[${voiceIdx}:a]aresample=48000,${voiceDelayFilter}apad=whole_dur=${durStr},atrim=0:${durStr},asetpts=PTS-STARTPTS${voiceVolFilter}[voice]`
+            );
+        }
         audioMixLabels.push('[voice]');
     }
     if (bgmPath) {
@@ -1801,9 +1945,24 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
         const bgmVolFilter = (audioPath || Number.isFinite(Number(bgmVolume)))
             ? `,volume=${effectiveBgmVol.toFixed(2)}`
             : '';
-        filterParts.push(
-            `[${bgmIdx}:a]aresample=48000${bgmVolFilter},atrim=0:${durStr},asetpts=PTS-STARTPTS[bgm]`
-        );
+        let bgmFadeFilter = '';
+        if (bgmFade && targetDuration >= 2.2) {
+            const fDur = Math.min(1.0, targetDuration * 0.25);
+            const fOutSt = Math.max(0.1, targetDuration - fDur);
+            bgmFadeFilter = `,afade=t=in:st=0:d=${fDur.toFixed(2)},afade=t=out:st=${fOutSt.toFixed(2)}:d=${fDur.toFixed(2)}`;
+        }
+        if (useDucking) {
+            filterParts.push(
+                `[${bgmIdx}:a]aresample=48000${bgmVolFilter},atrim=0:${durStr},asetpts=PTS-STARTPTS${bgmFadeFilter}[bgm_raw]`
+            );
+            filterParts.push(
+                `[bgm_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=120:release=450:makeup=1[bgm]`
+            );
+        } else {
+            filterParts.push(
+                `[${bgmIdx}:a]aresample=48000${bgmVolFilter},atrim=0:${durStr},asetpts=PTS-STARTPTS${bgmFadeFilter}[bgm]`
+            );
+        }
         audioMixLabels.push('[bgm]');
     }
     if (introAudioClip && introAudioClip.sourcePath && fs.existsSync(introAudioClip.sourcePath)) {

@@ -1,7 +1,7 @@
 {
   "name": "velo-x",
-  "version": "0.16.43",
-  "description": "Velo X 桌面端（Windows & macOS 自动打包）",
+  "version": "0.16.48",
+  "description": "Velo X 桌面端·纯本地安全版（无手机远程/无公网穿透）",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

@@ -543,19 +543,23 @@
       }
 
       function renderScrollFrame(ctx2, segments, recipe, tSec, totalDur) {
+        const cw = ctx2.canvas?.width || 1080;
+        const ch = ctx2.canvas?.height || 1920;
         const allLines = [];
         setCanvasFont(ctx2, recipe);
+        const effWrapW = Math.min(cw - 80, recipe.wrapWidth);
         for (const seg of segments) {
-          const wrapped = wrapSegmentToLines(ctx2, seg.text, recipe.wrapWidth - 40, recipe.letterSpacing);
+          const wrapped = wrapSegmentToLines(ctx2, seg.text, effWrapW - 40, recipe.letterSpacing);
           allLines.push(...wrapped);
         }
         if (allLines.length === 0) return false;
 
         const lineH = Math.round(recipe.fontSize * 1.48);
-        const cardW = recipe.wrapWidth + 40;
-        const cardH = Math.min(1200, Math.max(520, 960));
-        const cardX = (1080 - cardW) / 2;
-        const cardY = clamp(recipe.posY - cardH / 2, 160, 1920 - cardH - 180);
+        const cardW = Math.min(cw - 40, effWrapW + 40);
+        const cardH = Math.min(Math.round(ch * 0.62), Math.max(360, Math.round(ch * 0.48)));
+        const centerX = clamp(recipe.posX, cardW / 2 + 20, cw - cardW / 2 - 20);
+        const cardX = centerX - cardW / 2;
+        const cardY = clamp(recipe.posY - cardH / 2, 80, Math.max(90, ch - cardH - 80));
 
         if (recipe.useBox) {
           drawStyledBox(ctx2, cardX, cardY, cardW, cardH, recipe, tSec, 0);
@@ -567,19 +571,19 @@
 
         const totalContentH = allLines.length * lineH;
         const progress = totalDur > 0 ? clamp(tSec / totalDur, 0, 1) : 0;
-        const startY = cardY + cardH * 0.72;
-        const endY = cardY + cardH * 0.28 - totalContentH;
+        const startY = cardY + cardH * 0.65;
+        const endY = cardY + cardH * 0.30 - totalContentH;
         const baseY = startY + (endY - startY) * progress;
 
         for (let i = 0; i < allLines.length; i++) {
           const ly = baseY + i * lineH;
           if (ly < cardY - lineH || ly > cardY + cardH + lineH) continue;
           const edgeDist = Math.min(ly - cardY, (cardY + cardH) - ly);
-          const edgeAlpha = clamp(edgeDist / 90, 0, 1);
+          const edgeAlpha = clamp(edgeDist / 80, 0, 1);
           ctx2.save();
           ctx2.globalAlpha = edgeAlpha;
           const lw = measureWithSpacing(ctx2, allLines[i], recipe.letterSpacing);
-          drawTextLayer(ctx2, allLines[i], 540, ly, lw, recipe, -1, null, false);
+          drawTextLayer(ctx2, allLines[i], centerX, ly, lw, recipe, -1, null, false);
           ctx2.restore();
         }
         ctx2.restore();
@@ -702,6 +706,10 @@
         const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
         const ab = await blob.arrayBuffer();
         return new Uint8Array(ab);
+      }
+
+      function canvasToPngDataUrl() {
+        return canvas.toDataURL('image/png');
       }
 
       const loadedFontFamilies = new Set();
@@ -930,8 +938,93 @@
         if (!localPath) return '';
         if (/^file:\/\//i.test(localPath)) return localPath;
         const norm = String(localPath).replace(/\\/g, '/');
+        // Windows C:/foo/bar -> file:///C:/foo/bar (keep drive colon unencoded)
+        if (/^[a-zA-Z]:\//.test(norm)) {
+          const drive = norm.slice(0, 2);
+          const rest = norm.slice(2).split('/').map((seg) => encodeURIComponent(seg)).join('/');
+          return `file:///${drive}${rest}`;
+        }
         const prefixed = norm.startsWith('/') ? norm : '/' + norm;
-        return 'file://' + encodeURI(prefixed).replace(/#/g, '%23').replace(/\?/g, '%3F');
+        const encoded = prefixed.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+        return `file://${encoded}`;
+      }
+
+      // 离屏安全合成器：让 Advent / VK-Kernel 永远在原生安全坐标 (0,0,1) 渲染，
+      // 再由 Canvas 做精确像素缩放与位移并自动防越界钳位（彻底根治调 Y 偏移导致字幕飞出画面消失！）
+      const offCanvas = document.createElement('canvas');
+      const offCtx = offCanvas.getContext('2d', { alpha: true });
+
+      function measureAlphaBounds(srcCanvas) {
+        const w = srcCanvas.width || 1;
+        const h = srcCanvas.height || 1;
+        try {
+          const data = srcCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+          let minX = w, minY = h, maxX = -1, maxY = -1;
+          // 每 4 像素步进采样，速度极快 (<2ms) 且足够精准定位视觉中心
+          for (let y = 0; y < h; y += 4) {
+            const rowOff = y * w * 4;
+            for (let x = 0; x < w; x += 4) {
+              if (data[rowOff + x * 4 + 3] > 12) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
+            }
+          }
+          if (maxX >= minX && maxY >= minY) {
+            const bw = Math.max(1, maxX - minX + 4);
+            const bh = Math.max(1, maxY - minY + 4);
+            return {
+              hasPixels: true,
+              x: minX,
+              y: minY,
+              w: bw,
+              h: bh,
+              cx: minX + bw / 2,
+              cy: minY + bh / 2
+            };
+          }
+        } catch (_) {}
+        return { hasPixels: false, x: 0, y: 0, w: 0, h: 0, cx: w / 2, cy: h * 0.68 };
+      }
+
+      function parseSafeSubtitleAdj(subtitleAdj) {
+        const s = (subtitleAdj && typeof subtitleAdj === 'object') ? subtitleAdj : {};
+        const dx = Number.isFinite(Number(s.dx)) ? Number(s.dx) : 0;
+        const dy = Number.isFinite(Number(s.dy)) ? Number(s.dy) : 0;
+        const scale = Number.isFinite(Number(s.scale)) && Number(s.scale) > 0 ? clamp(Number(s.scale), 0.4, 2.2) : 1;
+        const hasTransform = Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5 || Math.abs(scale - 1) >= 0.01;
+        return { dx, dy, scale, hasTransform };
+      }
+
+      function compositeOffscreenToMain(destCtx, srcCanvas, width, height, safeAdj, anchorBounds) {
+        destCtx.setTransform(1, 0, 0, 1, 0, 0);
+        destCtx.clearRect(0, 0, width, height);
+        if (!safeAdj || !safeAdj.hasTransform) {
+          destCtx.drawImage(srcCanvas, 0, 0);
+          return;
+        }
+        const ax = anchorBounds && anchorBounds.hasPixels ? anchorBounds.cx : (width / 2);
+        const ay = anchorBounds && anchorBounds.hasPixels ? anchorBounds.cy : (height * 0.68);
+        const halfW = anchorBounds && anchorBounds.hasPixels ? (anchorBounds.w * safeAdj.scale) / 2 : (width * 0.35);
+        const halfH = anchorBounds && anchorBounds.hasPixels ? (anchorBounds.h * safeAdj.scale) / 2 : 120;
+
+        // 自动安全钳位：确保即使用户把偏移滑块拉到极限，字幕视觉中心也始终留在可见画幅内，绝不会跑丢！
+        const minCx = Math.min(width / 2, Math.max(40, halfW * 0.35));
+        const maxCx = Math.max(width / 2, width - minCx);
+        const minCy = Math.min(height / 2, Math.max(48, halfH * 0.35));
+        const maxCy = Math.max(height / 2, height - minCy);
+
+        const targetCx = clamp(ax + safeAdj.dx, minCx, maxCx);
+        const targetCy = clamp(ay + safeAdj.dy, minCy, maxCy);
+
+        destCtx.save();
+        destCtx.translate(targetCx, targetCy);
+        destCtx.scale(safeAdj.scale, safeAdj.scale);
+        destCtx.translate(-ax, -ay);
+        destCtx.drawImage(srcCanvas, 0, 0);
+        destCtx.restore();
       }
 
       async function loadNativeScriptFile(localPath, globalNames = [], diag = []) {
@@ -952,7 +1045,6 @@
         const existing = checkGlobals();
         if (existing) return { loaded: true, mod: existing };
 
-        // 方式 1：经典 <script src="file://..."> 注入全局作用域（彻底规避 strict-mode eval 作用域隔离问题）
         let classicErr = '';
         await new Promise((resolve) => {
           const s = document.createElement('script');
@@ -969,21 +1061,17 @@
         const afterClassic = checkGlobals();
         if (afterClassic) return { loaded: true, mod: afterClassic };
 
-        // 方式 2：若脚本是 ES Module (export ...)，通过原生 dynamic import() 加载并挂载到 window
         try {
           const esm = await import(fileUrl);
           if (esm) {
             for (const g of globalNames) {
               if (esm[g]) window[g] = esm[g];
             }
-            if (esm.default) {
-              if (typeof esm.default === 'object' || typeof esm.default === 'function') {
-                for (const g of globalNames) {
-                  if (!window[g]) window[g] = esm.default;
-                }
+            if (esm.default && (typeof esm.default === 'object' || typeof esm.default === 'function')) {
+              for (const g of globalNames) {
+                if (!window[g]) window[g] = esm.default;
               }
             }
-            // 若是直接导出 draw / prepare 的 ES 模块，自动封装为 window.Advent
             if (globalNames.includes('Advent') && !window.Advent && typeof esm.draw === 'function') {
               window.Advent = { draw: esm.draw, prepare: esm.prepare, ...esm };
             }
@@ -1012,29 +1100,43 @@
           slotType = 'subtitle',
           fonts = [],
           engineScripts = null,
-          baseUrl = ''
+          baseUrl = '',
+          singleFrameOnly = false,
+          sampleTimeSec = -1,
+          subtitleAdj = null
         } = job || {};
         const diag = [];
         try {
           canvas.width = width;
           canvas.height = height;
+          offCanvas.width = width;
+          offCanvas.height = height;
           await loadFonts(fonts);
 
           const totalFrames = Math.max(1, Math.ceil(Number(duration) * Number(fps)));
           const enrichedSegs = enrichSegmentsWithWords(segments);
           const fullScript = enrichedSegs.map((s) => s.text).join('\n');
+          const safeAdj = parseSafeSubtitleAdj(subtitleAdj);
 
-          // Pre-build a single cached fully-transparent PNG frame
           ctx.clearRect(0, 0, width, height);
           const emptyPng = await canvasToPngUint8();
 
           const itemKeys = rawCloudItem ? Object.keys(rawCloudItem).slice(0, 12).join(',') : 'null';
           const styleKeys = rawCloudItem?.style ? Object.keys(rawCloudItem.style).slice(0, 12).join(',') : 'none';
-          diag.push(`item=${rawCloudItem?.id || 'none'} keys=[${itemKeys}] styleKeys=[${styleKeys}]`);
+          diag.push(`item=${rawCloudItem?.id || 'none'} slot=${slotType} adj=(${safeAdj.dx},${safeAdj.dy},${safeAdj.scale}) keys=[${itemKeys}] styleKeys=[${styleKeys}]`);
           diag.push(`scripts: advent=${engineScripts?.adventPlayerSize || 0}B vk=${engineScripts?.vkKernelSize || 0}B ae=${engineScripts?.reelsAeSize || 0}B`);
 
+          const pickSampleTime = () => {
+            if (sampleTimeSec >= 0) return Number(sampleTimeSec);
+            if (enrichedSegs.length > 0) {
+              const s0 = enrichedSegs[0];
+              return s0.start + Math.min(0.65, Math.max(0.15, (s0.end - s0.start) * 0.5));
+            }
+            return 0.5;
+          };
+
           // =========================================================================
-          // Native Engine A: Website's exact /advent/player.js (1:1 pixel-identical)
+          // Native Engine A: Website's exact /advent/player.js (offscreen native + exact pixel compositor)
           // =========================================================================
           const adventStyle = (rawCloudItem && rawCloudItem.style && typeof rawCloudItem.style === 'object')
             ? rawCloudItem.style
@@ -1058,20 +1160,41 @@
               const advApi = window.Advent || window.AdventPlayer;
               if (advApi && typeof advApi.draw === 'function') {
                 const adventLang = 'vi';
-                const adventAdj = {
+                // 关键修复：永远传 dx:0, dy:0, scale:1 给 Advent.draw，杜绝单位不匹配把字幕推飞到画面外！
+                const nativeAdventAdj = {
                   dx: 0,
                   dy: 0,
                   scale: 1,
                   ...(subtitle?.font_family ? { font: subtitle.font_family } : {})
                 };
                 if (typeof advApi.prepare === 'function') {
-                  await advApi.prepare(adventStyle, adventLang, adventAdj);
+                  await advApi.prepare(adventStyle, adventLang, nativeAdventAdj);
                 }
-                // 试渲染 1 帧验证无报错（尚未向 FFmpeg 推送任何帧）
-                const testT = enrichedSegs.length ? (enrichedSegs[0].start + 0.05) : 0.1;
-                ctx.setTransform(1, 0, 0, 1, 0, 0);
-                ctx.clearRect(0, 0, width, height);
-                advApi.draw(canvas, adventStyle, testT, adventLang, adventAdj, enrichedSegs);
+
+                // 试渲染中段帧并校验非空透明像素（避免静默输出空白字幕层！）
+                const testT = pickSampleTime();
+                offCtx.setTransform(1, 0, 0, 1, 0, 0);
+                offCtx.clearRect(0, 0, width, height);
+                advApi.draw(offCanvas, adventStyle, testT, adventLang, nativeAdventAdj, enrichedSegs);
+                let anchorBounds = measureAlphaBounds(offCanvas);
+                if (!anchorBounds.hasPixels && enrichedSegs.length > 0) {
+                  // 再尝试首句 75% 时刻（兼容慢淡入样式）
+                  const retryT = enrichedSegs[0].start + Math.max(0.3, (enrichedSegs[0].end - enrichedSegs[0].start) * 0.75);
+                  offCtx.setTransform(1, 0, 0, 1, 0, 0);
+                  offCtx.clearRect(0, 0, width, height);
+                  advApi.draw(offCanvas, adventStyle, retryT, adventLang, nativeAdventAdj, enrichedSegs);
+                  anchorBounds = measureAlphaBounds(offCanvas);
+                }
+                if (!anchorBounds.hasPixels && enrichedSegs.length > 0) {
+                  throw new Error('Advent rendered empty transparent frame on test sample');
+                }
+
+                compositeOffscreenToMain(ctx, offCanvas, width, height, safeAdj, anchorBounds);
+                if (singleFrameOnly) {
+                  diag.push(`engine=advent-native singleFrame OK bbox=(${anchorBounds.x},${anchorBounds.y},${anchorBounds.w}x${anchorBounds.h})`);
+                  await window.subRenderAPI.finishJob(jobId, { frames: 1, engine: 'advent-native', diag: diag.join(' | '), singleFrameDataUrl: canvasToPngDataUrl() });
+                  return;
+                }
                 await canvasToPngUint8();
 
                 const firstStart = enrichedSegs.length ? enrichedSegs[0].start : 0;
@@ -1084,9 +1207,10 @@
                     if (!adventStyle.png && enrichedSegs.length && (tSec < firstStart - 0.35 || tSec > lastEnd + 0.45)) {
                       frameBytes = emptyPng;
                     } else {
-                      ctx.setTransform(1, 0, 0, 1, 0, 0);
-                      ctx.clearRect(0, 0, width, height);
-                      advApi.draw(canvas, adventStyle, tSec, adventLang, adventAdj, enrichedSegs);
+                      offCtx.setTransform(1, 0, 0, 1, 0, 0);
+                      offCtx.clearRect(0, 0, width, height);
+                      advApi.draw(offCanvas, adventStyle, tSec, adventLang, nativeAdventAdj, enrichedSegs);
+                      compositeOffscreenToMain(ctx, offCanvas, width, height, safeAdj, anchorBounds);
                       frameBytes = await canvasToPngUint8();
                     }
                     pushedAny = true;
@@ -1112,20 +1236,20 @@
           }
 
           // =========================================================================
-          // Native Engine B: Website's exact vk-kernel ReelsCanvasRenderer (1:1 match)
+          // Native Engine B: Website's exact vk-kernel ReelsCanvasRenderer (offscreen native + exact pixel compositor)
           // =========================================================================
           const rawParams =
             rawCloudItem?.style?.raw_style_params ||
             rawCloudItem?.raw_style_params ||
             (rawCloudItem?.style && !isAdventItem ? rawCloudItem.style : null);
-          if (slotType !== 'scroll' && rawParams && engineScripts && engineScripts.vkKernelPath) {
+          if (rawParams && engineScripts && engineScripts.vkKernelPath) {
             try {
               await loadNativeScriptFile(engineScripts.vkKernelPath, ['ReelsCanvasRenderer'], diag);
               if (engineScripts.reelsAePath) {
                 await loadNativeScriptFile(engineScripts.reelsAePath, ['ReelsAeTypography', 'REELS_AE_TYPOGRAPHY'], diag);
               }
               if (typeof window.ReelsCanvasRenderer === 'function') {
-                const vkRenderer = new window.ReelsCanvasRenderer(canvas);
+                const vkRenderer = new window.ReelsCanvasRenderer(offCanvas);
                 const vStyle = {
                   ...rawParams,
                   ...(subtitle?.font_family ? { font_family: subtitle.font_family } : {})
@@ -1140,16 +1264,39 @@
                 const designH = Number(rawCloudItem?.style?.canvas?.height) || 1920;
                 const hasKinetic = vStyle.anim_in_type === 'kinetic_glow_stack' && typeof vkRenderer.renderKineticGlowBackdrop === 'function';
 
-                // 试渲染首句验证 vk-kernel 无报错，再进入推帧循环
-                if (enrichedSegs.length > 0) {
-                  ctx.setTransform(1, 0, 0, 1, 0, 0);
-                  ctx.clearRect(0, 0, width, height);
-                  ctx.save();
-                  ctx.scale(width / designW, height / designH);
+                const drawVkFrameOnOffscreen = (seg, tSec) => {
+                  offCtx.setTransform(1, 0, 0, 1, 0, 0);
+                  offCtx.clearRect(0, 0, width, height);
+                  offCtx.save();
+                  offCtx.scale(width / designW, height / designH);
+                  if (vStyle.global_mask_enabled && Number(vStyle.global_mask_opacity ?? 0.5) > 0) {
+                    offCtx.save();
+                    offCtx.globalAlpha = clamp(Number(vStyle.global_mask_opacity ?? 0.5), 0, 1);
+                    offCtx.fillStyle = vStyle.global_mask_color || '#000000';
+                    offCtx.fillRect(0, 0, designW, designH);
+                    offCtx.restore();
+                  }
                   vkRenderer.renderAmbientLightingBase?.(vStyle, designW, designH);
                   if (hasKinetic) vkRenderer.renderKineticGlowBackdrop(vStyle, designW, designH);
-                  vkRenderer.renderSubtitle(vStyle, enrichedSegs[0], enrichedSegs[0].start + 0.05, designW, designH, false, hasKinetic);
-                  ctx.restore();
+                  vkRenderer.renderSubtitle(vStyle, seg, tSec, designW, designH, false, hasKinetic);
+                  offCtx.restore();
+                };
+
+                let vkAnchor = { hasPixels: false, cx: width / 2, cy: height * 0.72, w: width * 0.8, h: 220 };
+                if (enrichedSegs.length > 0) {
+                  const vkT = pickSampleTime();
+                  const vkSeg = enrichedSegs.find((s) => vkT >= s.start && vkT <= s.end) || enrichedSegs[0];
+                  drawVkFrameOnOffscreen(vkSeg, vkT);
+                  vkAnchor = measureAlphaBounds(offCanvas);
+                  if (!vkAnchor.hasPixels) {
+                    throw new Error('vk-kernel rendered empty transparent frame on test sample');
+                  }
+                  compositeOffscreenToMain(ctx, offCanvas, width, height, safeAdj, vkAnchor);
+                  if (singleFrameOnly) {
+                    diag.push(`engine=vk-kernel-native singleFrame OK bbox=(${vkAnchor.x},${vkAnchor.y},${vkAnchor.w}x${vkAnchor.h})`);
+                    await window.subRenderAPI.finishJob(jobId, { frames: 1, engine: 'vk-kernel-native', diag: diag.join(' | '), singleFrameDataUrl: canvasToPngDataUrl() });
+                    return;
+                  }
                   await canvasToPngUint8();
                 }
 
@@ -1166,21 +1313,8 @@
                     }
                     let frameBytes = emptyPng;
                     if (activeSeg) {
-                      ctx.setTransform(1, 0, 0, 1, 0, 0);
-                      ctx.clearRect(0, 0, width, height);
-                      ctx.save();
-                      ctx.scale(width / designW, height / designH);
-                      if (vStyle.global_mask_enabled && Number(vStyle.global_mask_opacity ?? 0.5) > 0) {
-                        ctx.save();
-                        ctx.globalAlpha = clamp(Number(vStyle.global_mask_opacity ?? 0.5), 0, 1);
-                        ctx.fillStyle = vStyle.global_mask_color || '#000000';
-                        ctx.fillRect(0, 0, designW, designH);
-                        ctx.restore();
-                      }
-                      vkRenderer.renderAmbientLightingBase?.(vStyle, designW, designH);
-                      if (hasKinetic) vkRenderer.renderKineticGlowBackdrop(vStyle, designW, designH);
-                      vkRenderer.renderSubtitle(vStyle, activeSeg, tSec, designW, designH, false, hasKinetic);
-                      ctx.restore();
+                      drawVkFrameOnOffscreen(activeSeg, tSec);
+                      compositeOffscreenToMain(ctx, offCanvas, width, height, safeAdj, vkAnchor);
                       frameBytes = await canvasToPngUint8();
                     }
                     vkPushedAny = true;
@@ -1206,10 +1340,28 @@
           }
 
           // =========================================================================
-          // Fallback Engine C: Built-in offline Canvas renderer
+          // Fallback Engine C: Built-in offline Canvas renderer (supports any aspect ratio & exact dx/dy/scale)
           // =========================================================================
           diag.push('engine=fallback-canvas');
           const recipe = buildCanvasRecipe(subtitle, rawCloudItem, slotType);
+          recipe.posX = clamp((recipe.posX / 1080) * width + safeAdj.dx, 80, Math.max(100, width - 80));
+          recipe.posY = clamp((recipe.posY / 1920) * height + safeAdj.dy, 110, Math.max(130, height - 110));
+          recipe.fontSize = Math.max(24, Math.min(180, Math.round(recipe.fontSize * safeAdj.scale)));
+          recipe.wrapWidth = Math.max(360, Math.min(width - 80, Math.round((recipe.wrapWidth / 1080) * width)));
+
+          if (singleFrameOnly) {
+            const fbT = pickSampleTime();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.clearRect(0, 0, width, height);
+            if (recipe.isScroll) {
+              renderScrollFrame(ctx, segments, recipe, fbT, duration);
+            } else if (segments.length > 0) {
+              const seg = segments.find((s) => fbT >= s.start && fbT <= s.end) || segments[0];
+              renderSubtitleFrame(ctx, seg, recipe, fbT);
+            }
+            await window.subRenderAPI.finishJob(jobId, { frames: 1, engine: 'fallback-canvas', diag: diag.join(' | '), singleFrameDataUrl: canvasToPngDataUrl() });
+            return;
+          }
 
           const hasContinuousAnim = Boolean(recipe.enableSparkles || recipe.karaokeHighlight || recipe.isScroll || recipe.animIn === 'holy_glow' || recipe.animIn === 'pendulum_split');
           let lastSegId = null;

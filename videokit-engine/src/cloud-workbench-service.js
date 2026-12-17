@@ -124,10 +124,11 @@ function classifyCloudItem(rawItem = {}) {
   const item = (rawItem && rawItem.item && typeof rawItem.item === 'object') ? rawItem.item : rawItem;
   const id = String(item.id || item.code || '').toUpperCase();
   const cat = String(item.category || '').trim();
+  const name = String(item.name || item.title || '').trim();
   const layout = String(item.layout || '').toLowerCase();
-  if (cat.includes('粒子') || layout === 'fullscreen') return 'particle';
-  if (cat.includes('边框') || layout === 'border_frame') return 'border';
-  if (cat.includes('小元素') || cat.includes('动画元素') || id.startsWith('E-') || item.render_mode === 'video') return 'element';
+  if (cat.includes('粒子') || name.includes('粒子') || layout === 'fullscreen' || id.startsWith('P-')) return 'particle';
+  if (cat.includes('边框') || name.includes('边框') || layout === 'border_frame' || id.startsWith('R-')) return 'border';
+  if (cat.includes('小元素') || cat.includes('动画元素') || cat.includes('贴纸') || id.startsWith('E-') || id.startsWith('M-') || item.render_mode === 'video') return 'element';
   if (cat.includes('覆层') || cat.includes('滚动') || id.startsWith('O-')) return 'scroll';
   return 'subtitle';
 }
@@ -188,7 +189,21 @@ async function resolveCloudItem(baseUrl, codeRaw, cacheDir) {
   let item = null;
   if (fs.existsSync(itemFile)) {
     try {
-      item = JSON.parse(fs.readFileSync(itemFile, 'utf8'));
+      const cached = JSON.parse(fs.readFileSync(itemFile, 'utf8'));
+      const unwrapped = (cached && cached.item && typeof cached.item === 'object') ? cached.item : cached;
+      // 若是 S-*/O-* 字幕项但旧缓存缺少完整 style / engine / selection / raw_style_params，则自动强制重新拉取完整版
+      const needsStyle = /^[SO]-/i.test(code);
+      const hasRichStyle = Boolean(
+        unwrapped && (
+          unwrapped.style ||
+          unwrapped.raw_style_params ||
+          unwrapped.selection ||
+          unwrapped.engine
+        )
+      );
+      if (unwrapped && (!needsStyle || hasRichStyle)) {
+        item = unwrapped;
+      }
     } catch (_) {}
   }
   if (!item) {
@@ -260,15 +275,35 @@ async function resolveCloudItem(baseUrl, codeRaw, cacheDir) {
     }
   }
 
-  // 2) Download transparent WebM alpha asset if video render_mode or E-* element/particle/border
-  const webmRef = item?.assets?.webm_alpha_url || item?.webm_alpha_url || ((item?.render_mode === 'video' || code.startsWith('E-')) ? `/r2/webm/${code}.webm` : '');
+  // 2) Download transparent WebM alpha asset OR transparent PNG/image asset (supports E- / P- / R- / M- / C- all categories)
+  let localImagePath = '';
+  const webmRef =
+    item?.assets?.webm_alpha_url ||
+    item?.assets?.video_url ||
+    item?.webm_alpha_url ||
+    ((item?.render_mode === 'video' || /^[EPRM]-/i.test(code)) ? `/r2/webm/${code}.webm` : '');
   if (webmRef) {
     const webmUrl = /^https?:\/\//i.test(webmRef)
       ? webmRef
       : `${base}${webmRef.startsWith('/') ? '' : '/'}${webmRef}`;
     const destWebm = path.join(webmDir, `${safeKey}.webm`);
-    await downloadFile(webmUrl, destWebm, 90000);
-    localWebmPath = destWebm;
+    try {
+      await downloadFile(webmUrl, destWebm, 90000);
+      localWebmPath = destWebm;
+    } catch (_) {}
+  }
+
+  const imgRef = item?.assets?.png_url || item?.assets?.image_url || item?.image_url || '';
+  if (!localWebmPath && imgRef) {
+    const imgUrl = /^https?:\/\//i.test(imgRef)
+      ? imgRef
+      : `${base}${imgRef.startsWith('/') ? '' : '/'}${imgRef}`;
+    const ext = path.extname(imgUrl.split('?')[0]).toLowerCase() || '.png';
+    const destImg = path.join(webmDir, `${safeKey}${ext}`);
+    try {
+      await downloadFile(imgUrl, destImg, 45000);
+      localImagePath = destImg;
+    } catch (_) {}
   }
 
   return {
@@ -279,6 +314,7 @@ async function resolveCloudItem(baseUrl, codeRaw, cacheDir) {
     slotType,
     localFontFiles,
     localWebmPath,
+    localImagePath,
     fontsDir
   };
 }
@@ -288,101 +324,515 @@ async function resolveCloudPlan(baseUrl, planCode) {
   const code = String(planCode || '').trim().toUpperCase();
   const data = await fetchJson(`${base}/api/v1/plans/${encodeURIComponent(code)}`, 20000);
   const serialized = JSON.stringify(data || {});
-  const codes = Array.from(new Set(serialized.match(/\b[SOE]-\d{1,5}\b/g) || []));
+  const codes = Array.from(new Set(serialized.match(/\b(?:[SOEPMR]-\d{1,5}|C-[A-Z0-9]{4,12})\b/gi) || [])).map((c) => c.toUpperCase());
   return { code, plan: data, codes };
 }
 
+function ttfSupportsCodepoints(filePath, codepoints) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return false;
+    if (!/\.(ttf|otf)$/i.test(filePath)) return false;
+    const buf = fs.readFileSync(filePath);
+    if (buf.length < 12) return false;
+    const sig = buf.toString('hex', 0, 4);
+    if (!['00010000', '4f54544f', '74727565'].includes(sig)) return false;
+    const numTables = buf.readUInt16BE(4);
+    let cmapOff = -1;
+    for (let i = 0; i < numTables; i++) {
+      const off = 12 + i * 16;
+      if (off + 16 > buf.length) break;
+      if (buf.toString('ascii', off, off + 4) === 'cmap') {
+        cmapOff = buf.readUInt32BE(off + 8);
+        break;
+      }
+    }
+    if (cmapOff < 0 || cmapOff + 4 > buf.length) return false;
+    const numSub = buf.readUInt16BE(cmapOff + 2);
+    const covered = new Set();
+    for (let i = 0; i < numSub; i++) {
+      const rec = cmapOff + 4 + i * 8;
+      if (rec + 8 > buf.length) break;
+      const pid = buf.readUInt16BE(rec);
+      const eid = buf.readUInt16BE(rec + 2);
+      const rel = buf.readUInt32BE(rec + 4);
+      if (!((pid === 3 && (eid === 1 || eid === 10)) || pid === 0)) continue;
+      const st = cmapOff + rel;
+      if (st + 14 > buf.length) continue;
+      const fmt = buf.readUInt16BE(st);
+      if (fmt === 4) {
+        const segCount = buf.readUInt16BE(st + 6) >> 1;
+        const endOff = st + 14;
+        const startOff = endOff + segCount * 2 + 2;
+        if (startOff + segCount * 2 > buf.length) continue;
+        for (let s = 0; s < segCount; s++) {
+          const ec = buf.readUInt16BE(endOff + s * 2);
+          const sc = buf.readUInt16BE(startOff + s * 2);
+          for (const cp of codepoints) {
+            if (cp >= sc && cp <= ec) covered.add(cp);
+          }
+        }
+      } else if (fmt === 12) {
+        if (st + 16 > buf.length) continue;
+        const numGroups = buf.readUInt32BE(st + 12);
+        const gOff = st + 16;
+        for (let g = 0; g < numGroups; g++) {
+          const p = gOff + g * 12;
+          if (p + 12 > buf.length) break;
+          const sc = buf.readUInt32BE(p);
+          const ec = buf.readUInt32BE(p + 4);
+          for (const cp of codepoints) {
+            if (cp >= sc && cp <= ec) covered.add(cp);
+          }
+        }
+      }
+    }
+    return codepoints.every((cp) => covered.has(cp));
+  } catch (_) {
+    return false;
+  }
+}
+
+function readTtfInternalFamilyName(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath) || !/\.(ttf|otf)$/i.test(filePath)) return '';
+    const buf = fs.readFileSync(filePath);
+    if (buf.length < 12) return '';
+    const numTables = buf.readUInt16BE(4);
+    let nameOff = -1;
+    for (let i = 0; i < numTables; i++) {
+      const off = 12 + i * 16;
+      if (off + 16 > buf.length) break;
+      if (buf.toString('ascii', off, off + 4) === 'name') {
+        nameOff = buf.readUInt32BE(off + 8);
+        break;
+      }
+    }
+    if (nameOff < 0 || nameOff + 6 > buf.length) return '';
+    const count = buf.readUInt16BE(nameOff + 2);
+    const strOff = buf.readUInt16BE(nameOff + 4);
+    let name16 = '';
+    let name1 = '';
+    for (let i = 0; i < count; i++) {
+      const rec = nameOff + 6 + i * 12;
+      if (rec + 12 > buf.length) break;
+      const pid = buf.readUInt16BE(rec);
+      const lid = buf.readUInt16BE(rec + 4);
+      const nid = buf.readUInt16BE(rec + 6);
+      const len = buf.readUInt16BE(rec + 8);
+      const off2 = buf.readUInt16BE(rec + 10);
+      if (nid !== 1 && nid !== 16) continue;
+      const start = nameOff + strOff + off2;
+      if (start + len > buf.length) continue;
+      let s = '';
+      if (pid === 3 || pid === 0) {
+        const codes = [];
+        for (let k = 0; k + 1 < len; k += 2) codes.push(buf.readUInt16BE(start + k));
+        s = String.fromCharCode(...codes);
+      } else if (pid === 1) {
+        s = buf.toString('latin1', start, start + len);
+      }
+      s = s.trim();
+      if (!s) continue;
+      if (nid === 16 && (!name16 || (pid === 3 && lid === 0x0409))) name16 = s;
+      if (nid === 1 && (!name1 || (pid === 3 && lid === 0x0409))) name1 = s;
+    }
+    return name16 || name1 || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+// 完整俄语 + 乌克兰语核心校验字符集
+const CYRILLIC_RU_UK_CPS = Array.from('АЯаяЁёЖжІіЇїЄєҐґ').map((c) => c.charCodeAt(0));
+const BUNDLED_CYRILLIC_FONTS = new Set([
+  'playfair display', 'oswald', 'fira sans', 'fira sans black', 'rubik',
+  'nunito', 'raleway', 'montserrat', 'inter', 'roboto', 'open sans', 'noto sans'
+]);
+
+function pickBundledCyrillicStyleFont(originalFamily = '', item = {}) {
+  const hint = [
+    originalFamily,
+    item?.name,
+    item?.title,
+    item?.category,
+    Array.isArray(item?.tags) ? item.tags.join(' ') : (item?.tags || '')
+  ].join(' ').toLowerCase();
+
+  if (/(playfair|serif|georgia|times|garamond|crimson|merriweather|cinzel|lora|abril|bodoni|cormorant|script|cursive|hand|brush|kalam|pacifico|lobster|dancing|caveat|vibes|sacred|classic|衬线|优雅|手写|复古|神圣|圣经|金色|典雅)/i.test(hint)) {
+    return 'Playfair Display';
+  }
+  if (/(oswald|anton|bebas|condensed|narrow|impact|league|teko|barlow|fjalla|stint|窄|冲击|标题|海报|大片)/i.test(hint)) {
+    return 'Oswald';
+  }
+  if (/(black|heavy|extra|ultra|archivo|bungee|titan|luckiest|bangers|lilita|fredoka|comic|chunk|fat|粗|黑体|爆款|炸裂|醒目|强对比)/i.test(hint)) {
+    return 'Fira Sans Black';
+  }
+  if (/(rubik|nunito|quicksand|comfortaa|varela|poppins|rounded|soft|cute|圆|温柔|治愈|暖|可爱|童趣)/i.test(hint)) {
+    return 'Rubik';
+  }
+  if (/(montserrat|raleway|josefin|futura|jost|century|modern|现代|时尚|简约)/i.test(hint)) {
+    return 'Montserrat';
+  }
+  return 'Fira Sans';
+}
+
+function resolveCyrillicFriendlyFont(rawFamily, item = {}, options = {}) {
+  const forceFont = String(options.forceFont || '').trim();
+  if (forceFont && forceFont.toLowerCase() !== 'auto') {
+    return forceFont;
+  }
+
+  const cleanFamily = String(rawFamily || '').split(',')[0].trim().replace(/^['"]|['"]$/g, '') || 'Montserrat';
+  const scriptText = String(options.scriptText || '');
+  const needCyrillic = /[а-яА-ЯёЁіїєґІЇЄҐ]/.test(scriptText) || options.preferCyrillic !== false;
+  const localFonts = Array.isArray(options.localFontFiles) ? options.localFontFiles : [];
+
+  // 1) 若云端下载到了实体 TTF/OTF，检查是否真正覆盖俄语+乌克兰语字形
+  const ttfFiles = localFonts.filter((fp) => /\.(ttf|otf)$/i.test(String(fp || '')) && fs.existsSync(fp));
+  if (ttfFiles.length > 0) {
+    for (const fp of ttfFiles) {
+      if (!needCyrillic || ttfSupportsCodepoints(fp, CYRILLIC_RU_UK_CPS)) {
+        const internalName = readTtfInternalFamilyName(fp);
+        return internalName || cleanFamily;
+      }
+    }
+    // 云端字体确认不含乌/俄语西里尔字形 -> 自动按风格无损平替为内置乌/俄语字体
+    return pickBundledCyrillicStyleFont(cleanFamily, item);
+  }
+
+  // 2) 若原字体名已经在内置乌/俄语全量字体库中，直接使用
+  const lowerClean = cleanFamily.toLowerCase();
+  if (BUNDLED_CYRILLIC_FONTS.has(lowerClean)) {
+    return cleanFamily;
+  }
+
+  // 3) 未知云端字体（或网页仅给 woff2）-> 自动按视觉风格匹配内置全西里尔字体，绝不退回系统丑默认字
+  return pickBundledCyrillicStyleFont(cleanFamily, item);
+}
+
+function parseCssColorToHexAndAlpha(rawVal, fallbackHex = '') {
+  if (rawVal === undefined || rawVal === null) return { hex: fallbackHex, alpha: null };
+  let s = '';
+  if (Array.isArray(rawVal)) {
+    s = String(rawVal[0] || '');
+  } else {
+    s = String(rawVal).trim();
+  }
+  if (!s || /^(none|transparent|inherit|initial)$/i.test(s)) return { hex: fallbackHex, alpha: 0 };
+
+  const named = {
+    white: '#FFFFFF', black: '#000000', yellow: '#FFFF00', gold: '#FFD700',
+    red: '#FF0000', orange: '#FFA500', cyan: '#00FFFF', aqua: '#00FFFF',
+    lime: '#00FF00', green: '#00AA00', blue: '#0066FF', pink: '#FF66B2',
+    magenta: '#FF00FF', purple: '#9B59B6', silver: '#C0C0C0'
+  };
+  if (named[s.toLowerCase()]) return { hex: named[s.toLowerCase()], alpha: 1 };
+
+  const rgbaMatch = s.match(/rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*[,/]\s*([0-9.]+))?\s*\)/i);
+  if (rgbaMatch) {
+    const toH = (v) => Math.max(0, Math.min(255, Math.round(parseFloat(v) || 0))).toString(16).padStart(2, '0').toUpperCase();
+    const hex = `#${toH(rgbaMatch[1])}${toH(rgbaMatch[2])}${toH(rgbaMatch[3])}`;
+    const a = rgbaMatch[4] !== undefined ? Math.max(0, Math.min(1, parseFloat(rgbaMatch[4]))) : 1;
+    return { hex, alpha: a };
+  }
+
+  // Matches single hex OR first color inside linear-gradient(...) / "#FFD700,#FF6B00"
+  const hexMatch = s.match(/#([0-9a-fA-F]{3,8})\b/) || s.match(/^([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/);
+  if (hexMatch) {
+    let h = hexMatch[1].toUpperCase();
+    if (h.length === 3 || h.length === 4) {
+      const expanded = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+      const a = h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1;
+      return { hex: `#${expanded}`, alpha: a };
+    }
+    if (h.length === 8) {
+      const a = parseInt(h.slice(6, 8), 16) / 255;
+      return { hex: `#${h.slice(0, 6)}`, alpha: a };
+    }
+    return { hex: `#${h.slice(0, 6)}`, alpha: 1 };
+  }
+  return { hex: fallbackHex, alpha: null };
+}
+
 function mapCloudAnimToAss(animRaw) {
-  const a = String(animRaw || '').toLowerCase();
-  if (!a || a === 'none') return 'fade';
-  if (a.includes('pop') || a.includes('bounce') || a.includes('scale') || a.includes('jump')) return 'pop';
-  if (a.includes('slide_up') || a.includes('up')) return 'slide_up';
-  if (a.includes('slide_down') || a.includes('down')) return 'slide_down';
-  if (a.includes('slide_left') || a.includes('left')) return 'slide_left';
-  if (a.includes('slide_right') || a.includes('right')) return 'slide_right';
-  if (a.includes('type') || a.includes('wipe')) return 'typewriter';
-  if (a.includes('blur') || a.includes('sharp')) return 'blur_sharp';
-  if (a.includes('glow') || a.includes('holy') || a.includes('gold')) return 'holy_glow';
+  const a = String(animRaw || '').toLowerCase().trim();
+  if (!a || a === 'none' || a === 'static') return 'fade';
+  if (a.includes('word_pop_random_pulse')) return 'word_pop_random_pulse';
+  if (a.includes('word_pop') || a.includes('word-pop') || a.includes('karaoke_pop')) return 'word_pop_random';
+  if (a.includes('pop') || a.includes('bounce') || a.includes('scale') || a.includes('jump') || a.includes('zoom')) return 'pop';
+  if (a.includes('slide_up') || a.includes('slideup') || a.includes('rise') || a.includes('float')) return 'slide_up';
+  if (a.includes('slide_down') || a.includes('slidedown') || a.includes('drop')) return 'slide_down';
+  if (a.includes('slide_left') || a.includes('slideleft')) return 'slide_left';
+  if (a.includes('slide_right') || a.includes('slideright')) return 'slide_right';
+  if (a.includes('blur') || a.includes('sharp') || a.includes('focus')) return 'blur_sharp';
+  if (a.includes('glow') || a.includes('holy') || a.includes('gold') || a.includes('neon') || a.includes('pulse')) return 'holy_glow';
   return 'fade';
 }
 
-function convertCloudStyleToSubtitleConfig(item = {}) {
-  const style = item.style || {};
-  const raw = style.raw_style_params || {};
-  const typo = style.typography || {};
-  const layout = style.layout || {};
+function convertCloudStyleToSubtitleConfig(item = {}, options = {}) {
+  const style = (item && item.style && typeof item.style === 'object') ? item.style : {};
+  const raw = (style.raw_style_params && typeof style.raw_style_params === 'object')
+    ? style.raw_style_params
+    : ((item.raw_style_params && typeof item.raw_style_params === 'object')
+      ? item.raw_style_params
+      : ((item.params && typeof item.params === 'object') ? item.params : {}));
+  const typo = (style.typography && typeof style.typography === 'object') ? style.typography : {};
+  const colors = (style.colors && typeof style.colors === 'object') ? style.colors : {};
+  const strokeObj = (style.stroke && typeof style.stroke === 'object') ? style.stroke : {};
+  const shadowObj = (style.shadow && typeof style.shadow === 'object') ? style.shadow : {};
+  const boxObj = (style.box && typeof style.box === 'object')
+    ? style.box
+    : ((style.background && typeof style.background === 'object') ? style.background : {});
+  const effects = (style.effects && typeof style.effects === 'object') ? style.effects : {};
+  const layout = (style.layout && typeof style.layout === 'object') ? style.layout : {};
+  const animObj = (style.animation && typeof style.animation === 'object') ? style.animation : {};
 
-  const fontFamily = typo.font_family || raw.font_family || item.font_family || 'Roboto';
-  const fontSize = Number(raw.fontsize || raw.font_size || typo.font_size || 68);
-  const colorText = raw.color_text || raw.primary_color || raw.fill_color || typo.color || '#FFFFFF';
-  const colorOutline = raw.color_outline || raw.outline_color || raw.stroke_color || '#000000';
-  const colorHigh = raw.color_high || raw.keyword_color || raw.highlight_color || '#FFD700';
-  const borderWidth = raw.border_width !== undefined ? Number(raw.border_width) : (raw.stroke_width !== undefined ? Number(raw.stroke_width) : 3);
-  const shadowBlur = raw.shadow_blur !== undefined ? Number(raw.shadow_blur) : 4;
-  const posYNorm = Number(layout.pos_y_norm ?? raw.pos_y ?? 0.72);
-  const posY = posYNorm <= 1 ? Math.round(posYNorm * 1920) : Math.round(posYNorm);
+  // 1) Font family (with full Russian/Ukrainian Cyrillic compatibility & style-matched fallback)
+  const rawFontFamily =
+    typo.font_family || typo.fontFamily ||
+    raw.font_family || raw.fontFamily ||
+    style.font_family || style.fontFamily ||
+    item.font_family || item.fontFamily || 'Montserrat';
+  const resolvedFont = resolveCyrillicFriendlyFont(rawFontFamily, item, options);
+
+  // 2) Size, weight, italic
+  const rawSize = Number(raw.fontsize ?? raw.font_size ?? raw.fontSize ?? typo.font_size ?? typo.fontSize ?? style.font_size ?? 72);
+  const fontSize = Math.max(40, Math.min(120, Number.isFinite(rawSize) && rawSize > 10 ? rawSize : 72));
+  const rawWeight = parseInt(raw.font_weight ?? raw.fontWeight ?? typo.font_weight ?? typo.fontWeight ?? (raw.bold === false ? 400 : 700), 10);
+  const fontWeight = Number.isFinite(rawWeight) ? Math.max(100, Math.min(900, rawWeight)) : 700;
+  const bold = raw.bold !== false && typo.bold !== false && fontWeight >= 600;
+  const italic = Boolean(raw.italic || typo.italic || String(typo.font_style || raw.font_style || '').toLowerCase() === 'italic');
+
+  // 3) Colors (primary text, highlight/active word, outline/stroke, shadow/glow, background box)
+  const rawTextColor =
+    raw.color_text || raw.primary_color || raw.fill_color || raw.text_color || raw.color ||
+    colors.text || colors.primary || colors.fill || colors.gradient ||
+    typo.color || typo.fill || style.color_text || style.color || '#FFFFFF';
+  const parsedText = parseCssColorToHexAndAlpha(rawTextColor, '#FFFFFF');
+
+  const rawOutlineColor =
+    raw.color_outline || raw.outline_color || raw.stroke_color || raw.border_color ||
+    strokeObj.color || colors.outline || colors.stroke ||
+    typo.stroke_color || style.color_outline || '#000000';
+  const parsedOutline = parseCssColorToHexAndAlpha(rawOutlineColor, '#000000');
+
+  const rawHighColor =
+    raw.color_high || raw.keyword_color || raw.highlight_color || raw.active_color ||
+    raw.high_gradient_colors || colors.highlight || colors.active || colors.accent ||
+    style.color_high || '';
+  const parsedHigh = parseCssColorToHexAndAlpha(rawHighColor, '');
+
+  const rawShadowColor =
+    raw.color_shadow || raw.shadow_color || raw.glow_color ||
+    shadowObj.color || effects.glow_color || colors.shadow || '#000000';
+  const parsedShadow = parseCssColorToHexAndAlpha(rawShadowColor, '#000000');
+
+  const rawBoxColor =
+    raw.color_bg || raw.box_color || raw.bg_color || raw.background_color ||
+    boxObj.color || boxObj.bg_color || colors.background || colors.box || '';
+  const parsedBox = parseCssColorToHexAndAlpha(rawBoxColor, '#000000');
+
+  const rawBorderW = Number(
+    raw.border_width ?? raw.stroke_width ?? raw.outline_width ??
+    strokeObj.width ?? typo.stroke_width ?? 4
+  );
+  const borderWidth = Math.max(0, Math.min(14, Number.isFinite(rawBorderW) ? rawBorderW : 4));
+  const useStroke = raw.use_stroke !== false && strokeObj.enabled !== false && borderWidth > 0;
+
+  const rawShadowBlur = Number(
+    raw.shadow_blur ?? raw.glow_blur ?? raw.glow_radius ??
+    shadowObj.blur ?? effects.shadow_blur ?? effects.glow_blur ?? 4
+  );
+  const shadowBlur = Math.max(0, Math.min(24, Number.isFinite(rawShadowBlur) ? rawShadowBlur : 4));
+  const shadowOffX = Number(raw.shadow_offset_x ?? shadowObj.offset_x ?? shadowObj.x ?? 0) || 0;
+  const shadowOffY = Number(raw.shadow_offset_y ?? shadowObj.offset_y ?? shadowObj.y ?? 2) || 2;
+  const opacityShadow = raw.opacity_shadow !== undefined
+    ? Number(raw.opacity_shadow)
+    : (parsedShadow.alpha !== null ? Math.round(parsedShadow.alpha * 255) : 185);
+
+  const useBox = Boolean(
+    raw.use_box || raw.box_enabled || raw.dynamic_box || raw.bg_enabled ||
+    boxObj.enabled || (rawBoxColor && parsedBox.alpha !== 0 && !/^(none|transparent)$/i.test(String(rawBoxColor)))
+  );
+  const opacityBg = raw.opacity_bg !== undefined
+    ? Math.max(0, Math.min(255, Number(raw.opacity_bg)))
+    : (parsedBox.alpha !== null ? Math.round(parsedBox.alpha * 255) : 165);
+
+  // 4) Animation mapping (must output anim_in_type & anim_out_type for reels-subtitle-processor.js!)
+  const rawAnimIn =
+    raw.anim_in_type || raw.animation_in || raw.animation ||
+    animObj.in || animObj.type || effects.animation || style.animation || 'fade';
+  const rawAnimOut = raw.anim_out_type || raw.animation_out || animObj.out || 'fade';
+  const mappedAnimIn = mapCloudAnimToAss(rawAnimIn);
+  const mappedAnimOut = rawAnimOut === 'none' ? 'none' : mapCloudAnimToAss(rawAnimOut);
+
+  const karaokeHighlight = Boolean(
+    raw.karaoke_highlight ||
+    raw.highlight === 'word-by-word' ||
+    raw.highlight_mode === 'word' ||
+    effects.karaoke ||
+    (parsedHigh.hex && parsedHigh.hex.toUpperCase() !== parsedText.hex.toUpperCase())
+  );
+
+  // 5) Position & spacing
+  const rawPosY = Number(layout.pos_y_norm ?? layout.pos_y ?? raw.pos_y ?? style.pos_y ?? 0.72);
+  const posY = Number.isFinite(rawPosY)
+    ? (rawPosY <= 1 ? Math.max(0.15, Math.min(0.88, rawPosY)) : Math.max(240, Math.min(1720, Math.round(rawPosY))))
+    : 0.72;
+  const rawPosX = Number(layout.pos_x_norm ?? layout.pos_x ?? raw.pos_x ?? 0.5);
+  const posX = Number.isFinite(rawPosX) ? rawPosX : 0.5;
+  const letterSpacing = Number(raw.letter_spacing ?? typo.letter_spacing ?? 0) || 0;
+
+  // 6) Multi-layer stroke expand (if present in cloud style)
+  const strokeExpandEnabled = Boolean(raw.stroke_expand_enabled || effects.stroke_expand);
+  const strokeExpandColors = raw.stroke_expand_colors || effects.stroke_expand_colors || '';
 
   return {
-    font_family: String(fontFamily).split(',')[0].trim().replace(/^['"]|['"]$/g, '') || 'Roboto',
-    fontsize: Math.max(36, Math.min(120, Number.isFinite(fontSize) ? fontSize : 68)),
-    bold: raw.bold !== false,
-    italic: Boolean(raw.italic),
-    color_text: colorText,
-    color_outline: colorOutline,
-    color_high: colorHigh,
-    karaoke_highlight: Boolean(raw.karaoke_highlight || raw.highlight === 'word-by-word'),
-    use_stroke: raw.use_stroke !== false && borderWidth > 0,
-    border_width: Math.max(0, Math.min(12, Number.isFinite(borderWidth) ? borderWidth : 3)),
-    shadow_blur: Math.max(0, Math.min(20, Number.isFinite(shadowBlur) ? shadowBlur : 4)),
-    use_box: Boolean(raw.use_box || raw.box_enabled),
-    box_color: raw.box_color || 'rgba(0,0,0,0.55)',
-    pos_y: Math.max(240, Math.min(1760, posY)),
-    animation: mapCloudAnimToAss(raw.anim_in_type || raw.animation || style?.effects?.animation),
-    letter_spacing: Number(raw.letter_spacing || typo.letter_spacing || 0)
+    font_family: resolvedFont,
+    fontsize: fontSize,
+    font_weight: fontWeight,
+    bold,
+    italic,
+    color_text: parsedText.hex || '#FFFFFF',
+    color_outline: parsedOutline.hex || '#000000',
+    color_high: parsedHigh.hex || (karaokeHighlight ? '#FFD700' : ''),
+    karaoke_highlight: karaokeHighlight,
+    use_stroke: useStroke,
+    border_width: borderWidth,
+    shadow_blur: shadowBlur,
+    color_shadow: parsedShadow.hex || '#000000',
+    opacity_shadow: Math.max(0, Math.min(255, Number.isFinite(opacityShadow) ? opacityShadow : 185)),
+    shadow_offset_x: shadowOffX,
+    shadow_offset_y: shadowOffY,
+    use_box: useBox,
+    color_bg: parsedBox.hex || '#000000',
+    opacity_bg: Math.max(0, Math.min(255, Number.isFinite(opacityBg) ? opacityBg : 225)),
+    bg_gradient_enabled: Boolean(raw.bg_gradient_enabled || boxObj.gradient || raw.bg_gradient_colors),
+    bg_gradient_colors: raw.bg_gradient_colors || boxObj.gradient || '',
+    box_radius: Number(raw.box_radius ?? raw.bg_radius ?? boxObj.radius ?? 16),
+    box_padding_x: Number(raw.box_padding_x ?? boxObj.padding_x ?? 36),
+    box_padding_y: Number(raw.box_padding_y ?? boxObj.padding_y ?? 16),
+    text_gradient_enabled: Boolean(raw.text_gradient_enabled || raw.text_gradient_colors),
+    text_gradient_colors: raw.text_gradient_colors || '',
+    dynamic_box: Boolean(raw.dynamic_box),
+    color_high_bg: raw.color_high_bg || '',
+    use_underline: Boolean(raw.use_underline || typo.underline),
+    stroke_expand_enabled: strokeExpandEnabled,
+    ...(strokeExpandColors ? { stroke_expand_colors: strokeExpandColors } : {}),
+    pos_x: posX,
+    pos_y: posY,
+    anim_in_type: mappedAnimIn,
+    anim_out_type: mappedAnimOut,
+    anim_in_duration: Number(raw.anim_in_duration || animObj.duration || 0.28) || 0.28,
+    anim_out_duration: Number(raw.anim_out_duration || 0.22) || 0.22,
+    letter_spacing: letterSpacing,
+    wrap_width_percent: Number(raw.wrap_width_percent || layout.wrap_width_percent || 88) || 88
   };
 }
 
-function buildCloudOverlaySpec(item = {}, localWebmPath = '', slotType = 'element') {
-  if (!localWebmPath || !fs.existsSync(localWebmPath)) return null;
+function buildCloudOverlaySpec(item = {}, localMediaPath = '', slotType = 'element', adj = null, canvasDim = null) {
+  if (!localMediaPath || !fs.existsSync(localMediaPath)) return null;
   const id = String(item.id || 'cloud_ov');
+  const isImg = /\.(png|jpg|jpeg|webp|gif)$/i.test(localMediaPath);
+  const ovType = isImg ? 'image' : 'video';
+  const cw = Math.max(320, Number(canvasDim?.w || canvasDim?.width) || 1080);
+  const ch = Math.max(320, Number(canvasDim?.h || canvasDim?.height) || 1920);
+  const a = (adj && typeof adj === 'object') ? adj : {};
+  const dx = Number.isFinite(Number(a.dx)) ? Math.round(Number(a.dx)) : 0;
+  const dy = Number.isFinite(Number(a.dy)) ? Math.round(Number(a.dy)) : 0;
+  const scaleMult = Number.isFinite(Number(a.scale)) && Number(a.scale) > 0 ? Math.max(0.15, Math.min(3.0, Number(a.scale))) : 1;
+  const opNorm = Number.isFinite(Number(a.opacity)) ? Math.max(0.05, Math.min(1, Number(a.opacity))) : 1;
+  const opacity255 = Math.round(opNorm * 255);
+  const allowedBlends = new Set(['source-over', 'screen', 'lighter', 'lighten', 'multiply', 'overlay']);
+  const blendMode = allowedBlends.has(String(a.blendMode || '').toLowerCase()) ? String(a.blendMode).toLowerCase() : 'source-over';
+
   if (slotType === 'border' || slotType === 'particle') {
     return {
       id: `cloud_${id}`,
-      type: 'video',
-      content: localWebmPath,
-      x: 0,
-      y: 0,
-      w: 1080,
-      h: 1920,
-      scale: 1,
-      opacity: 255,
+      type: ovType,
+      content: localMediaPath,
+      x: dx,
+      y: dy,
+      w: cw,
+      h: ch,
+      scale: Number(scaleMult.toFixed(3)),
+      opacity: opacity255,
       start: 0,
       end: 9999,
-      blend_mode: 'source-over'
+      blend_mode: blendMode
     };
   }
-  // Animated small element: place cleanly in upper-center zone so it doesn't cover bottom subtitles
+  const elBox = Math.round(Math.min(cw, ch) * 0.47);
+  const defaultX = Math.round((cw - elBox) / 2);
+  const defaultY = Math.round(ch * 0.10);
   return {
     id: `cloud_${id}`,
-    type: 'video',
-    content: localWebmPath,
-    x: 284,
-    y: 190,
-    w: 512,
-    h: 512,
-    scale: 0.72,
-    opacity: 255,
+    type: ovType,
+    content: localMediaPath,
+    x: defaultX + dx,
+    y: defaultY + dy,
+    w: elBox,
+    h: elBox,
+    scale: Number((0.72 * scaleMult).toFixed(3)),
+    opacity: opacity255,
     start: 0,
     end: 9999,
-    blend_mode: 'source-over'
+    blend_mode: blendMode
   };
+}
+
+function resolveBinaryPath(binName) {
+  const isWin = process.platform === 'win32';
+  const exe = isWin ? `${binName}.exe` : binName;
+  const platDir = isWin ? 'windows' : (process.platform === 'darwin' ? 'darwin' : 'linux');
+  const engineRoot = path.resolve(__dirname, '..');
+  const envKey = `${String(binName).toUpperCase()}_PATH`;
+  const candidates = [];
+
+  if (process.env[envKey] && fs.existsSync(process.env[envKey])) {
+    candidates.push(process.env[envKey]);
+  }
+  candidates.push(
+    path.join(engineRoot, 'vendor', platDir, 'ffmpeg', 'bin', exe),
+    path.join(engineRoot, 'vendor', platDir, 'ffmpeg', exe),
+    path.join(engineRoot, 'vendor', 'ffmpeg', 'bin', exe),
+    path.join(engineRoot, 'vendor', 'ffmpeg', exe)
+  );
+  if (process.resourcesPath) {
+    candidates.push(
+      path.join(process.resourcesPath, 'vendor', 'ffmpeg', 'bin', exe),
+      path.join(process.resourcesPath, 'vendor', 'ffmpeg', exe),
+      path.join(process.resourcesPath, 'app.asar.unpacked', 'videokit-engine', 'vendor', platDir, 'ffmpeg', 'bin', exe)
+    );
+  }
+  if (isWin && process.env.LOCALAPPDATA) {
+    candidates.push(
+      path.join(process.env.LOCALAPPDATA, 'Programs', 'videokit', 'resources', 'vendor', 'ffmpeg', 'bin', exe),
+      path.join(process.env.LOCALAPPDATA, 'Programs', 'videokit', 'resources', 'vendor', 'ffmpeg', exe)
+    );
+  }
+  if (!isWin) {
+    candidates.push(
+      `/opt/homebrew/opt/ffmpeg-full/bin/${exe}`,
+      `/opt/homebrew/bin/${exe}`,
+      `/usr/local/bin/${exe}`,
+      `/usr/bin/${exe}`
+    );
+  }
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c)) return c;
+    } catch (_) {}
+  }
+  return exe;
 }
 
 function probeMediaDurationSec(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return 0;
   try {
+    const ffprobeBin = resolveBinaryPath('ffprobe');
     const res = spawnSync(
-      'ffprobe',
+      ffprobeBin,
       ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
       { encoding: 'utf8', timeout: 10000, windowsHide: true }
     );
@@ -391,6 +841,88 @@ function probeMediaDurationSec(filePath) {
   } catch (_) {
     return 0;
   }
+}
+
+function probeHasAudioStream(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  try {
+    const ffprobeBin = resolveBinaryPath('ffprobe');
+    const res = spawnSync(
+      ffprobeBin,
+      ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', filePath],
+      { encoding: 'utf8', timeout: 8000, windowsHide: true }
+    );
+    return String(res.stdout || '').trim().toLowerCase().includes('audio');
+  } catch (_) {
+    return false;
+  }
+}
+
+function detectSpeechRegions(mediaPath, totalDur) {
+  if (!mediaPath || !fs.existsSync(mediaPath) || totalDur <= 0.6) return [];
+  try {
+    const ffmpegBin = resolveBinaryPath('ffmpeg');
+    // 使用 -34dB / 0.18s 捕获更细腻的句间换气停顿
+    const res = spawnSync(
+      ffmpegBin,
+      ['-hide_banner', '-i', mediaPath, '-af', 'silencedetect=noise=-34dB:d=0.18', '-f', 'null', '-'],
+      { encoding: 'utf8', timeout: 15000, windowsHide: true }
+    );
+    const stderr = String(res.stderr || '');
+    const silences = [];
+    let curStart = null;
+    for (const line of stderr.split(/\r?\n/)) {
+      const mStart = line.match(/silence_start:\s*([0-9.]+)/);
+      if (mStart) {
+        curStart = parseFloat(mStart[1]);
+        continue;
+      }
+      const mEnd = line.match(/silence_end:\s*([0-9.]+)/);
+      if (mEnd) {
+        const endVal = parseFloat(mEnd[1]);
+        const sVal = curStart !== null ? curStart : 0;
+        if (Number.isFinite(sVal) && Number.isFinite(endVal) && endVal > sVal) {
+          silences.push({ start: Math.max(0, sVal), end: Math.min(totalDur, endVal) });
+        }
+        curStart = null;
+      }
+    }
+    if (curStart !== null && curStart < totalDur) {
+      silences.push({ start: Math.max(0, curStart), end: totalDur });
+    }
+    if (silences.length === 0) return [];
+
+    // Invert silence intervals to active speech bursts
+    const speech = [];
+    let cursor = 0;
+    for (const sil of silences) {
+      if (sil.start > cursor + 0.08) {
+        speech.push({ start: cursor, end: sil.start });
+      }
+      cursor = Math.max(cursor, sil.end);
+    }
+    if (totalDur > cursor + 0.08) {
+      speech.push({ start: cursor, end: totalDur });
+    }
+    return speech.filter((r) => (r.end - r.start) >= 0.12);
+  } catch (_) {
+    return [];
+  }
+}
+
+function estimateSpokenWeight(line) {
+  const s = String(line || '').trim();
+  if (!s) return 2;
+  // 中文/日文/韩文：按汉字数估算音节
+  const cjkMatches = s.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
+  // 俄语/乌克兰语/拉丁语：按元音音节簇估算发声时长，比纯字符数贴合真实语速
+  const vowelClusters = s.match(/[аеёиоуыэюяіїєАЕЁИОУЫЭЮЯІЇЄaeiouyAEIOUYăâêôơưĂÂÊÔƠƯ]+/g);
+  const digits = s.match(/\d/g);
+  let syllables = (cjkMatches ? cjkMatches.length * 1.15 : 0) + (vowelClusters ? vowelClusters.length : 0) + (digits ? digits.length * 1.2 : 0);
+  if (syllables < 1) syllables = Math.max(1, s.replace(/\s+/g, '').length * 0.45);
+  const commaPauses = (s.match(/[，,、;；:：—–-]/g) || []).length * 0.65;
+  const endPause = /[。！？.!?…]$/.test(s) ? 1.45 : (/[，,、;；]$/.test(s) ? 0.75 : 0);
+  return Math.max(1.8, syllables + commaPauses + endPause);
 }
 
 function splitPlainTextIntoLines(rawText, options = {}) {
@@ -409,7 +941,6 @@ function splitPlainTextIntoLines(rawText, options = {}) {
       out.push(s);
       return;
     }
-    // Try splitting by comma/semicolon first
     const subParts = s.split(/(?<=[，,、;；:：])\s*/).filter(Boolean);
     let buf = '';
     for (const part of subParts) {
@@ -419,7 +950,6 @@ function splitPlainTextIntoLines(rawText, options = {}) {
       } else {
         buf = buf ? (isCjk ? buf + part : `${buf} ${part}`) : part;
       }
-      // Hard-wrap very long clause
       while (buf.length > maxChars) {
         if (isCjk) {
           out.push(buf.slice(0, maxChars).trim());
@@ -451,24 +981,144 @@ function splitPlainTextIntoLines(rawText, options = {}) {
   return out;
 }
 
+// 动态规划把字幕句界吸附到真实人声停顿间隙（避免句子横跨静音段漂移）
+function alignLinesToSpeechRegionsDP(lines, weights, speechRegions, totalDur) {
+  const L = lines.length;
+  const R = speechRegions.length;
+  if (L === 0 || R === 0) return null;
+
+  const totalW = weights.reduce((a, b) => a + b, 0) || 1;
+  const totalS = speechRegions.reduce((a, r) => a + (r.end - r.start), 0) || 1;
+
+  // 若句子数 >= 发声段数且有多个清晰发声段，用 DP 把每个发声段边界精准吸附到最匹配的句尾
+  if (R >= 2 && L >= R && L <= 120 && R <= 80) {
+    const prefW = [0];
+    for (let i = 0; i < L; i++) prefW.push(prefW[i] + weights[i]);
+    const prefS = [0];
+    for (let j = 0; j < R; j++) prefS.push(prefS[j] + (speechRegions[j].end - speechRegions[j].start));
+
+    const INF = 1e15;
+    const dp = Array.from({ length: R + 1 }, () => new Float64Array(L + 1).fill(INF));
+    const prev = Array.from({ length: R + 1 }, () => new Int32Array(L + 1).fill(-1));
+    dp[0][0] = 0;
+
+    for (let j = 1; j <= R; j++) {
+      const targetFrac = prefS[j] / totalS;
+      const segDur = speechRegions[j - 1].end - speechRegions[j - 1].start;
+      const regFrac = segDur / totalS;
+      for (let i = j; i <= L - (R - j); i++) {
+        // 句尾有标点符号的句子在停顿处断开获得额外奖励（惩罚减半）
+        const endsWithPunct = /[。！？.!?，,、;；…]$/.test(lines[i - 1]);
+        const punctBonus = endsWithPunct ? 0.0 : 0.015;
+        for (let p = j - 1; p < i; p++) {
+          if (dp[j - 1][p] >= INF / 2) continue;
+          const chunkFrac = (prefW[i] - prefW[p]) / totalW;
+          const localErr = Math.abs(chunkFrac - regFrac);
+          const cumErr = Math.abs((prefW[i] / totalW) - targetFrac) * 0.45;
+          const cost = dp[j - 1][p] + localErr + cumErr + punctBonus;
+          if (cost < dp[j][i]) {
+            dp[j][i] = cost;
+            prev[j][i] = p;
+          }
+        }
+      }
+    }
+
+    if (dp[R][L] < INF / 2) {
+      const cuts = new Array(R + 1);
+      cuts[R] = L;
+      for (let j = R; j >= 1; j--) {
+        cuts[j - 1] = prev[j][cuts[j]];
+      }
+      const segments = [];
+      for (let j = 0; j < R; j++) {
+        const i0 = cuts[j];
+        const i1 = cuts[j + 1];
+        const reg = speechRegions[j];
+        const regDur = Math.max(0.2, reg.end - reg.start);
+        const subW = weights.slice(i0, i1).reduce((a, b) => a + b, 0) || 1;
+        let cur = reg.start;
+        for (let i = i0; i < i1; i++) {
+          const share = (weights[i] / subW) * regDur;
+          const start = Number(cur.toFixed(3));
+          const end = i === i1 - 1
+            ? Number(Math.max(start + 0.18, reg.end).toFixed(3))
+            : Number(Math.max(start + 0.18, Math.min(reg.end, cur + share)).toFixed(3));
+          segments.push({ start, end, text: lines[i] });
+          cur = end;
+        }
+      }
+      return segments;
+    }
+  }
+
+  // 回退：连续发声区间映射（自动掐掉静音段）
+  const mapPos = (sPos) => {
+    let acc = 0;
+    for (let i = 0; i < speechRegions.length; i++) {
+      const r = speechRegions[i];
+      const len = r.end - r.start;
+      if (sPos <= acc + len || i === speechRegions.length - 1) {
+        return Math.min(r.end, r.start + Math.max(0, sPos - acc));
+      }
+      acc += len;
+    }
+    return speechRegions[speechRegions.length - 1].end;
+  };
+  const segments = [];
+  let wAcc = 0;
+  let prevEnd = 0;
+  for (let i = 0; i < L; i++) {
+    const s0 = (wAcc / totalW) * totalS;
+    wAcc += weights[i];
+    const s1 = (wAcc / totalW) * totalS;
+    let start = Number(mapPos(s0).toFixed(3));
+    if (i > 0 && start < prevEnd) start = prevEnd;
+    let end = Number(mapPos(s1).toFixed(3));
+    if (end <= start + 0.18) end = Number(Math.min(totalDur, start + 0.25).toFixed(3));
+    if (end <= start) end = Number((start + 0.15).toFixed(3));
+    segments.push({ start, end, text: lines[i] });
+    prevEnd = end;
+  }
+  return segments;
+}
+
 function generateSegmentsFromPlainText(scriptText, mediaPath = '', options = {}) {
   const lines = splitPlainTextIntoLines(scriptText, options);
-  if (lines.length === 0) return { segments: [], duration: 0, srt: '' };
+  if (lines.length === 0) return { segments: [], duration: 0, srt: '', alignedBySilence: false };
 
   const probedDur = mediaPath ? probeMediaDurationSec(mediaPath) : 0;
+  const explicitTargetDur = Number(options.targetDuration) > 0 ? Number(options.targetDuration) : 0;
   const secPerLine = Number(options.secPerLine) > 0 ? Number(options.secPerLine) : 2.6;
-  const totalDur = probedDur > 0.5 ? probedDur : Math.max(3, lines.length * secPerLine);
+  const totalDur = explicitTargetDur > 0.5
+    ? explicitTargetDur
+    : (probedDur > 0.5 ? probedDur : Math.max(3, lines.length * secPerLine));
 
-  const leadIn = Math.min(0.2, totalDur * 0.02);
-  const usableDur = Math.max(1, totalDur - leadIn - 0.15);
-
-  const weights = lines.map((line) => {
-    const cleanLen = line.replace(/\s+/g, '').length;
-    const endPause = /[。！？.!?]$/.test(line) ? 2.5 : (/[，,、;；]$/.test(line) ? 1.2 : 0);
-    return Math.max(3, cleanLen + endPause);
-  });
+  const weights = lines.map((line) => estimateSpokenWeight(line));
   const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
 
+  let speechRegions = [];
+  if (mediaPath && probedDur > 0.6 && probeHasAudioStream(mediaPath)) {
+    speechRegions = detectSpeechRegions(mediaPath, totalDur);
+  }
+
+  if (speechRegions.length > 0) {
+    const totalSpeechDur = speechRegions.reduce((acc, r) => acc + (r.end - r.start), 0);
+    if (totalSpeechDur >= 0.6) {
+      const aligned = alignLinesToSpeechRegionsDP(lines, weights, speechRegions, totalDur);
+      if (aligned && aligned.length > 0) {
+        return {
+          segments: aligned,
+          duration: Number(totalDur.toFixed(2)),
+          srt: segmentsToSrt(aligned),
+          alignedBySilence: true
+        };
+      }
+    }
+  }
+
+  const leadIn = Math.min(0.18, totalDur * 0.02);
+  const usableDur = Math.max(1, totalDur - leadIn - 0.12);
   const segments = [];
   let cursor = leadIn;
   for (let i = 0; i < lines.length; i++) {
@@ -484,8 +1134,434 @@ function generateSegmentsFromPlainText(scriptText, mediaPath = '', options = {})
   return {
     segments,
     duration: Number(totalDur.toFixed(2)),
-    srt: segmentsToSrt(segments)
+    srt: segmentsToSrt(segments),
+    alignedBySilence: false
   };
+}
+
+// ===== 🎙️ Whisper 毫秒级强制对齐引擎（支持云端 Groq/OpenAI Whisper 或本机 Whisper，保留用户原文拼写） =====
+function normAlignToken(str) {
+  return String(str || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function tokenSimilarity(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1.0;
+  if (a.includes(b) || b.includes(a)) return 0.78;
+  const maxL = Math.max(a.length, b.length);
+  if (maxL <= 1) return 0;
+  // Simple bigram Dice similarity
+  const bg = (s) => {
+    const m = new Map();
+    for (let i = 0; i < s.length - 1; i++) {
+      const k = s.slice(i, i + 2);
+      m.set(k, (m.get(k) || 0) + 1);
+    }
+    return m;
+  };
+  const m1 = bg(a);
+  const m2 = bg(b);
+  let inter = 0;
+  for (const [k, v] of m1.entries()) {
+    if (m2.has(k)) inter += Math.min(v, m2.get(k));
+  }
+  const denom = Math.max(1, (a.length - 1) + (b.length - 1));
+  return (2 * inter) / denom;
+}
+
+function forceAlignLinesToAsrWords(lines, asrWords, totalDur) {
+  if (!Array.isArray(lines) || lines.length === 0 || !Array.isArray(asrWords) || asrWords.length === 0) {
+    return null;
+  }
+  const scriptTokens = [];
+  lines.forEach((line, lineIdx) => {
+    const toks = String(line).split(/\s+/).filter(Boolean);
+    toks.forEach((t) => {
+      scriptTokens.push({ raw: t, norm: normAlignToken(t), lineIdx });
+    });
+  });
+  const N = scriptTokens.length;
+  const M = asrWords.length;
+  if (N === 0 || M === 0) return null;
+
+  const cleanAsr = asrWords.map((w) => ({
+    norm: normAlignToken(w.word || w.text || ''),
+    start: Math.max(0, Number(w.start) || 0),
+    end: Math.max(Number(w.start) || 0, Number(w.end) || (Number(w.start) || 0) + 0.12)
+  }));
+
+  // Needleman-Wunsch sequence alignment between user script tokens and Whisper words
+  const dp = Array.from({ length: N + 1 }, () => new Float32Array(M + 1));
+  const trace = Array.from({ length: N + 1 }, () => new Uint8Array(M + 1)); // 1=diag, 2=up(skip script), 3=left(skip asr)
+  const GAP = -0.35;
+  for (let i = 1; i <= N; i++) { dp[i][0] = i * GAP; trace[i][0] = 2; }
+  for (let j = 1; j <= M; j++) { dp[0][j] = j * GAP; trace[0][j] = 3; }
+
+  for (let i = 1; i <= N; i++) {
+    const sn = scriptTokens[i - 1].norm;
+    for (let j = 1; j <= M; j++) {
+      const sim = tokenSimilarity(sn, cleanAsr[j - 1].norm);
+      const matchScore = sim >= 0.45 ? (1.2 * sim) : -0.5;
+      const d = dp[i - 1][j - 1] + matchScore;
+      const u = dp[i - 1][j] + GAP;
+      const l = dp[i][j - 1] + GAP;
+      if (d >= u && d >= l) { dp[i][j] = d; trace[i][j] = 1; }
+      else if (u >= l) { dp[i][j] = u; trace[i][j] = 2; }
+      else { dp[i][j] = l; trace[i][j] = 3; }
+    }
+  }
+
+  const matched = new Array(N).fill(null);
+  let i = N, j = M;
+  while (i > 0 || j > 0) {
+    const tr = trace[i][j];
+    if (tr === 1 && i > 0 && j > 0) {
+      if (tokenSimilarity(scriptTokens[i - 1].norm, cleanAsr[j - 1].norm) >= 0.42) {
+        matched[i - 1] = cleanAsr[j - 1];
+      }
+      i--; j--;
+    } else if (tr === 2 && i > 0) {
+      i--;
+    } else if (j > 0) {
+      j--;
+    } else {
+      break;
+    }
+  }
+
+  // Interpolate unmatched script tokens linearly between nearest anchor words
+  const timedTokens = matched.map((m, idx) => m ? { word: scriptTokens[idx].raw, start: m.start, end: m.end, lineIdx: scriptTokens[idx].lineIdx } : null);
+  const firstAnchor = timedTokens.findIndex(Boolean);
+  if (firstAnchor < 0) return null;
+
+  let k = 0;
+  while (k < N) {
+    if (timedTokens[k]) { k++; continue; }
+    const startGap = k;
+    while (k < N && !timedTokens[k]) k++;
+    const endGap = k - 1;
+    const count = endGap - startGap + 1;
+    const prevT = startGap > 0 ? timedTokens[startGap - 1].end : Math.max(0, cleanAsr[0].start);
+    const nextT = k < N ? timedTokens[k].start : Math.max(prevT + 0.3 * count, cleanAsr[M - 1].end || totalDur);
+    const span = Math.max(0.12 * count, nextT - prevT);
+    const step = span / count;
+    for (let g = 0; g < count; g++) {
+      const idx = startGap + g;
+      timedTokens[idx] = {
+        word: scriptTokens[idx].raw,
+        start: Number((prevT + g * step).toFixed(3)),
+        end: Number((prevT + (g + 1) * step).toFixed(3)),
+        lineIdx: scriptTokens[idx].lineIdx
+      };
+    }
+  }
+
+  // Group back into user's exact lines with real word-level timestamps!
+  const segments = [];
+  let prevEnd = 0;
+  for (let li = 0; li < lines.length; li++) {
+    const lWords = timedTokens.filter((w) => w && w.lineIdx === li);
+    if (lWords.length === 0) continue;
+    let start = Math.max(prevEnd, lWords[0].start);
+    let end = Math.max(start + 0.18, lWords[lWords.length - 1].end);
+    const normWords = lWords.map((w) => ({
+      word: w.word,
+      start: Number(Math.max(start, w.start).toFixed(3)),
+      end: Number(Math.min(end, Math.max(w.start + 0.05, w.end)).toFixed(3))
+    }));
+    segments.push({
+      start: Number(start.toFixed(3)),
+      end: Number(end.toFixed(3)),
+      text: lines[li],
+      words: normWords
+    });
+    prevEnd = end;
+  }
+  return segments.length > 0 ? segments : null;
+}
+
+async function transcribeAudioViaWhisperApi(audioPath, whisperCfg = {}, scriptHint = '') {
+  const mode = String(whisperCfg.mode || 'offline');
+  const apiKey = String(whisperCfg.apiKey || '').trim();
+  if (!apiKey) return null;
+
+  let endpoint = String(whisperCfg.baseUrl || '').trim();
+  let model = String(whisperCfg.model || '').trim();
+  if (mode === 'groq') {
+    endpoint = endpoint || 'https://api.groq.com/openai/v1/audio/transcriptions';
+    model = model || 'whisper-large-v3-turbo';
+  } else if (mode === 'openai') {
+    endpoint = endpoint || 'https://api.openai.com/v1/audio/transcriptions';
+    model = model || 'whisper-1';
+  } else {
+    endpoint = endpoint || 'https://api.openai.com/v1/audio/transcriptions';
+    model = model || 'whisper-1';
+  }
+  if (!endpoint.endsWith('/audio/transcriptions')) {
+    endpoint = endpoint.replace(/\/+$/, '') + '/audio/transcriptions';
+  }
+
+  // Convert video or large audio to lightweight 16kHz mono mp3 before upload
+  const ffmpegBin = resolveBinaryPath('ffmpeg');
+  const tmpMp3 = path.join(require('os').tmpdir(), `velox_asr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp3`);
+  try {
+    const conv = spawnSync(
+      ffmpegBin,
+      ['-y', '-hide_banner', '-loglevel', 'error', '-i', audioPath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '48k', tmpMp3],
+      { timeout: 30000, windowsHide: true }
+    );
+    const uploadPath = (conv.status === 0 && fs.existsSync(tmpMp3) && fs.statSync(tmpMp3).size > 200) ? tmpMp3 : audioPath;
+    const fileBuf = fs.readFileSync(uploadPath);
+    const boundary = `veloxWhisper${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
+
+    const parts = [];
+    const addField = (name, val) => {
+      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${val}\r\n`, 'utf8'));
+    };
+    addField('model', model);
+    addField('response_format', 'verbose_json');
+    addField('timestamp_granularities[]', 'word');
+    addField('timestamp_granularities[]', 'segment');
+    if (scriptHint) {
+      addField('prompt', String(scriptHint).slice(0, 220));
+    }
+    const fname = path.basename(uploadPath);
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fname}"\r\nContent-Type: audio/mpeg\r\n\r\n`, 'utf8'));
+    parts.push(fileBuf);
+    parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+    const bodyBuf = Buffer.concat(parts);
+
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': `multipart/form-data; boundary=${boundary}`
+      },
+      body: bodyBuf
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json().catch(() => null);
+    if (!json) return null;
+
+    const words = [];
+    if (Array.isArray(json.words) && json.words.length > 0) {
+      words.push(...json.words);
+    } else if (Array.isArray(json.segments)) {
+      for (const seg of json.segments) {
+        if (Array.isArray(seg.words) && seg.words.length > 0) words.push(...seg.words);
+        else if (seg.text) {
+          const toks = String(seg.text).trim().split(/\s+/).filter(Boolean);
+          const s0 = Number(seg.start) || 0;
+          const e0 = Math.max(s0 + 0.1, Number(seg.end) || s0 + 1);
+          const step = (e0 - s0) / Math.max(1, toks.length);
+          toks.forEach((tk, idx) => words.push({ word: tk, start: s0 + idx * step, end: s0 + (idx + 1) * step }));
+        }
+      }
+    }
+    return { words, segments: Array.isArray(json.segments) ? json.segments : [] };
+  } catch (_) {
+    return null;
+  } finally {
+    try { if (fs.existsSync(tmpMp3)) fs.unlinkSync(tmpMp3); } catch (_) {}
+  }
+}
+
+function findExecutableCrossPlatform(names = []) {
+  const isWin = process.platform === 'win32';
+  const locator = isWin ? 'where' : 'which';
+  for (const c of names) {
+    if (!c) continue;
+    if (c.includes('/') || c.includes('\\')) {
+      if (fs.existsSync(c)) return c;
+    } else {
+      try {
+        const probe = spawnSync(locator, [c], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+        if (probe.status === 0 && probe.stdout && probe.stdout.trim()) {
+          const hit = probe.stdout.trim().split(/\r?\n/)[0].trim();
+          if (hit) return hit;
+        }
+      } catch (_) {}
+    }
+  }
+  return '';
+}
+
+function detectLocalWhisperEnvironment() {
+  const isWin = process.platform === 'win32';
+  const isMac = process.platform === 'darwin';
+  const platformLabel = isWin ? 'Windows' : (isMac ? 'macOS' : 'Linux');
+
+  const binCandidates = isWin
+    ? [
+        'faster-whisper-xxl.exe',
+        'faster-whisper.exe',
+        'whisper-cli.exe',
+        'whisper.exe',
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'Scripts', 'whisper.exe'),
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python311', 'Scripts', 'whisper.exe'),
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python310', 'Scripts', 'whisper.exe')
+      ]
+    : [
+        '/opt/homebrew/bin/mlx_whisper',
+        '/opt/homebrew/bin/whisper-cli',
+        '/opt/homebrew/bin/whisper',
+        '/usr/local/bin/whisper-cli',
+        '/usr/local/bin/whisper',
+        'mlx_whisper',
+        'faster-whisper',
+        'whisper-cli',
+        'whisper'
+      ];
+
+  const foundBin = findExecutableCrossPlatform(binCandidates);
+  if (foundBin) {
+    const low = path.basename(foundBin).toLowerCase();
+    const kind = low.includes('mlx') ? 'mlx_whisper' : (low.includes('faster') ? 'faster_whisper_cli' : (low.includes('whisper-cli') ? 'whisper_cpp' : 'openai_whisper_cli'));
+    return { available: true, platform: platformLabel, kind, bin: foundBin, pythonBin: '' };
+  }
+
+  // Fallback: check Python faster_whisper or openai-whisper module (works cleanly on both Windows & Mac)
+  const pyBin = findExecutableCrossPlatform(isWin ? ['python.exe', 'py.exe', 'python'] : ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', 'python3', 'python']);
+  if (pyBin) {
+    for (const [mod, kind] of [['faster_whisper', 'python_faster_whisper'], ['whisper', 'python_openai_whisper']]) {
+      try {
+        const chk = spawnSync(pyBin, ['-c', `import ${mod}; print("OK")`], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+        if (chk.status === 0 && String(chk.stdout || '').includes('OK')) {
+          return { available: true, platform: platformLabel, kind, bin: '', pythonBin: pyBin };
+        }
+      } catch (_) {}
+    }
+  }
+
+  return {
+    available: false,
+    platform: platformLabel,
+    kind: 'none',
+    bin: '',
+    pythonBin: pyBin || '',
+    installHint: isWin
+      ? 'Windows 推荐运行：pip install faster-whisper（或直接使用 Groq 云端免安装）'
+      : 'Mac 推荐运行：pip3 install mlx-whisper 或 pip3 install faster-whisper（或直接用 Groq 云端）'
+  };
+}
+
+function transcribeAudioViaLocalWhisper(audioPath) {
+  const envInfo = detectLocalWhisperEnvironment();
+  if (!envInfo.available) return null;
+
+  const outDir = path.join(require('os').tmpdir(), `velox_lw_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`);
+  fs.mkdirSync(outDir, { recursive: true });
+  try {
+    // 1) Python faster_whisper (Windows & Mac 通用推荐，CPU/GPU 自动加速)
+    if (envInfo.kind === 'python_faster_whisper' && envInfo.pythonBin) {
+      const outJson = path.join(outDir, 'fw_out.json');
+      const pyScript = [
+        'import json, sys',
+        'from faster_whisper import WhisperModel',
+        'audio_p, out_p = sys.argv[1], sys.argv[2]',
+        'model = WhisperModel("small", device="auto", compute_type="int8")',
+        'segs_iter, _ = model.transcribe(audio_p, word_timestamps=True)',
+        'segs = []',
+        'for s in segs_iter:',
+        '  ws = [{"word": w.word, "start": float(w.start), "end": float(w.end)} for w in (s.words or [])]',
+        '  segs.append({"start": float(s.start), "end": float(s.end), "text": s.text, "words": ws})',
+        'open(out_p, "w", encoding="utf-8").write(json.dumps({"segments": segs}, ensure_ascii=False))'
+      ].join('\n');
+      const r = spawnSync(envInfo.pythonBin, ['-c', pyScript, audioPath, outJson], { encoding: 'utf8', timeout: 180000, windowsHide: true });
+      if (r.status === 0 && fs.existsSync(outJson)) {
+        const parsed = JSON.parse(fs.readFileSync(outJson, 'utf8'));
+        const words = [];
+        for (const seg of (parsed.segments || [])) {
+          for (const w of (seg.words || [])) words.push({ word: w.word || '', start: Number(w.start) || 0, end: Number(w.end) || 0 });
+        }
+        return { words, segments: parsed.segments || [] };
+      }
+      return null;
+    }
+
+    // 2) Python openai-whisper module (Windows & Mac 通用)
+    if (envInfo.kind === 'python_openai_whisper' && envInfo.pythonBin) {
+      const r = spawnSync(
+        envInfo.pythonBin,
+        ['-m', 'whisper', audioPath, '--output_format', 'json', '--word_timestamps', 'True', '--output_dir', outDir, '--model', 'small'],
+        { encoding: 'utf8', timeout: 180000, windowsHide: true }
+      );
+      if (r.status !== 0) return null;
+    } else if (envInfo.bin) {
+      // 3) Native CLI binaries (mlx_whisper / openai whisper / faster-whisper)
+      const args = envInfo.kind === 'mlx_whisper'
+        ? [audioPath, '--output-format', 'json', '--word-timestamps', 'True', '--output-dir', outDir]
+        : [audioPath, '--output_format', 'json', '--word_timestamps', 'True', '--output_dir', outDir, '--model', 'small'];
+      const r = spawnSync(envInfo.bin, args, { encoding: 'utf8', timeout: 180000, windowsHide: true });
+      if (r.status !== 0) return null;
+    } else {
+      return null;
+    }
+
+    const jsonFile = fs.readdirSync(outDir).find((f) => f.endsWith('.json'));
+    if (!jsonFile) return null;
+    const parsed = JSON.parse(fs.readFileSync(path.join(outDir, jsonFile), 'utf8'));
+    const words = [];
+    for (const seg of (parsed.segments || [])) {
+      if (Array.isArray(seg.words)) {
+        for (const w of seg.words) words.push({ word: w.word || w.text || '', start: Number(w.start) || 0, end: Number(w.end) || 0 });
+      }
+    }
+    return { words, segments: parsed.segments || [] };
+  } catch (_) {
+    return null;
+  } finally {
+    try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+async function alignScriptWithWhisper(scriptText, mediaPath, options = {}) {
+  const whisperCfg = options.whisperCfg || {};
+  const mode = String(whisperCfg.mode || 'offline');
+  if (mode === 'offline' || !mediaPath || !fs.existsSync(mediaPath) || !probeHasAudioStream(mediaPath)) {
+    return null;
+  }
+  let asr = null;
+  if (mode === 'local_whisper') {
+    asr = transcribeAudioViaLocalWhisper(mediaPath);
+  } else if (mode === 'groq' || mode === 'openai' || mode === 'custom') {
+    asr = await transcribeAudioViaWhisperApi(mediaPath, whisperCfg, scriptText);
+  }
+  if (!asr || (!asr.words?.length && !asr.segments?.length)) return null;
+
+  const totalDur = probeMediaDurationSec(mediaPath) || 8;
+  const cleanScript = String(scriptText || '').trim();
+  if (cleanScript) {
+    const lines = splitPlainTextIntoLines(cleanScript, options);
+    const forced = forceAlignLinesToAsrWords(lines, asr.words, totalDur);
+    if (forced && forced.length > 0) {
+      return {
+        segments: forced,
+        duration: Number(totalDur.toFixed(2)),
+        srt: segmentsToSrt(forced),
+        alignedByWhisper: true
+      };
+    }
+  } else if (Array.isArray(asr.segments) && asr.segments.length > 0) {
+    // 留空文案时，若开启了 Whisper 自动听写，直接用识别出的精准分段字幕
+    const autoSegs = asr.segments
+      .map((s) => ({
+        start: Number(Math.max(0, Number(s.start) || 0).toFixed(3)),
+        end: Number(Math.max((Number(s.start) || 0) + 0.2, Number(s.end) || 0).toFixed(3)),
+        text: String(s.text || '').trim(),
+        words: Array.isArray(s.words) ? s.words.map((w) => ({ word: String(w.word || '').trim(), start: Number(w.start) || 0, end: Number(w.end) || 0 })) : undefined
+      }))
+      .filter((s) => s.text);
+    if (autoSegs.length > 0) {
+      return {
+        segments: autoSegs,
+        duration: Number(totalDur.toFixed(2)),
+        srt: segmentsToSrt(autoSegs),
+        alignedByWhisper: true
+      };
+    }
+  }
+  return null;
 }
 
 function formatSrtTime(sec) {
@@ -495,6 +1571,33 @@ function formatSrtTime(sec) {
   const s = Math.floor((msTotal % 60000) / 1000);
   const ms = msTotal % 1000;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+function parseSrtFileToSegments(srtPath) {
+  if (!srtPath || !fs.existsSync(srtPath)) return [];
+  try {
+    const raw = fs.readFileSync(srtPath, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if (!raw) return [];
+    const blocks = raw.split(/\n{2,}/);
+    const timeRe = /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/;
+    const toSec = (h, m, s, ms) => parseInt(h, 10) * 3600 + parseInt(m, 10) * 60 + parseInt(s, 10) + parseInt(String(ms).padEnd(3, '0'), 10) / 1000;
+    const out = [];
+    for (const blk of blocks) {
+      const lines = blk.split('\n').map((l) => l.trim()).filter(Boolean);
+      if (lines.length < 2) continue;
+      let tIdx = timeRe.test(lines[0]) ? 0 : (timeRe.test(lines[1]) ? 1 : -1);
+      if (tIdx < 0) continue;
+      const m = lines[tIdx].match(timeRe);
+      if (!m) continue;
+      const start = toSec(m[1], m[2], m[3], m[4]);
+      const end = toSec(m[5], m[6], m[7], m[8]);
+      const text = lines.slice(tIdx + 1).join('\n').trim();
+      if (text && end > start) out.push({ start, end, text });
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
 }
 
 function segmentsToSrt(segments = []) {
@@ -618,6 +1721,68 @@ function scanDateFolders(rootDir) {
   return { ok: true, rootDir, folders };
 }
 
+async function ensureCloudEngineScripts(baseUrl, cacheDir) {
+  const base = normalizeBaseUrl(baseUrl);
+  const hostTag = getHostTag(base);
+  const engDir = path.join(cacheDir, 'engines');
+  fs.mkdirSync(engDir, { recursive: true });
+
+  const isValidJsScript = (txt) => {
+    const trimmed = String(txt || '').trim();
+    if (trimmed.length < 200) return false;
+    // 防止 Cloudflare SPA 返回 200 HTML 页面污染脚本缓存
+    if (trimmed.startsWith('<') || /^<!doctype\s+html/i.test(trimmed) || /^<html/i.test(trimmed)) return false;
+    return true;
+  };
+
+  const fetchCachedScript = async (relPath, localName) => {
+    const dest = path.join(engDir, `${hostTag}__${localName}`);
+    if (fs.existsSync(dest)) {
+      try {
+        const existing = fs.readFileSync(dest, 'utf8');
+        if (isValidJsScript(existing)) {
+          return { path: dest, size: existing.length };
+        }
+        try { fs.unlinkSync(dest); } catch (_) {}
+      } catch (_) {}
+    }
+    const candidates = [
+      `${base}${relPath}`,
+      `${DEFAULT_CLOUD_BASE}${relPath}`,
+      `https://mmreels-studio.mmreels-studio.workers.dev${relPath}`
+    ];
+    for (const u of candidates) {
+      try {
+        const buf = await httpGetBuffer(u, 35000);
+        const text = buf.toString('utf8');
+        if (isValidJsScript(text)) {
+          const tmp = `${dest}.tmp_${Date.now()}`;
+          fs.writeFileSync(tmp, text, 'utf8');
+          fs.renameSync(tmp, dest);
+          return { path: dest, size: text.length };
+        }
+      } catch (_) {}
+    }
+    return { path: '', size: 0 };
+  };
+
+  const [adventInfo, vkInfo, aeInfo] = await Promise.all([
+    fetchCachedScript('/advent/player.js', 'advent_player.js'),
+    fetchCachedScript('/vk-kernel/vk-kernel.bundle.min.js', 'vk_kernel.bundle.min.js'),
+    fetchCachedScript('/vk-kernel/reels-ae-typography.js', 'reels_ae_typography.js')
+  ]);
+
+  return {
+    baseUrl: base,
+    adventPlayerPath: adventInfo.path,
+    adventPlayerSize: adventInfo.size,
+    vkKernelPath: vkInfo.path,
+    vkKernelSize: vkInfo.size,
+    reelsAePath: aeInfo.path,
+    reelsAeSize: aeInfo.size
+  };
+}
+
 module.exports = {
   DEFAULT_CLOUD_BASE,
   CLOUD_MIRRORS,
@@ -626,13 +1791,22 @@ module.exports = {
   classifyCloudItem,
   fetchCloudCatalog,
   resolveCloudItem,
+  ensureCloudEngineScripts,
   resolveCloudPlan,
   convertCloudStyleToSubtitleConfig,
+  resolveCyrillicFriendlyFont,
+  ttfSupportsCodepoints,
+  readTtfInternalFamilyName,
   buildCloudOverlaySpec,
+  resolveBinaryPath,
   probeMediaDurationSec,
+  probeHasAudioStream,
   splitPlainTextIntoLines,
   generateSegmentsFromPlainText,
+  detectLocalWhisperEnvironment,
+  alignScriptWithWhisper,
   segmentsToSrt,
+  parseSrtFileToSegments,
   scanMediaItemsInDir,
   scanDateFolders
 };

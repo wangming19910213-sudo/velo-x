@@ -16,14 +16,16 @@ function autoDetectConfig() {
 
   if (!token) {
     const candidates = [];
-    if (process.platform === 'darwin') {
-      const base = path.join(os.homedir(), 'Library', 'Application Support', 'Velo X');
-      candidates.push(path.join(base, 'local-control.json'), path.join(base, 'workspace-state.json'));
-    } else if (process.platform === 'win32') {
-      const base = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Velo X');
-      candidates.push(path.join(base, 'local-control.json'), path.join(base, 'workspace-state.json'));
-    } else {
-      const base = path.join(os.homedir(), '.config', 'Velo X');
+    const appDirNames = ['velo-x', 'Velo X'];
+    for (const dirName of appDirNames) {
+      let base = '';
+      if (process.platform === 'darwin') {
+        base = path.join(os.homedir(), 'Library', 'Application Support', dirName);
+      } else if (process.platform === 'win32') {
+        base = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), dirName);
+      } else {
+        base = path.join(os.homedir(), '.config', dirName);
+      }
       candidates.push(path.join(base, 'local-control.json'), path.join(base, 'workspace-state.json'));
     }
     for (const file of candidates) {
@@ -98,6 +100,11 @@ function callVeloApi(method, apiPath, bodyObj = null) {
 }
 
 const TOOLS = [
+  {
+    name: 'velox_get_permissions',
+    description: '查询用户在 Velo X 中为 Antigravity 开放的各项精细化权限开关状态（调用写操作前可先查询确认已授权范围）。',
+    inputSchema: { type: 'object', properties: {} }
+  },
   {
     name: 'velox_get_status',
     description: '获取 Velo X 实时内存态：全部组员最新消息、唤醒状态、未读红框、休息状态、组长动态、生图等待区/失败数与 ChatGPT 号池可用数。',
@@ -237,6 +244,8 @@ const TOOLS = [
 
 async function executeTool(name, args = {}) {
   switch (name) {
+    case 'velox_get_permissions':
+      return await callVeloApi('GET', '/api/permissions');
     case 'velox_get_status':
       return await callVeloApi('GET', '/api/status');
     case 'velox_get_account_history': {
@@ -306,7 +315,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'velox-mcp', version: '0.16.43' }
+          serverInfo: { name: 'velox-mcp', version: '0.16.48' }
         }
       });
     }
