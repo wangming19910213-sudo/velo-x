@@ -5673,6 +5673,7 @@ function ensureChatGptWebviewByKey(runnerKey, partition) {
   wv.setAttribute('src', 'https://chatgpt.com/');
   wv.setAttribute('partition', partition);
   wv.setAttribute('allowpopups', 'true');
+  wv.setAttribute('webpreferences', 'backgroundThrottling=no');
 
   const entry = { el: wv, ready: false, id: runnerKey, partition };
   chatgptWebviewMap.set(runnerKey, entry);
@@ -6261,7 +6262,18 @@ async function sendChatGptPromptInPage(promptText, refImages = []) {
       return { ok: false, isAuthError: true, reason: '未找到 ChatGPT 输入框（请检查登录状态）' };
     }
 
-    const beforeAssistantCount = document.querySelectorAll('[data-message-author-role="assistant"]').length;
+    // 统计发送前所有会话轮次（兼容 article / conversation-turn / data-turn）
+    const getNonUserTurnCount = () => {
+      const arts = Array.from(document.querySelectorAll('article, [data-testid^="conversation-turn-"]'));
+      const uniq = Array.from(new Set(arts));
+      return uniq.filter((el) => {
+        if (el.getAttribute('data-turn') === 'user') return false;
+        if (el.querySelector('[data-message-author-role="user"]')) return false;
+        return true;
+      }).length;
+    };
+    const beforeAssistantCount = getNonUserTurnCount();
+
     const beforeSrcSet = new Set();
     const markAndRecordExistingImgs = () => {
       document.querySelectorAll('img').forEach((img) => {
@@ -6325,7 +6337,6 @@ async function sendChatGptPromptInPage(promptText, refImages = []) {
           } catch (_) {}
         }
 
-        // 等待参考图上传完成（确保缩略图就绪、发送按钮解除上传禁用态）
         for (let w = 0; w < 18; w += 1) {
           const uploadingSpinner = document.querySelector('[role="progressbar"], .animate-spin');
           const sendBtnCheck = document.querySelector('button[data-testid="send-button"]');
@@ -6333,7 +6344,6 @@ async function sendChatGptPromptInPage(promptText, refImages = []) {
           await new Promise((r) => setTimeout(r, 600));
         }
 
-        // 关键修复：上传完成后立刻把输入框里生成的垫图缩略图/预览 URL 加入排除集合并打标！
         markAndRecordExistingImgs();
       }
     }
@@ -6367,10 +6377,9 @@ async function sendChatGptPromptInPage(promptText, refImages = []) {
       inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
     }
 
-    // 关键修复：点击发送后等待 1.4 秒，将刚出现在「用户消息气泡」里的垫图也记入排除列表，绝不误抓！
     if (hasRefs) {
       await new Promise((r) => setTimeout(r, 1400));
-      document.querySelectorAll('[data-message-author-role="user"] img, form img').forEach((img) => {
+      document.querySelectorAll('[data-message-author-role="user"] img, [data-turn="user"] img, form img').forEach((img) => {
         const s = img.currentSrc || img.src || '';
         if (s) beforeSrcSet.add(s);
         try { img.dataset.veloxPreSend = '1'; } catch (_) {}
@@ -6383,8 +6392,8 @@ async function sendChatGptPromptInPage(promptText, refImages = []) {
   }
 }
 
-// Step 2：严格只在 ChatGPT 助手新回复区巡检新生成的大图（彻底屏蔽用户上传的垫图与半成品模糊预览）
-async function inspectChatGptLatestImageInPage(beforeSrcsList, beforeAssistantCount = 0) {
+// Step 2：兼容 ChatGPT 2025/2026 新版图像卡片 DOM，严格排除用户垫图，并同步提取带 Cookie 的高清 dataUrl 防止主进程 403！
+async function inspectChatGptLatestImageInPage(beforeSrcsList, beforeAssistantCount = 0, allowWhileGenerating = false) {
   try {
     const beforeSet = new Set(Array.isArray(beforeSrcsList) ? beforeSrcsList : []);
     const curText = ((document.body && document.body.innerText) || '').toLowerCase();
@@ -6401,93 +6410,153 @@ async function inspectChatGptLatestImageInPage(beforeSrcsList, beforeAssistantCo
       return { status: 'error', isQuotaError: true, reason: 'ChatGPT 账号额度已用完或触发限流' };
     }
 
-    // 同时收集当前所有用户气泡里的垫图 URL，防止 ChatGPT 后期把 blob 换成 estuary 链接后逃过 beforeSet
+    // 1) 收集所有用户气泡 / 输入框 / 附件区内的垫图 URL（彻底防误抓垫图）
     const userTurnImgs = new Set();
-    document.querySelectorAll('[data-message-author-role="user"] img, form img, [data-testid*="attachment"] img').forEach((uImg) => {
+    document.querySelectorAll('[data-message-author-role="user"] img, [data-turn="user"] img, form img, [data-testid*="attachment"] img, [data-testid*="composer"] img').forEach((uImg) => {
       const us = uImg.currentSrc || uImg.src || '';
       if (us) userTurnImgs.add(us);
     });
 
-    // 严格仅扫描助手消息节点，绝不用裸 article（裸 article 会把用户发的垫图算进来！）
-    let assistantTurns = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
-    if (assistantTurns.length === 0) {
-      assistantTurns = Array.from(document.querySelectorAll('article')).filter(
-        (art) => !art.querySelector('[data-message-author-role="user"]')
-      );
-    }
+    const isInsideUserOrComposer = (el) => Boolean(
+      el.closest('[data-message-author-role="user"], [data-turn="user"], form, [data-testid*="attachment"], [data-testid*="composer"], header, nav, aside')
+    );
 
-    const minTurns = Number(beforeAssistantCount) || 0;
-    if (minTurns > 0 && assistantTurns.length <= minTurns) {
-      return { status: 'pending' };
-    }
-    const targetTurns = minTurns > 0 ? assistantTurns.slice(minTurns) : assistantTurns;
+    // 2) 扫描所有非用户会话轮次与新版图像生成卡片（不再局限于 [data-message-author-role="assistant"] 子树）
+    const allTurnEls = Array.from(new Set(Array.from(document.querySelectorAll(
+      'article, [data-testid^="conversation-turn-"], [data-turn="assistant"], [data-message-author-role="assistant"]'
+    )))).filter((el) => {
+      if (el.getAttribute('data-turn') === 'user') return false;
+      if (el.getAttribute('data-message-author-role') === 'user') return false;
+      if (el.querySelector && el.querySelector('[data-message-author-role="user"]')) return false;
+      return true;
+    });
 
-    // 如果仍在流式生成/绘图（存在停止按钮或「正在创建图像」提示），继续等待至最终高清成图
+    const imgSet = new Set();
+    allTurnEls.forEach((turn) => {
+      turn.querySelectorAll('img').forEach((im) => imgSet.add(im));
+    });
+    document.querySelectorAll('main img, [class*="imagegen"] img, img[alt*="Generated" i], img[alt*="生成"]').forEach((im) => {
+      if (!isInsideUserOrComposer(im)) imgSet.add(im);
+    });
+    const scopeImgs = Array.from(imgSet);
+
     const isStillGenerating = Boolean(
       document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop generating"], button[aria-label*="停止生成"]')
     );
 
-    const scopeImgs = targetTurns.flatMap((turn) => Array.from(turn.querySelectorAll('img')));
-    const candidates = scopeImgs.filter((img) => {
+    const getBlurPx = (st) => {
+      const f = String(st?.filter || '');
+      const m = f.match(/blur\(\s*([0-9.]+)px/i);
+      return m ? parseFloat(m[1]) : 0;
+    };
+
+    const scoredCandidates = [];
+    for (let i = 0; i < scopeImgs.length; i += 1) {
+      const img = scopeImgs[i];
       const src = img.currentSrc || img.src || '';
-      if (!src || beforeSet.has(src) || userTurnImgs.has(src)) return false;
-      if (img.dataset && img.dataset.veloxPreSend === '1') return false;
-      if (img.closest('[data-message-author-role="user"], form, [data-testid*="attachment"], [data-testid*="composer"]')) return false;
+      if (!src || beforeSet.has(src) || userTurnImgs.has(src)) continue;
+      if (img.dataset && img.dataset.veloxPreSend === '1') continue;
+      if (isInsideUserOrComposer(img)) continue;
+
       const altLow = String(img.alt || '').toLowerCase();
-      if (/uploaded|attachment|已上传|附件/.test(altLow)) return false;
-      if (src.includes('avatar') || src.includes('icon') || src.includes('favicon') || src.includes('profile')) return false;
-      if (!img.complete) return false;
+      if (/uploaded|attachment|已上传|附件|avatar|profile/.test(altLow)) continue;
+      if (/avatar|favicon|profile|emoji|icon\/|\/icons\//i.test(src)) continue;
+      if (!img.complete) continue;
+
       const st = window.getComputedStyle(img);
-      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.85) return false;
-      if (st.filter && st.filter.includes('blur(') && !st.filter.includes('blur(0')) return false;
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
+      const op = parseFloat(st.opacity || '1');
+      if (Number.isFinite(op) && op <= 0.01) continue;
+
       const nw = img.naturalWidth || 0;
       const nh = img.naturalHeight || 0;
       const r = img.getBoundingClientRect();
       const bigEnough = (nw >= 256 && nh >= 256) || (r.width >= 180 && r.height >= 180);
-      if (!bigEnough) return false;
-      return (
+      if (!bigEnough) continue;
+
+      const looksLikeGenSrc =
         src.includes('oaiusercontent.com') ||
         src.includes('estuary') ||
         src.includes('backend-api/files') ||
+        src.includes('backend-api/estuary') ||
+        src.includes('openai.com') ||
         src.startsWith('blob:') ||
         src.startsWith('data:image/') ||
-        nw >= 512
-      );
-    });
+        nw >= 512;
+      if (!looksLikeGenSrc) continue;
 
-    if (candidates.length === 0) {
-      return { status: 'pending' };
+      const blurPx = getBlurPx(st);
+      if (blurPx >= 3) continue;
+
+      const isExplicitGenAlt = /generated|已生成|dall|image/i.test(altLow);
+      const area = (nw || r.width) * (nh || r.height);
+      const score = (isExplicitGenAlt ? 10000000 : 0) + area + i * 100;
+      scoredCandidates.push({ img, src, nw, nh, score, blurPx, isExplicitGenAlt });
     }
-    // 仍在生成中时再等等，防止抓到 ChatGPT 渐进式半成品低清帧
-    if (isStillGenerating) {
-      const latestTurnText = (targetTurns[targetTurns.length - 1]?.innerText || '').toLowerCase();
-      if (latestTurnText.includes('creating image') || latestTurnText.includes('generating') || latestTurnText.includes('正在创建') || latestTurnText.includes('生成中')) {
-        return { status: 'pending' };
+
+    if (scoredCandidates.length === 0) {
+      return {
+        status: 'pending',
+        debug: `imgs=${scopeImgs.length} before=${beforeSet.size} userImgs=${userTurnImgs.size} gen=${isStillGenerating}`
+      };
+    }
+
+    const best = scoredCandidates[scoredCandidates.length - 1];
+    if (isStillGenerating && !allowWhileGenerating) {
+      if ((best.nw || 0) < 512) {
+        return { status: 'pending', debug: `waiting_hd nw=${best.nw}` };
       }
-      const lastCand = candidates[candidates.length - 1];
-      if ((lastCand.naturalWidth || 0) < 512) {
-        return { status: 'pending' };
-      }
+      return {
+        status: 'generating_preview',
+        previewSrc: best.src,
+        nw: best.nw,
+        nh: best.nh
+      };
     }
 
-    const targetImg = candidates[candidates.length - 1];
-    const imgUrl = targetImg.currentSrc || targetImg.src || '';
+    const targetImg = best.img;
+    const imgUrl = best.src;
+    let extractedDataUrl = '';
 
-    if (imgUrl.startsWith('blob:')) {
-      const resp = await fetch(imgUrl);
-      const blob = await resp.blob();
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(String(reader.result || ''));
-        reader.onerror = reject;
-        reader.readAsDataURL(blob);
-      });
-      return { status: 'ready', dataUrl };
-    }
+    // 关键升级：直接在网页会话上下文内带 Cookie 拉取原图转 base64（彻底免疫主进程 ses.fetch 403 / Cloudflare 拦截！）
     if (imgUrl.startsWith('data:image/')) {
-      return { status: 'ready', dataUrl: imgUrl };
+      extractedDataUrl = imgUrl;
+    } else {
+      try {
+        const resp = await fetch(imgUrl, { credentials: 'include' });
+        if (resp.ok) {
+          const blob = await resp.blob();
+          if (blob && blob.size >= 1500 && (!blob.type || blob.type.startsWith('image/') || blob.type === 'application/octet-stream')) {
+            extractedDataUrl = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolve(String(reader.result || ''));
+              reader.onerror = reject;
+              reader.readAsDataURL(blob);
+            });
+          }
+        }
+      } catch (_) {}
+
+      if (!extractedDataUrl && targetImg.naturalWidth >= 256 && targetImg.naturalHeight >= 256) {
+        try {
+          const c = document.createElement('canvas');
+          c.width = targetImg.naturalWidth;
+          c.height = targetImg.naturalHeight;
+          const cctx = c.getContext('2d');
+          cctx.drawImage(targetImg, 0, 0);
+          const snap = c.toDataURL('image/png');
+          if (snap && snap.length > 2000) extractedDataUrl = snap;
+        } catch (_) {}
+      }
     }
-    return { status: 'ready', imageUrl: imgUrl };
+
+    return {
+      status: 'ready',
+      imageUrl: imgUrl.startsWith('http') ? imgUrl : '',
+      dataUrl: extractedDataUrl,
+      width: best.nw,
+      height: best.nh
+    };
   } catch (err) {
     return { status: 'error', reason: String(err) };
   }
@@ -6535,9 +6604,10 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
   const failOut = (reason, retryable = false, failedPoolId = '') =>
     managedByQueue ? { ok: false, retryable, reason, failedPoolId } : false;
 
-  if (!cfg.saveDir) {
-    appendBridgeLog(`⚠️ [${account.name}] 未设置本地保存目录，请点「🎨 生图桥接」配置`);
-    showToast(`⚠️ [${account.name}] 请先在「🎨 生图桥接」选择本地保存目录`, 4000);
+  const effectiveSaveDir = (cfg.saveDir || state?.flowBridge?.saveDir || '').trim();
+  if (!effectiveSaveDir) {
+    appendBridgeLog(`⚠️ [${account.name}] 未设置本地保存目录，请点「🎨 生图桥接」或「⚡ 账号算力池」配置`);
+    showToast(`⚠️ [${account.name}] 请先选择本地保存目录`, 4000);
     return failOut('未设置本地保存目录', false, '');
   }
 
@@ -6666,15 +6736,29 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
     const beforeSrcs = sendRes.beforeSrcs || [];
     const beforeAssistantCount = Number(sendRes.beforeAssistantCount || 0);
 
-    // Step 2: 主界面短轮询检测出图（严格校验新助手消息，绝不误抓用户垫图）
+    // Step 2: 主界面短轮询检测出图（兼容新版图像卡片 + 防抓半成品稳定检测 + 双通道抓图）
     let foundResult = null;
+    let lastPreviewSrc = '';
+    let stablePreviewHits = 0;
+    let lastPollDebug = '';
     for (let step = 0; step < 72; step += 1) {
       await new Promise((r) => setTimeout(r, 2500));
       try {
         const curEntry = chatgptWebviewMap.get(runnerKey);
         if (!curEntry || !curEntry.el) continue;
-        const pollCode = `(${inspectChatGptLatestImageInPage.toString()})(${JSON.stringify(beforeSrcs)}, ${beforeAssistantCount})`;
+        const allowEarly = stablePreviewHits >= 3;
+        const pollCode = `(${inspectChatGptLatestImageInPage.toString()})(${JSON.stringify(beforeSrcs)}, ${beforeAssistantCount}, ${allowEarly})`;
         const pollRes = await curEntry.el.executeJavaScript(pollCode, true);
+        if (pollRes && pollRes.debug) lastPollDebug = pollRes.debug;
+        if (pollRes && pollRes.status === 'generating_preview') {
+          if (pollRes.previewSrc && pollRes.previewSrc === lastPreviewSrc) {
+            stablePreviewHits += 1;
+          } else {
+            lastPreviewSrc = pollRes.previewSrc || '';
+            stablePreviewHits = 1;
+          }
+          continue;
+        }
         if (pollRes && pollRes.status === 'error') {
           if (selectedPoolAcc && (pollRes.isQuotaError || pollRes.isAuthError)) {
             if (pollRes.isQuotaError) {
@@ -6706,16 +6790,17 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
           return false;
         }
         if (pollRes && pollRes.status === 'ready') {
-          await new Promise((r) => setTimeout(r, 2500));
-          const finalRes = await curEntry.el.executeJavaScript(pollCode, true);
-          foundResult = finalRes && finalRes.status === 'ready' ? finalRes : pollRes;
+          await new Promise((r) => setTimeout(r, 2000));
+          const finalCode = `(${inspectChatGptLatestImageInPage.toString()})(${JSON.stringify(beforeSrcs)}, ${beforeAssistantCount}, true)`;
+          const finalRes = await curEntry.el.executeJavaScript(finalCode, true).catch(() => null);
+          foundResult = (finalRes && finalRes.status === 'ready' && (finalRes.dataUrl || finalRes.imageUrl)) ? finalRes : pollRes;
           break;
         }
       } catch (_) {}
     }
 
     if (!foundResult) {
-      const timeoutMsg = '等待出图超时（约 160 秒）';
+      const timeoutMsg = `等待出图超时（约 180 秒${lastPollDebug ? ' · ' + lastPollDebug : ''}）`;
       if (managedByQueue) {
         appendBridgeLog(`⚠️ [${runnerLabel}] ${timeoutMsg}，准备自动换号重试...`);
         return failOut(timeoutMsg, true, usedPoolId);
@@ -6735,7 +6820,7 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
 
     appendBridgeLog(`⬇️ [${runnerLabel}] 已检测到成品图，正在静默下载到本地...`);
     const saveRes = await window.deskAPI.saveChatGptImage({
-      saveDir: cfg.saveDir,
+      saveDir: effectiveSaveDir,
       subPath,
       filename: safeFile,
       imageUrl: foundResult.imageUrl || '',
@@ -7040,6 +7125,8 @@ function retrySingleFailedDrawTask(taskId) {
     promptText: ft.promptText,
     filename: ft.filename,
     refImages: ft.refImages || [],
+    batchTaskId: ft.batchTaskId || '',
+    customSubPath: ft.customSubPath || '',
     retries: 0,
     excludedPoolIds: [],
     createdAt: Date.now()
@@ -7065,6 +7152,8 @@ function retryAllFailedDrawTasks() {
       promptText: ft.promptText,
       filename: ft.filename,
       refImages: ft.refImages || [],
+      batchTaskId: ft.batchTaskId || '',
+      customSubPath: ft.customSubPath || '',
       retries: 0,
       excludedPoolIds: [],
       createdAt: Date.now()
@@ -7117,6 +7206,8 @@ function pumpGlobalDrawQueue() {
           promptText: stuckJob.promptText,
           filename: stuckJob.filename,
           refImages: stuckJob.refImages || [],
+          batchTaskId: stuckJob.batchTaskId || '',
+          customSubPath: stuckJob.customSubPath || '',
           reason: errMsg,
           failedAt: getNowTimeStr()
         });
@@ -7181,6 +7272,8 @@ function pumpGlobalDrawQueue() {
               promptText: job.promptText,
               filename: job.filename,
               refImages: job.refImages || [],
+              batchTaskId: job.batchTaskId || '',
+              customSubPath: job.customSubPath || '',
               reason,
               failedAt: getNowTimeStr()
             });
@@ -7498,6 +7591,7 @@ function ensureFlowWebviewByKey(runnerKey, partition) {
   wv.setAttribute('src', flowUrl);
   wv.setAttribute('partition', partition);
   wv.setAttribute('allowpopups', 'true');
+  wv.setAttribute('webpreferences', 'backgroundThrottling=no');
 
   const entry = { el: wv, ready: false, id: runnerKey, partition };
   flowWebviewMap.set(runnerKey, entry);

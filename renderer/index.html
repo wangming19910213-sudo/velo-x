@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Velo X v0.16.48 (纯本地版)</title>
+  <title>Velo X v0.16.49 (纯本地版)</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -19,7 +19,7 @@
     <div id="veloBrandStealthTrigger" class="top-menubar-brand">
       <img src="vx-icon.png" class="top-menubar-logo" alt="Velo X" />
       <span class="top-menubar-name">Velo X</span>
-      <span class="top-menubar-ver">v0.16.48</span>
+      <span class="top-menubar-ver">v0.16.49</span>
     </div>
     <div class="top-menubar-actions">
       <button id="keepAwakeBtn" type="button" class="btn-ghost top-menu-btn keep-awake-btn" title="开启后防止电脑锁屏休眠，保障后台轮询与自动生图不中断">☕ 防休眠: 关</button>
@@ -383,7 +383,7 @@
       </section>
     
     <section id="viewStudio" class="view-pane hidden">
-      <!-- 顶部精简工作台主栏 (v0.16.48) -->
+      <!-- 顶部精简工作台主栏 (v0.16.49) -->
       <div class="studio-topbar" style="padding:8px 16px;gap:8px;flex-wrap:wrap;border-bottom:1px solid rgba(148,163,184,0.16);">
         <div class="studio-title-wrap" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <h2 style="margin:0;font-size:16.5px;">🎬 智能压制工作台</h2>
@@ -704,7 +704,7 @@
           </details>
         </div>
 
-        <!-- 🎙️ 人声-字幕毫秒级精准对齐设置 (v0.16.48) -->
+        <!-- 🎙️ 人声-字幕毫秒级精准对齐设置 (v0.16.49) -->
         <details class="studio-card" style="padding:6px 12px;margin:0;">
           <summary style="cursor:pointer;font-weight:600;font-size:11.5px;display:flex;justify-content:space-between;align-items:center;list-style:none;opacity:0.9;">
             <span>🎙️ 人声与字幕精准对齐（默认离线智能停顿吸附 · 可选 Whisper 100% 毫秒级对口型）</span>
@@ -751,7 +751,7 @@
       </div>
     </section>
     
-      <!-- 🎨 AI 创作中心（合并：自由创作台 | 表格批量与云端流水线 | 账号算力池 v0.16.48） -->
+      <!-- 🎨 AI 创作中心（合并：自由创作台 | 表格批量与云端流水线 | 账号算力池 v0.16.49） -->
       <section id="viewCreativeHub" class="view-pane hidden" style="padding:14px 20px;overflow-y:auto;">
         <div style="max-width:1200px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
           <!-- 顶部统一导航标签条 -->
@@ -855,7 +855,7 @@
                   <input id="beCsvSheetUrlInput" type="text" placeholder="https://docs.google.com/spreadsheets/d/..." style="font-size:12px;" />
                 </div>
 
-                <!-- 🎛️ 号池与生成类型路由控制 (v0.16.48) -->
+                <!-- 🎛️ 号池与生成类型路由控制 (v0.16.49) -->
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.18);">
                   <span style="font-size:12px;font-weight:600;">🎛️ 号池调度规则：</span>
                   <select id="bePoolRouteModeSelect" style="flex:1;min-width:220px;font-size:12px;">
@@ -1071,7 +1071,7 @@
 
   <!-- 后台保活 webview 池 -->
   
-    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.48） -->
+    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.49） -->
     
 
     <!-- 📥 选择性导入工程/预设弹窗 -->
@@ -1913,7 +1913,7 @@
     <div id="videokitModal" class="modal hidden">
       <div class="modal-card" style="max-width: 780px; width: 94vw; max-height: 90vh; overflow-y: auto;">
         <div class="modal-header">
-          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.48 · 自动对齐人声与文案）</h3>
+          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.49 · 自动对齐人声与文案）</h3>
           <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
         </div>
         <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
@@ -2130,12 +2130,12 @@
   </div>
 
 
-  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.48) -->
+  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.49) -->
   <div id="localControlModal" class="modal hidden" style="z-index:10020;">
     <div class="modal-card" style="width:92vw;max-width:700px;height:auto;max-height:88vh;overflow-y:auto;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <h3>🤖 Antigravity 自动化接入与审计（v0.16.48）</h3>
+          <h3>🤖 Antigravity 自动化接入与审计（v0.16.49）</h3>
           <span id="lcServerStatusBadge" class="badge" style="font-size:11px;">检测中...</span>
         </div>
         <button id="lcCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
@@ -2169,7 +2169,7 @@
           <button id="lcCopyTokenBtn" type="button" class="btn-secondary xs-btn">📋 复制密钥</button>
           <button id="lcRegenTokenBtn" type="button" class="btn-ghost xs-btn">🔄 重置密钥</button>
         </div>
-        <!-- 🔐 Antigravity 精细化权限控制矩阵（全部 14 项权限均可由用户逐项自由开关 v0.16.48） -->
+        <!-- 🔐 Antigravity 精细化权限控制矩阵（全部 14 项权限均可由用户逐项自由开关 v0.16.49） -->
         <div id="lcPermissionsBox" style="background:rgba(15,23,42,0.58);border:1px solid rgba(56,189,248,0.26);border-radius:9px;padding:10px 12px;font-size:12px;display:flex;flex-direction:column;gap:9px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <div style="display:flex;align-items:center;gap:8px;">
@@ -2248,13 +2248,13 @@
     </div>
   </div>
 
-  <!-- 🔄 GitHub Releases 联网检查更新弹窗 (v0.16.48) -->
+  <!-- 🔄 GitHub Releases 联网检查更新弹窗 (v0.16.49) -->
   <div id="updaterModal" class="modal hidden" style="z-index:10025;">
     <div class="modal-card" style="width:92vw;max-width:620px;height:auto;max-height:86vh;overflow-y:auto;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <h3>🔄 联网检查更新（GitHub Releases）</h3>
-          <span id="updaterCurrentVerBadge" class="badge" style="font-size:11px;">当前 v0.16.48</span>
+          <span id="updaterCurrentVerBadge" class="badge" style="font-size:11px;">当前 v0.16.49</span>
         </div>
         <button id="updaterCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
       </div>
@@ -2308,7 +2308,7 @@
   </div>
 
 
-  <!-- 🧩 本地 Chrome 插件管理弹窗 (v0.16.48) -->
+  <!-- 🧩 本地 Chrome 插件管理弹窗 (v0.16.49) -->
   <div id="extensionsModal" class="modal hidden" style="z-index:10026;">
     <div class="modal-card" style="width:92vw;max-width:640px;height:auto;max-height:86vh;overflow-y:auto;">
       <div class="modal-header">
@@ -2337,7 +2337,7 @@
   </div>
 
 
-  <!-- 📋 智能压制工作台 · 批量导入中/外语文案弹窗 (v0.16.48) -->
+  <!-- 📋 智能压制工作台 · 批量导入中/外语文案弹窗 (v0.16.49) -->
   <div id="swBulkScriptModal" class="modal hidden" style="z-index:10030;">
     <div class="modal-card" style="width:92vw;max-width:780px;height:auto;max-height:86vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -2372,7 +2372,7 @@
     </div>
   </div>
 
-  <!-- 📊 智能压制工作台 · 表格批量导入 & 一键建模板弹窗 (v0.16.48) -->
+  <!-- 📊 智能压制工作台 · 表格批量导入 & 一键建模板弹窗 (v0.16.49) -->
   <div id="swTableImportModal" class="modal hidden" style="z-index:10031;">
     <div class="modal-card" style="width:92vw;max-width:680px;height:auto;max-height:86vh;overflow-y:auto;">
       <div class="modal-header">
@@ -2434,7 +2434,7 @@
     </div>
   </div>
 
-  <!-- 📚 智能压制工作台 · 收藏预设库管理弹窗 (可搜索/分组/置顶/改名/一键套用 v0.16.48) -->
+  <!-- 📚 智能压制工作台 · 收藏预设库管理弹窗 (可搜索/分组/置顶/改名/一键套用 v0.16.49) -->
   <div id="swPresetManagerModal" class="modal hidden" style="z-index:10032;">
     <div class="modal-card" style="width:92vw;max-width:780px;height:auto;max-height:86vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -2454,7 +2454,7 @@
     </div>
   </div>
 
-  <!-- ⭐ 保存/编辑收藏预设小弹窗 (v0.16.48) -->
+  <!-- ⭐ 保存/编辑收藏预设小弹窗 (v0.16.49) -->
   <div id="swSaveFavModal" class="modal hidden" style="z-index:10033;">
     <div class="modal-card" style="width:90vw;max-width:460px;height:auto;">
       <div class="modal-header">
@@ -2494,7 +2494,7 @@
     </div>
   </div>
 
-  <!-- 📁 智能压制工作台 · 文件夹批量导入行数确认弹窗 (v0.16.48) -->
+  <!-- 📁 智能压制工作台 · 文件夹批量导入行数确认弹窗 (v0.16.49) -->
   <div id="swFolderBatchModal" class="modal hidden" style="z-index:10034;">
     <div class="modal-card" style="width:90vw;max-width:480px;height:auto;">
       <div class="modal-header">
@@ -2542,7 +2542,7 @@
     </div>
   </div>
 
-    <!-- 👁 智能压制工作台 · 实时预览 & 可视化拖拽定位小窗 (v0.16.48) -->
+    <!-- 👁 智能压制工作台 · 实时预览 & 可视化拖拽定位小窗 (v0.16.49) -->
   <div id="swFramePreviewModal" class="modal hidden" style="z-index:10035;">
     <div class="modal-card" style="width:94vw;max-width:860px;height:auto;max-height:92vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -2631,7 +2631,7 @@
     </div>
   </div>
 
-  <!-- ⏱ 智能压制工作台 · 字幕时间轴微调弹窗 (v0.16.48) -->
+  <!-- ⏱ 智能压制工作台 · 字幕时间轴微调弹窗 (v0.16.49) -->
   <div id="swTimelineModal" class="modal hidden" style="z-index:10036;">
     <div class="modal-card" style="width:92vw;max-width:740px;height:auto;max-height:86vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -2662,7 +2662,7 @@
 
   
 
-  <!-- 🧹 缓存与磁盘空间一键管家弹窗 (v0.16.48) -->
+  <!-- 🧹 缓存与磁盘空间一键管家弹窗 (v0.16.49) -->
   <div id="cacheManagerModal" class="modal hidden" style="z-index:10038;">
     <div class="modal-card" style="width:90vw;max-width:560px;height:auto;max-height:84vh;overflow-y:auto;">
       <div class="modal-header">
@@ -2686,7 +2686,7 @@
     </div>
   </div>
 
-  <!-- ⚙ 智能压制工作台 · 字幕 / 粒子 / 边框 / 元素 位置大小透明度微调弹窗 (v0.16.48) -->
+  <!-- ⚙ 智能压制工作台 · 字幕 / 粒子 / 边框 / 元素 位置大小透明度微调弹窗 (v0.16.49) -->
   <div id="swSlotTuneModal" class="modal hidden" style="z-index:10039;">
     <div class="modal-card" style="width:90vw;max-width:480px;height:auto;">
       <div class="modal-header">
@@ -2757,7 +2757,7 @@
     </div>
   </div>
 
-  <!-- ✨ 智能压制工作台 · 统一视觉特效（粒子 / 边框 / 动画元素）管理弹窗 (v0.16.48) -->
+  <!-- ✨ 智能压制工作台 · 统一视觉特效（粒子 / 边框 / 动画元素）管理弹窗 (v0.16.49) -->
   <div id="swEffectsDrawerModal" class="modal hidden" style="z-index:10040;">
     <div class="modal-card" style="width:92vw;max-width:560px;height:auto;">
       <div class="modal-header">
@@ -2802,7 +2802,7 @@
     </div>
   </div>
 
-  <!-- 🛡️ 智能压制工作台 · 批量压制预检（Pre-flight Check）异常行跳过弹窗 (v0.16.48) -->
+  <!-- 🛡️ 智能压制工作台 · 批量压制预检（Pre-flight Check）异常行跳过弹窗 (v0.16.49) -->
   <div id="swPreflightModal" class="modal hidden" style="z-index:10041;">
     <div class="modal-card" style="width:92vw;max-width:600px;height:auto;max-height:84vh;display:flex;flex-direction:column;">
       <div class="modal-header">

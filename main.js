@@ -858,54 +858,112 @@ function sanitizeFilename(name) {
   return `${stem || `chatgpt_${Date.now()}`}${ext}`;
 }
 
+function isValidDownloadedMediaBuf(buf, contentType = '') {
+  if (!buf || buf.length < 1000) return false;
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
+    return false;
+  }
+  const head = buf.slice(0, 64).toString('utf8').trim().toLowerCase();
+  if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<?xml') || head.startsWith('{"error')) {
+    return false;
+  }
+  return true;
+}
+
+function decodeDataUrlToBuf(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const match = dataUrl.match(/^data:(?:image|video|application\/octet-stream)\/[a-zA-Z0-9+.-]+;base64,(.+)$/);
+  const b64 = match ? match[1] : (dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl);
+  if (!b64) return null;
+  try {
+    const buf = Buffer.from(b64, 'base64');
+    return isValidDownloadedMediaBuf(buf, 'image/png') ? buf : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 async function saveChatGptImage({ saveDir, subPath, filename, dataUrl, imageUrl, partitionName }) {
-  if (!saveDir || !fs.existsSync(saveDir)) {
+  if (!saveDir || !String(saveDir).trim()) {
     return { ok: false, message: '请先在「🎨 生图桥接」中设置有效的本地保存目录' };
+  }
+  const cleanSaveDir = String(saveDir).trim();
+  if (!fs.existsSync(cleanSaveDir)) {
+    try {
+      fs.mkdirSync(cleanSaveDir, { recursive: true });
+    } catch (_) {
+      return { ok: false, message: `本地保存目录不存在且无法创建：${cleanSaveDir}` };
+    }
   }
   try {
     let buf = null;
+    let fetchErrMsg = '';
+    let downloadSource = '';
 
-    // 优先使用主进程 session.fetch 直接下载原图（完全绕过网页 CORS 与 Canvas 跨域限制，自带该账号 Cookie）
+    // 通道 1：优先使用主进程 session.fetch 直接下载无损原图（自动携带对应账号 Cookie）
     if (imageUrl && /^https?:\/\//i.test(imageUrl)) {
-      const imgParsed = new URL(imageUrl);
-      const h = imgParsed.hostname.toLowerCase();
-      if (
-        h === 'localhost' ||
-        h === '::1' ||
-        /^127\./.test(h) ||
-        /^10\./.test(h) ||
-        /^192\.168\./.test(h) ||
-        /^169\.254\./.test(h) ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(h)
-      ) {
-        return { ok: false, message: '安全拦截：禁止从内网或本机地址下载图片' };
-      }
-      const ses = partitionName ? session.fromPartition(partitionName) : session.defaultSession;
-      const resp = await ses.fetch(imageUrl, {
-        headers: {
-          Referer: imageUrl.includes('labs.google') || imageUrl.includes('google') ? 'https://labs.google/' : 'https://chatgpt.com/',
-          Accept: 'image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8'
+      try {
+        const imgParsed = new URL(imageUrl);
+        const h = imgParsed.hostname.toLowerCase();
+        if (
+          h === 'localhost' ||
+          h === '::1' ||
+          /^127\./.test(h) ||
+          /^10\./.test(h) ||
+          /^192\.168\./.test(h) ||
+          /^169\.254\./.test(h) ||
+          /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+        ) {
+          return { ok: false, message: '安全拦截：禁止从内网或本机地址下载图片' };
         }
-      });
-      if (!resp.ok) {
-        return { ok: false, message: `主进程下载图片失败 (HTTP ${resp.status})` };
+        const ses = partitionName ? session.fromPartition(partitionName) : session.defaultSession;
+        const isGoogle = imageUrl.includes('labs.google') || imageUrl.includes('googleusercontent.com') || imageUrl.includes('google');
+        const resp = await ses.fetch(imageUrl, {
+          credentials: 'include',
+          headers: {
+            Referer: isGoogle ? 'https://labs.google/' : 'https://chatgpt.com/',
+            Origin: isGoogle ? 'https://labs.google' : 'https://chatgpt.com',
+            Accept: 'image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8',
+            'User-Agent': CLEAN_CHROME_UA
+          }
+        });
+        if (resp.ok) {
+          const ct = resp.headers?.get?.('content-type') || '';
+          const arrBuf = await resp.arrayBuffer();
+          const cand = Buffer.from(arrBuf);
+          if (isValidDownloadedMediaBuf(cand, ct)) {
+            buf = cand;
+            downloadSource = 'session-fetch';
+          } else {
+            fetchErrMsg = `主进程拉取返回非图片数据 (${ct || 'unknown'}, ${cand.length}B)`;
+          }
+        } else {
+          fetchErrMsg = `主进程下载失败 (HTTP ${resp.status})`;
+        }
+      } catch (fe) {
+        fetchErrMsg = `主进程下载异常: ${fe.message}`;
       }
-      const arrBuf = await resp.arrayBuffer();
-      buf = Buffer.from(arrBuf);
-    } else if (dataUrl && typeof dataUrl === 'string') {
-      const match = dataUrl.match(/^data:(?:image|video)\/[a-zA-Z0-9+.-]+;base64,(.+)$/);
-      const b64 = match ? match[1] : dataUrl;
-      buf = Buffer.from(b64, 'base64');
-    } else {
-      return { ok: false, message: '未获取到有效图片链接或数据' };
+    }
+
+    // 通道 2：若主进程 ses.fetch 被 403/401/Cloudflare 拦截，自动无感回退到网页内带 Cookie 抓取的 dataUrl！
+    if (!buf && dataUrl) {
+      const decoded = decodeDataUrlToBuf(dataUrl);
+      if (decoded) {
+        buf = decoded;
+        downloadSource = 'webview-dataurl';
+      }
     }
 
     if (!buf || buf.length < 1000) {
-      return { ok: false, message: `图片数据异常（体积仅 ${buf ? buf.length : 0} 字节）` };
+      return {
+        ok: false,
+        message: fetchErrMsg || `未获取到有效图片数据（体积仅 ${buf ? buf.length : 0} 字节）`
+      };
     }
 
     const safeName = sanitizeFilename(filename);
-    let targetDir = saveDir;
+    let targetDir = cleanSaveDir;
     let cleanSubPath = '';
     if (subPath && typeof subPath === 'string') {
       const segs = subPath
@@ -914,11 +972,11 @@ async function saveChatGptImage({ saveDir, subPath, filename, dataUrl, imageUrl,
         .filter((s) => s && s !== '.' && s !== '..');
       if (segs.length > 0) {
         cleanSubPath = segs.join('/');
-        targetDir = path.join(saveDir, ...segs);
+        targetDir = path.join(cleanSaveDir, ...segs);
         fs.mkdirSync(targetDir, { recursive: true });
       }
     }
-    const resolvedBase = path.resolve(saveDir);
+    const resolvedBase = path.resolve(cleanSaveDir);
     const targetPath = path.resolve(targetDir, safeName);
     const relCheck = path.relative(resolvedBase, targetPath);
     if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
@@ -926,7 +984,15 @@ async function saveChatGptImage({ saveDir, subPath, filename, dataUrl, imageUrl,
     }
     fs.writeFileSync(targetPath, buf);
     const relativePath = cleanSubPath ? `${cleanSubPath}/${safeName}` : safeName;
-    return { ok: true, filePath: targetPath, filename: safeName, subPath: cleanSubPath, relativePath, bytes: buf.length };
+    return {
+      ok: true,
+      filePath: targetPath,
+      filename: safeName,
+      subPath: cleanSubPath,
+      relativePath,
+      bytes: buf.length,
+      downloadSource
+    };
   } catch (err) {
     return { ok: false, message: `保存图片失败: ${err.message}` };
   }
@@ -3029,7 +3095,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.48)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.49)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3107,7 +3173,7 @@ function saveStudioRuntimeSettings(patch = {}) {
   return next;
 }
 
-// ===== 📱 手机锁屏主动推送（Bark / Telegram Bot v0.16.48） =====
+// ===== 📱 手机锁屏主动推送（Bark / Telegram Bot v0.16.49） =====
 async function sendPushAlertNow(title, body, eventType = 'manual') {
   return { ok: false, skipped: true, error: '当前为纯本地安全版，已移除手机推送模块' };
   const cfg = loadStudioRuntimeSettings().pushAlerts || {};
@@ -3410,7 +3476,7 @@ function runFfmpegLoudnessAndFadeCheck(videoPath, autoFix = false) {
   });
 }
 
-// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.48) =====
+// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.49) =====
 const activeSubRenderJobs = new Map(); // jobId -> { ffmpeg, resolve, reject, win, outPath, totalFrames, pushedFrames }
 
 function resolveLocalFfmpegBinForSubRender() {
@@ -5277,7 +5343,7 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
   }
 });
 
-// ===== 👁 单帧即时预览 (v0.16.48) =====
+// ===== 👁 单帧即时预览 (v0.16.49) =====
 ipcMain.handle('cloud:pickMultipleFiles', async (_event, payload = {}) => {
   const kind = String(payload.kind || 'video');
   const filtersMap = {
@@ -5557,7 +5623,7 @@ ipcMain.handle('cloud:previewSingleFrame', async (_event, payload = {}) => {
   }
 });
 
-// ===== ⏱ 字幕时间轴预览与微调数据生成 (v0.16.48) =====
+// ===== ⏱ 字幕时间轴预览与微调数据生成 (v0.16.49) =====
 ipcMain.handle('cloud:detectLocalWhisper', async () => {
   try {
     const svc = getCloudWorkbenchService();
@@ -5601,7 +5667,7 @@ ipcMain.handle('cloud:previewAlignedSegments', async (_event, payload = {}) => {
   }
 });
 
-// ===== 🌐 内置一键公网穿透（托管 cloudflared 进程 v0.16.48） =====
+// ===== 🌐 内置一键公网穿透（托管 cloudflared 进程 v0.16.49） =====
 let cloudflaredProc = null;
 let cloudflaredState = { running: false, publicBaseUrl: '', error: '', startedAt: '' };
 
@@ -5747,7 +5813,7 @@ ipcMain.handle('push:notify', async (_event, payload = {}) => {
   return await sendPushAlertNow(payload.title || 'Velo X 提醒', payload.body || '', payload.eventType || 'manual');
 });
 
-// ===== 🧹 缓存与磁盘空间一键管家 (v0.16.48) =====
+// ===== 🧹 缓存与磁盘空间一键管家 (v0.16.49) =====
 function getCacheBucketDirs() {
   const ud = app.getPath('userData');
   const cs = CLOUD_STYLE_CACHE_DIR();
@@ -5824,7 +5890,7 @@ ipcMain.handle('cache:clean', (_event, payload = {}) => {
   return { ok: true, removedFiles, freedBytes };
 });
 
-// ===== 💾 配置与收藏全量一键同步备份 / 恢复 (v0.16.48) =====
+// ===== 💾 配置与收藏全量一键同步备份 / 恢复 (v0.16.49) =====
 ipcMain.handle('configBackup:exportAll', async () => {
   try {
     const res = await dialog.showSaveDialog(mainWindow, {
@@ -6056,7 +6122,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.48 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.49 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -6119,7 +6185,7 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.48: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 🤖 Velo X v0.16.49: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
  * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
@@ -6497,7 +6563,7 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           service: 'Velo X Local Control',
-          version: '0.16.48',
+          version: '0.16.49',
           port: cfg.port,
           paused: Boolean(localControlConfig.paused),
           permissions: perms
@@ -6948,7 +7014,7 @@ app.whenReady().then(() => {
 });
 
 /* ============================================================================
- * 🖼️ Velo X v0.16.48: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
+ * 🖼️ Velo X v0.16.49: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
  * ============================================================================ */
 ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
   try {
@@ -7016,7 +7082,7 @@ ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
 });
 
 /* ============================================================================
- * 🔄 Velo X v0.16.48: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
+ * 🔄 Velo X v0.16.49: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
  * ============================================================================ */
 const BUILTIN_UPDATER_REPO = 'wangming19910213-sudo/velo-x';
 
@@ -7254,7 +7320,7 @@ ipcMain.handle('updater:revealFile', (_event, filePath) => {
 });
 
 /* ============================================================================
- * 🧩 Velo X v0.16.48: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
+ * 🧩 Velo X v0.16.49: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
  * ============================================================================ */
 const loadedExtBySession = new WeakMap(); // Session -> Set<extPath>
 
@@ -7391,7 +7457,7 @@ ipcMain.handle('extensions:remove', (_event, id) => {
 });
 
 /* ============================================================================
- * 📦 Velo X v0.16.48: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
+ * 📦 Velo X v0.16.49: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
  *    + 云端垫图抓取 + 按日期/需求者分类上传至指定 Google Drive 链接 + 外接网页剪辑器管理
  * ============================================================================ */
 let cachedGoogleAccessToken = { token: '', exp: 0, keyEmail: '' };
