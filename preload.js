@@ -50,6 +50,7 @@ contextBridge.exposeInMainWorld('deskAPI', {
   studioResumeInterrupted: () => ipcRenderer.invoke('studio:resumeInterrupted'),
   cloudPreviewSingleFrame: (payload) => ipcRenderer.invoke('cloud:previewSingleFrame', payload),
   cloudPreviewAlignedSegments: (payload) => ipcRenderer.invoke('cloud:previewAlignedSegments', payload),
+  cloudPreAlignAndCrossMatchRows: (payload) => ipcRenderer.invoke('cloud:preAlignAndCrossMatchRows', payload),
   cloudDetectLocalWhisper: () => ipcRenderer.invoke('cloud:detectLocalWhisper'),
   mobileTunnelStart: () => ipcRenderer.invoke('mobileTunnel:start'),
   mobileTunnelStop: () => ipcRenderer.invoke('mobileTunnel:stop'),
@@ -151,6 +152,39 @@ contextBridge.exposeInMainWorld('deskAPI', {
   batchResolveRefImages: (payload) => ipcRenderer.invoke('batch:resolveRefImages', payload),
   webEditorsGetList: () => ipcRenderer.invoke('webEditors:getList'),
   webEditorsSaveList: (list) => ipcRenderer.invoke('webEditors:saveList', list),
+  vaultGetState: () => ipcRenderer.invoke('vault:getState'),
+  vaultUnlock: (payload) => ipcRenderer.invoke('vault:unlock', payload),
+  vaultSetMasterPassword: (payload) => ipcRenderer.invoke('vault:setMasterPassword', payload),
+  vaultRemoveMasterPassword: (payload) => ipcRenderer.invoke('vault:removeMasterPassword', payload),
+  vaultResetWithRecovery: (payload) => ipcRenderer.invoke('vault:resetWithRecovery', payload),
+  vaultSaveCred: (payload) => ipcRenderer.invoke('vault:saveCred', payload),
+  vaultDeleteCreds: (payload) => ipcRenderer.invoke('vault:deleteCreds', payload),
+  vaultGetTotp: (payload) => ipcRenderer.invoke('vault:getTotp', payload),
+  vaultGetCredForLogin: (payload) => ipcRenderer.invoke('vault:getCredForLogin', payload),
+  vaultParseAccountText: (payload) => ipcRenderer.invoke('vault:parseAccountText', payload),
+  vaultParseKeePassFile: (payload) => ipcRenderer.invoke('vault:parseKeePassFile', payload),
+  vaultExportKeePassFile: (payload) => ipcRenderer.invoke('vault:exportKeePassFile', payload),
+  vaultLoginWithRealChrome: (payload) => ipcRenderer.invoke('vault:loginWithRealChrome', payload),
+  vaultStopRealChromeLogin: () => ipcRenderer.invoke('vault:stopRealChromeLogin'),
+  vaultCheckSlotHealth: (payload) => ipcRenderer.invoke('vault:checkSlotHealth', payload),
+  vaultPurgePartitions: (payload) => ipcRenderer.invoke('vault:purgePartitions', payload),
+  elevenlabsGetCatalog: (payload) => ipcRenderer.invoke('elevenlabs:getCatalog', payload),
+  elevenlabsCheckQuota: (payload) => ipcRenderer.invoke('elevenlabs:checkQuota', payload),
+  elevenlabsGenerate: (payload) => ipcRenderer.invoke('elevenlabs:generate', payload),
+  elevenlabsImportVoiceTable: (payload) => ipcRenderer.invoke('elevenlabs:importVoiceTable', payload),
+  elevenlabsWriteBackVoiceResult: (payload) => ipcRenderer.invoke('elevenlabs:writeBackVoiceResult', payload),
+  elevenlabsDownloadSingle: (payload) => ipcRenderer.invoke('elevenlabs:downloadSingle', payload),
+  elevenlabsExportBatchCopy: (payload) => ipcRenderer.invoke('elevenlabs:exportBatchCopy', payload),
+  elevenlabsFetchPreviewAudio: (payload) => ipcRenderer.invoke('elevenlabs:fetchPreviewAudio', payload),
+  studioPickCustomElements: () => ipcRenderer.invoke('studio:pickCustomElements'),
+  museDownloadMediaUrl: (payload) => ipcRenderer.invoke('muse:downloadMediaUrl', payload),
+  studioDetectGpu: () => ipcRenderer.invoke('studio:detectGpu'),
+  feedbackSubmit: (payload) => ipcRenderer.invoke('feedback:submit', payload),
+  onVaultLoginProgress: (cb) => {
+    const handler = (_event, payload) => cb(payload);
+    ipcRenderer.on('vault:loginProgress', handler);
+    return () => ipcRenderer.removeListener('vault:loginProgress', handler);
+  },
   onUpdaterDownloadProgress: (cb) => {
     const handler = (_event, payload) => cb(payload);
     ipcRenderer.on('updater:downloadProgress', handler);

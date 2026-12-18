@@ -1,5 +1,9 @@
 const crypto = require('crypto');
-const { app, BrowserWindow, ipcMain, session, dialog, shell, powerSaveBlocker, Notification, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, session, dialog, shell, powerSaveBlocker, Notification, screen, safeStorage } = require('electron');
+const { createAccountVault } = require('./lib/account-vault');
+const { runRealChromeCdpLogin, stopActiveRealChromeLogin } = require('./lib/chrome-cdp-login');
+const elevenLabsService = require('./lib/elevenlabs-service');
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -40,11 +44,16 @@ migrateLegacyUserDataIfNeeded();
 // 去除 Electron 标识，使用标准 Chrome User-Agent，防止 Google Flow / Google 登录拦截
 const CLEAN_CHROME_UA =
   process.platform === 'darwin'
-    ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+const GOOGLE_AUTH_FIREFOX_UA =
+  process.platform === 'darwin'
+    ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0'
+    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0';
 app.userAgentFallback = CLEAN_CHROME_UA;
 const APP_ICON_PATH = path.join(__dirname, 'build', 'icon.png');
 const DATA_FILE = path.join(app.getPath('userData'), 'workspace-state.json');
+const accountVault = createAccountVault(app.getPath('userData'), safeStorage);
 function getChromeUserDataDir() {
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || path.join(app.getPath('home'), 'AppData', 'Local');
@@ -768,29 +777,66 @@ app.on('web-contents-created', (_event, contents) => {
       event.preventDefault();
     }
   });
-  if (contents.getType() === 'webview') {
-    // 清洗 ChatGPT / OpenAI 请求头里的 Electron 标识，降低风控掉线概率
-    try {
-      const wvSes = contents.session;
-      if (wvSes && !wvSes.__veloxHeaderCleanHooked) {
-        wvSes.__veloxHeaderCleanHooked = true;
-        wvSes.webRequest.onBeforeSendHeaders(
-          { urls: ['https://*.chatgpt.com/*', 'https://chatgpt.com/*', 'https://*.openai.com/*', 'https://openai.com/*'] },
-          (details, callback) => {
-            const headers = { ...(details.requestHeaders || {}) };
-            headers['User-Agent'] = CLEAN_CHROME_UA;
+  // 对 Google 登录页（accounts.google.com 等）动态切换 Firefox UA 并剥离 Chromium Client Hints，彻底解决「此浏览器或应用可能不安全」
+  try {
+    const targetSes = contents.session;
+    if (targetSes && !targetSes.__veloxHeaderCleanHooked) {
+      targetSes.__veloxHeaderCleanHooked = true;
+      targetSes.webRequest.onBeforeSendHeaders(
+        {
+          urls: [
+            'https://*.chatgpt.com/*', 'https://chatgpt.com/*',
+            'https://*.openai.com/*', 'https://openai.com/*',
+            'https://accounts.google.com/*', 'https://gds.google.com/*',
+            'https://myaccount.google.com/*', 'https://accounts.youtube.com/*',
+            'https://labs.google/*', 'https://flow.google.com/*', 'https://elevenlabs.io/*', 'https://*.elevenlabs.io/*'
+          ]
+        },
+        (details, callback) => {
+          const headers = { ...(details.requestHeaders || {}) };
+          const urlStr = String(details.url || '');
+          const isGoogleAuth = /^https:\/\/(accounts\.google\.com|gds\.google\.com|myaccount\.google\.com|accounts\.youtube\.com)\//i.test(urlStr);
+          if (isGoogleAuth) {
+            headers['User-Agent'] = GOOGLE_AUTH_FIREFOX_UA;
             for (const k of Object.keys(headers)) {
-              if (k.toLowerCase() === 'sec-ch-ua') {
-                headers[k] = '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"';
-              } else if (k.toLowerCase() === 'sec-ch-ua-full-version-list') {
-                headers[k] = '"Google Chrome";v="131.0.6778.204", "Chromium";v="131.0.6778.204", "Not_A Brand";v="24.0.0.0"';
+              const lk = k.toLowerCase();
+              if (lk.startsWith('sec-ch-ua') || lk === 'x-client-data') {
+                delete headers[k];
               }
             }
-            callback({ requestHeaders: headers });
+          } else {
+            headers['User-Agent'] = CLEAN_CHROME_UA;
+            for (const k of Object.keys(headers)) {
+              const lk = k.toLowerCase();
+              if (lk === 'sec-ch-ua') {
+                headers[k] = '"Google Chrome";v="130", "Chromium";v="130", "Not_A Brand";v="24"';
+              } else if (lk === 'sec-ch-ua-full-version-list') {
+                headers[k] = '"Google Chrome";v="130.0.6723.117", "Chromium";v="130.0.6723.117", "Not_A Brand";v="24.0.0.0"';
+              }
+            }
           }
-        );
-      }
-    } catch (_) {}
+          callback({ requestHeaders: headers });
+        }
+      );
+    }
+    const syncDynamicUaForUrl = (navUrl) => {
+      if (!navUrl) return;
+      try {
+        if (/^https:\/\/(accounts\.google\.com|gds\.google\.com|myaccount\.google\.com|accounts\.youtube\.com)\//i.test(navUrl)) {
+          contents.setUserAgent(GOOGLE_AUTH_FIREFOX_UA);
+        } else if (/^https:\/\/(chatgpt\.com|.*\.openai\.com|labs\.google|flow\.google\.com|.*elevenlabs\.io)/i.test(navUrl)) {
+          contents.setUserAgent(CLEAN_CHROME_UA);
+        }
+      } catch (_) {}
+    };
+    contents.on('will-navigate', (_ev, navUrl) => syncDynamicUaForUrl(navUrl));
+    contents.on('will-redirect', (_ev, navUrl) => syncDynamicUaForUrl(navUrl));
+    contents.on('did-start-navigation', (_ev, navUrl, _isInPlace, isMainFrame) => {
+      if (isMainFrame) syncDynamicUaForUrl(navUrl);
+    });
+  } catch (_) {}
+
+  if (contents.getType() === 'webview') {
 
     contents.setWindowOpenHandler(({ url }) => {
       if (url && /^https?:\/\//i.test(url)) {
@@ -1021,6 +1067,697 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
+
+
+// ===== 🔐 本地加密账号密码库 & KeePass (.kdbx / .xml) IPC（严禁暴露给 MCP / 本地 HTTP / 手机远控）=====
+ipcMain.handle('vault:getState', () => {
+  try { return accountVault.getState(); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('vault:unlock', (_e, payload = {}) => {
+  try { return accountVault.unlock(payload.password); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('vault:setMasterPassword', (_e, payload = {}) => {
+  try { return accountVault.setMasterPassword(payload.password); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('vault:removeMasterPassword', (_e, payload = {}) => {
+  try { return accountVault.removeMasterPassword(payload.password); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('vault:resetWithRecovery', (_e, payload = {}) => {
+  try { return accountVault.resetWithRecovery(payload.code, payload.password); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('vault:saveCred', (_e, payload = {}) => {
+  try { return accountVault.saveCred(payload || {}); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('vault:deleteCreds', (_e, payload = {}) => {
+  try { return accountVault.deleteCreds(payload.ids || []); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('vault:getTotp', (_e, payload = {}) => {
+  try {
+    if (payload.secret) return { ok: true, ...accountVault.generateTotp(payload.secret) };
+    return accountVault.getTotpForSlot(payload.id);
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+ipcMain.handle('vault:getCredForLogin', (_e, payload = {}) => {
+  try {
+    const rec = accountVault.decryptRecord(String(payload.id || ''));
+    if (!rec) return { ok: false, error: '该槽位未保存账密' };
+    return { ok: true, cred: rec };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+ipcMain.handle('vault:parseAccountText', (_e, payload = {}) => {
+  try {
+    const items = accountVault.parseAccountLines(payload.text || '');
+    return { ok: true, total: items.length, withOtp: items.filter((x) => Boolean(x.twoFactorCode)).length, items };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+ipcMain.handle('vault:parseKeePassFile', async (_e, payload = {}) => {
+  try { return await accountVault.parseKeePassBuffer(payload || {}); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('vault:stopRealChromeLogin', () => {
+  try { return stopActiveRealChromeLogin(); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+
+ipcMain.handle('vault:loginWithRealChrome', async (_e, payload = {}) => {
+  try {
+    const slotId = String(payload.id || '').trim();
+    const platform = payload.platform === 'flow' ? 'flow' : (payload.platform === 'elevenlabs' ? 'elevenlabs' : 'chatgpt');
+    const partitionName = String(payload.partitionName || '').trim();
+    const startUrl = String(payload.startUrl || (platform === 'flow' ? 'https://labs.google/fx/tools/flow' : (platform === 'elevenlabs' ? 'https://elevenlabs.io/app/sign-in' : 'https://chatgpt.com/'))).trim();
+    if (!slotId || !partitionName) return { ok: false, error: '缺少槽位 ID 或会话分区' };
+
+    const rec = accountVault.decryptRecord(slotId);
+    if (!rec || !rec.email || !rec.password) {
+      return { ok: false, error: '该槽位未保存账密或密码库未解锁' };
+    }
+    const chromeBin = detectDedicatedChromeBinary('');
+    const isGmail = /@(gmail|googlemail)\.com$/i.test(rec.email);
+    const useGoogleOAuth = payload.useGoogleOAuth !== undefined ? Boolean(payload.useGoogleOAuth) : (platform === 'flow' || isGmail);
+
+    return await runRealChromeCdpLogin({
+      chromeBin,
+      userDataDir: app.getPath('userData'),
+      slotId,
+      platform,
+      startUrl,
+      email: rec.email,
+      password: rec.password,
+      twoFactorSecret: rec.twoFactorSecret || '',
+      useGoogleOAuth,
+      visibleWindow: Boolean(payload.visibleWindow),
+      getTotpFn: (sec) => accountVault.generateTotp(sec),
+      importCookiesFn: importCookiesJson,
+      partitionName,
+      onProgress: (stepMsg) => {
+        try {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('vault:loginProgress', { id: slotId, step: stepMsg });
+          }
+        } catch (_) {}
+      }
+    });
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('vault:checkSlotHealth', async (_e, payload = {}) => {
+  try {
+    const platform = payload.platform === 'flow' ? 'flow' : (payload.platform === 'elevenlabs' ? 'elevenlabs' : 'chatgpt');
+    if (platform === 'elevenlabs') {
+      const sesEl = session.fromPartition(String(payload.partitionName || '').trim());
+      const sub = await elevenLabsService.getAccountSubscription(sesEl, { apiKey: payload.apiKey || '', ua: CLEAN_CHROME_UA });
+      if (sub && sub.ok) {
+        return {
+          ok: true, healthy: sub.remaining > 0, code: sub.remaining > 0 ? 'ok' : 'quota_exceeded',
+          remainingChars: sub.remaining, charLimit: sub.limit, tier: sub.tier,
+          reason: `ElevenLabs 在线 · 剩余 ${sub.remaining.toLocaleString()} / ${sub.limit.toLocaleString()} 字`
+        };
+      }
+      return { ok: true, healthy: false, code: 'not_logged_in', reason: `ElevenLabs 未登录 (${sub?.error || '无会话'})` };
+    }
+    const partitionName = String(payload.partitionName || '').trim();
+    if (!partitionName) return { ok: false, healthy: false, code: 'no_partition', reason: '缺少独立会话分区' };
+
+    const ses = session.fromPartition(partitionName);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const allCookies = await ses.cookies.get({});
+
+    const isUnexpired = (c) => !c.expirationDate || Number(c.expirationDate) > nowSec + 30;
+
+    if (platform === 'chatgpt') {
+      const gptCookies = allCookies.filter((c) => /(chatgpt\.com|openai\.com)$/i.test(String(c.domain || '').replace(/^\.+/, '')));
+      const sessionTok = gptCookies.find((c) => /^__Secure-next-auth\.session-token(\.\d+)?$/i.test(c.name) && isUnexpired(c) && String(c.value || '').length > 12);
+      if (!sessionTok) {
+        return {
+          ok: true,
+          healthy: false,
+          code: 'not_logged_in',
+          reason: gptCookies.length > 0 ? '登录会话已过期（无有效 Session Cookie）' : '未登录（尚未导入 Cookie 或自动登录）',
+          cookieCount: gptCookies.length
+        };
+      }
+      // 发起轻量级在线会话核验，确认未被封号/踢下线
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 7500);
+        const resp = await ses.fetch('https://chatgpt.com/api/auth/session', {
+          method: 'GET',
+          credentials: 'include',
+          signal: ctrl.signal,
+          headers: {
+            'User-Agent': CLEAN_CHROME_UA,
+            Accept: 'application/json'
+          }
+        });
+        clearTimeout(timer);
+        if (resp.ok) {
+          const j = await resp.json().catch(() => null);
+          if (j && (j.user?.email || j.accessToken)) {
+            return {
+              ok: true,
+              healthy: true,
+              code: 'ok',
+              email: j.user?.email || '',
+              reason: j.user?.email ? `在线验证通过 (${j.user.email})` : '在线验证通过',
+              cookieCount: gptCookies.length
+            };
+          }
+          if (j && Object.keys(j).length === 0) {
+            return {
+              ok: true,
+              healthy: false,
+              code: 'session_expired',
+              reason: '会话已失效（接口返回未登录）',
+              cookieCount: gptCookies.length
+            };
+          }
+        } else if (resp.status === 401) {
+          return { ok: true, healthy: false, code: 'unauthorized', reason: '账号登录已失效 (401)', cookieCount: gptCookies.length };
+        }
+      } catch (_) {
+        // Cloudflare 拦截后台 fetch 或网络波动时，回退到本地未过期 Session Cookie 判定
+      }
+      return {
+        ok: true,
+        healthy: true,
+        code: 'cookie_valid',
+        reason: '本地 Session Cookie 有效',
+        cookieCount: gptCookies.length
+      };
+    } else {
+      // Google Flow
+      const gCookies = allCookies.filter((c) => /(google\.com|labs\.google)$/i.test(String(c.domain || '').replace(/^\.+/, '')));
+      const hasGoogleAuth = gCookies.some((c) => /^(SID|__Secure-1PSID|__Secure-3PSID|SAPISID|__Secure-next-auth\.session-token)$/i.test(c.name) && isUnexpired(c) && String(c.value || '').length > 10);
+      if (!hasGoogleAuth) {
+        return {
+          ok: true,
+          healthy: false,
+          code: 'not_logged_in',
+          reason: gCookies.length > 0 ? 'Google 登录态已过期' : '未登录（无有效 Google 会话）',
+          cookieCount: gCookies.length
+        };
+      }
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 7500);
+        const resp = await ses.fetch('https://labs.google/fx/api/auth/session', {
+          method: 'GET',
+          credentials: 'include',
+          signal: ctrl.signal,
+          headers: {
+            'User-Agent': CLEAN_CHROME_UA,
+            Accept: 'application/json'
+          }
+        });
+        clearTimeout(timer);
+        if (resp.ok) {
+          const j = await resp.json().catch(() => null);
+          if (j && (j.user?.email || j.access_token || j.accessToken)) {
+            return {
+              ok: true,
+              healthy: true,
+              code: 'ok',
+              email: j.user?.email || '',
+              reason: j.user?.email ? `Flow 在线验证通过 (${j.user.email})` : 'Flow 在线验证通过',
+              cookieCount: gCookies.length
+            };
+          }
+        } else if (resp.status === 401 || resp.status === 403) {
+          return { ok: true, healthy: false, code: 'no_access', reason: `Flow 会话失效或无权访问 (${resp.status})`, cookieCount: gCookies.length };
+        }
+      } catch (_) {}
+      return {
+        ok: true,
+        healthy: true,
+        code: 'cookie_valid',
+        reason: 'Google 登录态 Cookie 有效',
+        cookieCount: gCookies.length
+      };
+    }
+  } catch (err) {
+    return { ok: false, healthy: false, code: 'error', reason: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('vault:purgePartitions', async (_e, payload = {}) => {
+  const parts = Array.isArray(payload.partitions) ? payload.partitions : [];
+  let cleared = 0;
+  for (const p of parts) {
+    if (!p) continue;
+    try {
+      const ses = session.fromPartition(String(p));
+      await ses.clearStorageData({ storages: ['cookies', 'localstorage', 'sessionstorage', 'serviceworkers', 'cachestorage'] });
+      cleared += 1;
+    } catch (_) {}
+  }
+  return { ok: true, cleared };
+});
+
+
+function resolveAnyFfmpegBin() {
+  try {
+    const rt = detectBundledRuntime();
+    if (rt && rt.ffmpegDir) {
+      const cand = path.join(rt.ffmpegDir, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+      if (fs.existsSync(cand)) return cand;
+    }
+  } catch (_) {}
+  const cands = process.platform === 'darwin'
+    ? ['/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg']
+    : (process.platform === 'win32' ? ['C:\\ffmpeg\\bin\\ffmpeg.exe'] : ['/usr/bin/ffmpeg']);
+  for (const c of cands) { try { if (fs.existsSync(c)) return c; } catch (_) {} }
+  return '';
+}
+
+// 自动从已登录的 ElevenLabs 独立会话分区提取 Firebase Bearer Token（免 API Key 直连原站 5000+ 声线库与合成接口！）
+const elevenBearerCache = new Map();
+
+async function extractElevenLabsBearerFromPartition(partitionName) {
+  const part = String(partitionName || '').trim();
+  if (!part) return '';
+  const cached = elevenBearerCache.get(part);
+  if (cached && cached.token && cached.expAt > Date.now() + 60000) return cached.token;
+  let win = null;
+  try {
+    win = new BrowserWindow({
+      show: false, width: 400, height: 300, skipTaskbar: true,
+      webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
+    });
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 10000);
+      win.webContents.once('did-finish-load', () => { clearTimeout(t); resolve(); });
+      win.loadURL('https://elevenlabs.io/app/voice-library').catch(() => { clearTimeout(t); resolve(); });
+    });
+    const tok = await win.webContents.executeJavaScript(`(async () => {
+      try {
+        const readIdb = () => new Promise((res) => {
+          const req = indexedDB.open('firebaseLocalStorageDb');
+          req.onerror = () => res('');
+          req.onsuccess = () => {
+            try {
+              const db = req.result;
+              if (!db.objectStoreNames.contains('firebaseLocalStorage')) return res('');
+              const tx = db.transaction('firebaseLocalStorage', 'readonly');
+              const store = tx.objectStore('firebaseLocalStorage');
+              const all = store.getAll();
+              all.onsuccess = () => {
+                for (const row of (all.result || [])) {
+                  const t = row?.value?.stsTokenManager?.accessToken;
+                  if (t && String(t).length > 40) return res(String(t));
+                }
+                res('');
+              };
+              all.onerror = () => res('');
+            } catch (_) { res(''); }
+          };
+        });
+        const idbTok = await readIdb();
+        if (idbTok) return idbTok;
+        for (let i = 0; i < localStorage.length; i++) {
+          const v = localStorage.getItem(localStorage.key(i)) || '';
+          if (v.includes('accessToken') && v.includes('stsTokenManager')) {
+            try {
+              const parsed = JSON.parse(v);
+              if (parsed?.stsTokenManager?.accessToken) return String(parsed.stsTokenManager.accessToken);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+      return '';
+    })()`, true).catch(() => '');
+    if (tok && tok.length > 40) {
+      elevenBearerCache.set(part, { token: tok, expAt: Date.now() + 25 * 60 * 1000 });
+      return tok;
+    }
+  } catch (_) {
+  } finally {
+    try { if (win && !win.isDestroyed()) win.destroy(); } catch (_) {}
+  }
+  return '';
+}
+
+ipcMain.handle('elevenlabs:fetchPreviewAudio', async (_e, payload = {}) => {
+  try {
+    const ses = payload.partitionName ? session.fromPartition(String(payload.partitionName)) : null;
+    return await elevenLabsService.fetchPreviewAudioDataUrl(ses, payload.previewUrl || '', { ua: CLEAN_CHROME_UA });
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('studio:pickCustomElements', async () => {
+  try {
+    const pick = await dialog.showOpenDialog(mainWindow, {
+      title: '上传自定义画面叠加元素（支持多选：PNG/JPG/WebP/GIF/MP4/MOV/WebM）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片 / GIF / 视频元素', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'mp4', 'mov', 'webm', 'mkv'] }]
+    });
+    if (pick.canceled || !Array.isArray(pick.filePaths) || pick.filePaths.length === 0) return { ok: false, canceled: true };
+    return { ok: true, filePaths: pick.filePaths };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('elevenlabs:getCatalog', async (_e, payload = {}) => {
+  try {
+    const ses = payload.partitionName ? session.fromPartition(String(payload.partitionName)) : null;
+    const bearerToken = (!payload.apiKey && payload.partitionName) ? await extractElevenLabsBearerFromPartition(payload.partitionName) : '';
+    return await elevenLabsService.fetchVoiceCatalog(ses, payload.filters || {}, { apiKey: payload.apiKey || '', bearerToken, ua: CLEAN_CHROME_UA });
+  } catch (err) { return { ok: false, voices: elevenLabsService.BUILTIN_VOICES, error: err.message || String(err) }; }
+});
+ipcMain.handle('elevenlabs:checkQuota', async (_e, payload = {}) => {
+  try {
+    const ses = payload.partitionName ? session.fromPartition(String(payload.partitionName)) : null;
+    const bearerToken = (!payload.apiKey && payload.partitionName) ? await extractElevenLabsBearerFromPartition(payload.partitionName) : '';
+    return await elevenLabsService.getAccountSubscription(ses, { apiKey: payload.apiKey || '', bearerToken, ua: CLEAN_CHROME_UA });
+  } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('elevenlabs:generate', async (_e, payload = {}) => {
+  try {
+    const ses = payload.partitionName ? session.fromPartition(String(payload.partitionName)) : null;
+    const bearerToken = (!payload.apiKey && payload.partitionName) ? await extractElevenLabsBearerFromPartition(payload.partitionName) : '';
+    const outputDir = String(payload.outputDir || path.join(app.getPath('downloads'), 'VeloX-ElevenLabs-Audio')).trim();
+    const res = await elevenLabsService.generateVoiceoverMp3(ses, { ...payload, outputDir, ffmpegBin: resolveAnyFfmpegBin() }, { apiKey: payload.apiKey || '', bearerToken, ua: CLEAN_CHROME_UA });
+    if (!res || !res.ok) return res;
+    let driveLink = '';
+    const targetFolderUrl = String(payload.targetDriveFolderUrl || '').trim();
+    if (targetFolderUrl && extractDriveFolderId(targetFolderUrl) && loadServiceAccountCreds()) {
+      try {
+        const up = await uploadLocalFileToGoogleDrive({ localFilePath: res.filePath, targetFolderUrl, dateStr: new Date().toISOString().slice(0, 10), requester: String(payload.requester || ''), classifyByDateRequester: false });
+        if (up && up.ok && up.webViewLink) driveLink = up.webViewLink;
+      } catch (_) {}
+    }
+    if (!driveLink) {
+      try { const macUrl = await resolveMacGoogleDriveFileLink(res.filePath, 14000); if (macUrl) driveLink = macUrl; } catch (_) {}
+    }
+    res.driveLink = driveLink;
+    return res;
+  } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('elevenlabs:importVoiceTable', async (_e, payload = {}) => {
+  try {
+    const mode = String(payload.sourceMode || 'excel');
+    const onlyPending = Boolean(payload.onlyPending);
+    let rows = [];
+    if (mode === 'excel') {
+      const fp = String(payload.excelFilePath || '').trim();
+      if (!fp || !fs.existsSync(fp)) return { ok: false, error: '请先选择有效的 Excel (.xlsx) 任务表' };
+      const XLSX = loadXlsxModule();
+      if (!XLSX) return { ok: false, error: '未安装 xlsx 模块' };
+      const wb = XLSX.readFile(fp);
+      const sheetName = (payload.sheetTabName && wb.SheetNames.includes(payload.sheetTabName)) ? payload.sheetTabName : wb.SheetNames[0];
+      rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: '' });
+    } else if (mode === 'gsheet_sa') {
+      const sheetId = extractSpreadsheetId(payload.cloudSheetUrl);
+      if (!sheetId) return { ok: false, error: '请填写有效的 Google 表格链接' };
+      const token = await getGoogleServiceAccountToken();
+      let tabName = String(payload.sheetTabName || '').trim();
+      if (!tabName) {
+        const metaResp = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`, { headers: { Authorization: `Bearer ${token}` } });
+        const metaJson = await metaResp.json().catch(() => ({}));
+        if (!metaResp.ok) return { ok: false, error: `读取表格失败 (${metaResp.status})` };
+        tabName = metaJson?.sheets?.[0]?.properties?.title || 'Sheet1';
+      }
+      const range = `'${tabName.replace(/'/g, "''")}'!A1:Z1000`;
+      const valResp = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(range)}`, { headers: { Authorization: `Bearer ${token}` } });
+      const valJson = await valResp.json().catch(() => ({}));
+      if (!valResp.ok) return { ok: false, error: `读取失败: ${valJson?.error?.message || valResp.status}` };
+      rows = Array.isArray(valJson.values) ? valJson.values : [];
+    } else {
+      const csvUrl = buildGoogleSheetCsvUrl(payload.cloudSheetUrl);
+      if (!csvUrl) return { ok: false, error: '请先填写 Google 表格链接' };
+      const resp = await fetch(csvUrl, { redirect: 'follow', headers: { 'User-Agent': `Velo-X/${app.getVersion()}` } });
+      if (!resp.ok) return { ok: false, error: `拉取表格失败 (HTTP ${resp.status})` };
+      const text = await resp.text();
+      if (text.trim().startsWith('<!DOCTYPE html') || text.trim().startsWith('<html')) return { ok: false, error: '表格未公开，请切换服务账号直连' };
+      rows = parseCsvRows(text).filter((r) => r.some((c) => String(c || '').trim() !== ''));
+    }
+    if (!Array.isArray(rows) || rows.length < 2) return { ok: false, error: '表格为空或缺少数据行' };
+    const headers = rows[0].map((h) => String(h || '').trim().toLowerCase());
+    const findCol = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
+    const idxZh = findCol(['中文文案', '中文', '译文', 'zh']);
+    const idxFr = headers.findIndex((h, hi) => hi !== idxZh && ['外语字幕', '外语文案', '外语', '台词', '文案', '脚本', 'script', 'text'].some((k) => h.includes(k)));
+    const idxAudio = findCol(['人声配音', '人声', '配音链接', '音频', 'audio']);
+    const idxVoicePreset = findCol(['配音预设', '声音预设', '音色', 'voice_preset', 'voice']);
+    const idxVoiceStatus = findCol(['配音状态', '声音状态', '音频状态', 'voice_status', 'tts_status']);
+    const idxOutName = findCol(['输出名', '文件名', '单号', '序号', 'title', 'name']);
+    const tasks = [];
+    for (let i = 1; i < rows.length; i += 1) {
+      const r = rows[i] || [];
+      const zhText = String((idxZh >= 0 ? r[idxZh] : '') || '').trim();
+      const frText = String((idxFr >= 0 ? r[idxFr] : '') || '').trim();
+      if (!frText && !zhText) continue;
+      const vSt = String((idxVoiceStatus >= 0 ? r[idxVoiceStatus] : '') || '').trim().toLowerCase();
+      if (onlyPending && !(vSt === '待配音' || vSt === '待制作' || vSt === 'pending' || vSt === 'todo')) continue;
+      tasks.push({
+        rowNumber: i + 1, zhText, frText: frText || zhText,
+        existingAudio: String((idxAudio >= 0 ? r[idxAudio] : '') || '').trim(),
+        voicePresetName: String((idxVoicePreset >= 0 ? r[idxVoicePreset] : '') || '').trim(),
+        voiceStatusRaw: vSt, outputName: String((idxOutName >= 0 ? r[idxOutName] : '') || '').trim(),
+        tableMeta: {
+          sourceMode: mode, excelFilePath: mode === 'excel' ? String(payload.excelFilePath || '').trim() : '',
+          cloudSheetUrl: mode !== 'excel' ? String(payload.cloudSheetUrl || '').trim() : '',
+          sheetTabName: String(payload.sheetTabName || '').trim(), rowNumber: i + 1,
+          targetFolderUrl: String(payload.targetFolderUrl || '').trim()
+        }
+      });
+    }
+    return { ok: true, tasks };
+  } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('elevenlabs:writeBackVoiceResult', async (_e, payload = {}) => {
+  try {
+    const meta = payload.tableMeta || {}; const mode = String(meta.sourceMode || ''); const rowNumber = Number(meta.rowNumber || 0);
+    const linkVal = String(payload.driveLink || payload.filePath || '').trim();
+    const autoMarkPressPending = Boolean(payload.autoMarkPressPending);
+    if (!mode || rowNumber < 2 || !linkVal) return { ok: false, skipped: true };
+    if (mode === 'excel' && meta.excelFilePath && fs.existsSync(meta.excelFilePath)) {
+      const XLSX = loadXlsxModule(); if (!XLSX) return { ok: false };
+      return await withExcelFileLock(async () => {
+        const wb = XLSX.readFile(meta.excelFilePath);
+        const sheetName = (meta.sheetTabName && wb.SheetNames.includes(meta.sheetTabName)) ? meta.sheetTabName : wb.SheetNames[0];
+        const ws = wb.Sheets[sheetName];
+        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+        if (rows.length >= rowNumber) {
+          const headers = rows[0].map((h) => String(h || '').trim().toLowerCase());
+          const findC = (ks) => headers.findIndex((h) => ks.some((k) => h.includes(k)));
+          const idxAudio = findC(['人声配音', '人声', '配音链接', '音频', 'audio']);
+          const idxVStatus = findC(['配音状态', '声音状态', '音频状态', 'voice_status']);
+          const idxPressStatus = headers.findIndex((h, hi) => hi !== idxVStatus && ['状态', '压制状态', 'status'].some((k) => h.includes(k)));
+          const rIdx = rowNumber - 1;
+          if (idxAudio >= 0) writeCellInPlace(XLSX, ws, rIdx, idxAudio, linkVal, /^https?:\/\//i.test(linkVal) ? linkVal : '');
+          if (idxVStatus >= 0) writeCellInPlace(XLSX, ws, rIdx, idxVStatus, '已配音', '');
+          if (autoMarkPressPending && idxPressStatus >= 0) writeCellInPlace(XLSX, ws, rIdx, idxPressStatus, '待压制', '');
+          const tmp = `${meta.excelFilePath}.velox.tmp.xlsx`; XLSX.writeFile(wb, tmp); fs.renameSync(tmp, meta.excelFilePath);
+          return { ok: true, writtenLink: linkVal };
+        }
+        return { ok: false };
+      });
+    }
+    if (mode === 'gsheet_sa' && meta.cloudSheetUrl) {
+      const sheetId = extractSpreadsheetId(meta.cloudSheetUrl); const token = await getGoogleServiceAccountToken();
+      let tabName = String(meta.sheetTabName || '').trim();
+      if (!tabName) {
+        const metaResp = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`, { headers: { Authorization: `Bearer ${token}` } });
+        const metaJson = await metaResp.json().catch(() => ({}));
+        tabName = metaJson?.sheets?.[0]?.properties?.title || 'Sheet1';
+      }
+      const hdrRange = `'${tabName.replace(/'/g, "''")}'!A1:Z1`;
+      const hdrResp = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(hdrRange)}`, { headers: { Authorization: `Bearer ${token}` } });
+      const hdrJson = await hdrResp.json().catch(() => ({}));
+      const headers = (hdrJson?.values?.[0] || []).map((h) => String(h || '').trim().toLowerCase());
+      const findC = (ks) => headers.findIndex((h) => ks.some((k) => h.includes(k)));
+      const idxAudio = findC(['人声配音', '人声', '配音链接', '音频', 'audio']);
+      const idxVStatus = findC(['配音状态', '声音状态', '音频状态', 'voice_status']);
+      const idxPressStatus = headers.findIndex((h, hi) => hi !== idxVStatus && ['状态', '压制状态', 'status'].some((k) => h.includes(k)));
+      const colLetter = (n) => { let s = ''; let x = n; while (x >= 0) { s = String.fromCharCode((x % 26) + 65) + s; x = Math.floor(x / 26) - 1; } return s; };
+      const updates = [];
+      if (idxAudio >= 0) updates.push({ range: `'${tabName.replace(/'/g, "''")}'!${colLetter(idxAudio)}${rowNumber}`, values: [[linkVal]] });
+      if (idxVStatus >= 0) updates.push({ range: `'${tabName.replace(/'/g, "''")}'!${colLetter(idxVStatus)}${rowNumber}`, values: [['已配音']] });
+      if (autoMarkPressPending && idxPressStatus >= 0) updates.push({ range: `'${tabName.replace(/'/g, "''")}'!${colLetter(idxPressStatus)}${rowNumber}`, values: [['待压制']] });
+      if (updates.length > 0) {
+        await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchUpdate`, {
+          method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data: updates })
+        });
+      }
+      return { ok: true, writtenLink: linkVal };
+    }
+    return { ok: false, skipped: true };
+  } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('elevenlabs:downloadSingle', async (_e, payload = {}) => {
+  try {
+    const src = String(payload.filePath || '').trim();
+    if (!src || !fs.existsSync(src)) return { ok: false, error: '音频文件不存在' };
+    const pick = await dialog.showSaveDialog(mainWindow, {
+      title: '另存配音音频 (.mp3)', defaultPath: path.join(app.getPath('downloads'), path.basename(src)),
+      filters: [{ name: 'MP3 Audio (*.mp3)', extensions: ['mp3'] }]
+    });
+    if (pick.canceled || !pick.filePath) return { ok: false, canceled: true };
+    fs.copyFileSync(src, pick.filePath);
+    return { ok: true, filePath: pick.filePath };
+  } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+ipcMain.handle('elevenlabs:exportBatchCopy', async (_e, payload = {}) => {
+  try {
+    const files = (Array.isArray(payload.filePaths) ? payload.filePaths : []).filter((p) => p && fs.existsSync(p));
+    if (files.length === 0) return { ok: false, error: '没有可下载的有效音频文件' };
+    let destDir = String(payload.destDir || '').trim();
+    if (!destDir) {
+      const pick = await dialog.showOpenDialog(mainWindow, { title: '选择批量保存配音音频的目标文件夹', properties: ['openDirectory', 'createDirectory'] });
+      if (pick.canceled || !pick.filePaths?.[0]) return { ok: false, canceled: true };
+      destDir = pick.filePaths[0];
+    }
+    fs.mkdirSync(destDir, { recursive: true });
+    let copied = 0;
+    for (const src of files) {
+      const base = path.basename(src);
+      let dst = path.join(destDir, base);
+      if (path.resolve(src) === path.resolve(dst)) { copied += 1; continue; }
+      if (fs.existsSync(dst)) dst = path.join(destDir, `${path.basename(base, path.extname(base))}_${Date.now().toString().slice(-3)}${path.extname(base)}`);
+      fs.copyFileSync(src, dst);
+      copied += 1;
+    }
+    return { ok: true, destDir, copied };
+  } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+
+async function downloadMediaFromPartition({ partitionName, mediaUrl, saveDir, filename }) {
+  const urlStr = String(mediaUrl || '').trim();
+  if (!urlStr || !/^https?:\/\//i.test(urlStr)) return { ok: false, error: '无效的媒体下载链接' };
+  const parsed = new URL(urlStr);
+  const h = parsed.hostname.toLowerCase();
+  if (h === 'localhost' || h === '::1' || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) {
+    return { ok: false, error: '安全拦截：禁止下载内网地址' };
+  }
+  const ses = partitionName ? session.fromPartition(String(partitionName)) : session.defaultSession;
+  const resp = await ses.fetch(urlStr, { method: 'GET', credentials: 'include', headers: { 'User-Agent': CLEAN_CHROME_UA, Referer: 'https://muse.ai/' } });
+  if (!resp.ok) return { ok: false, error: `下载失败 (HTTP ${resp.status})` };
+  const ct = String(resp.headers?.get?.('content-type') || '').toLowerCase();
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (buf.length < 512) return { ok: false, error: '下载的文件内容为空或无效' };
+  const targetDir = String(saveDir || path.join(app.getPath('downloads'), 'VeloX-Member-Media')).trim();
+  fs.mkdirSync(targetDir, { recursive: true });
+  let ext = path.extname(parsed.pathname || '').toLowerCase();
+  if (!ext || ext.length > 6) {
+    if (ct.includes('mp4') || ct.includes('video')) ext = '.mp4';
+    else if (ct.includes('webm')) ext = '.webm';
+    else if (ct.includes('png')) ext = '.png';
+    else if (ct.includes('jpeg') || ct.includes('jpg')) ext = '.jpg';
+    else if (ct.includes('webp')) ext = '.webp';
+    else if (ct.includes('mpeg') || ct.includes('mp3')) ext = '.mp3';
+    else ext = '.mp4';
+  }
+  const cleanName = sanitizeFilename(filename || `member_media_${Date.now()}${ext}`);
+  const finalName = path.extname(cleanName) ? cleanName : `${cleanName}${ext}`;
+  let destPath = path.join(targetDir, finalName);
+  if (fs.existsSync(destPath)) destPath = path.join(targetDir, `${path.basename(finalName, path.extname(finalName))}_${Date.now().toString().slice(-4)}${path.extname(finalName)}`);
+  fs.writeFileSync(destPath, buf);
+  return { ok: true, filePath: destPath, filename: path.basename(destPath), bytes: buf.length, contentType: ct };
+}
+ipcMain.handle('muse:downloadMediaUrl', async (_e, payload = {}) => {
+  try { return await downloadMediaFromPartition(payload || {}); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+});
+
+ipcMain.handle('vault:exportKeePassFile', async (_e, payload = {}) => {
+  try {
+    const res = await accountVault.exportToKdbxBytes(payload.password, payload.poolNameMap || {});
+    const defaultName = `VeloX-AccountPool-${new Date().toISOString().slice(0, 10)}.kdbx`;
+    const savePick = await dialog.showSaveDialog(mainWindow, {
+      title: '导出加密 KeePass 数据库 (.kdbx)',
+      defaultPath: path.join(app.getPath('desktop'), defaultName),
+      filters: [{ name: 'KeePass Database (*.kdbx)', extensions: ['kdbx'] }]
+    });
+    if (savePick.canceled || !savePick.filePath) return { ok: false, canceled: true };
+    fs.writeFileSync(savePick.filePath, res.bytes);
+    return { ok: true, filePath: savePick.filePath, count: res.count };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+
+// ===== ⚡ GPU 硬件编码探测 & 🐛 用户问题反馈后台提交 IPC (v0.16.63) =====
+const BUILTIN_FEEDBACK_ENDPOINT = 'https://script.google.com/macros/s/AKfycbwNqZT32StyluSXQYsRda6ohPit2dq11Sv8xAp5ADDfV9czkNqRCp8o5V_OiDSdfyE4cg/exec';
+const BUILTIN_FEEDBACK_SECRET = 'VELOX_FB_2026';
+
+function detectSystemGpuEncoderInfo() {
+  try {
+    const ffBin = resolveLocalFfmpegBinForSubRender();
+    const { spawnSync } = require('child_process');
+    const probe = spawnSync(ffBin, ['-hide_banner', '-encoders'], { encoding: 'utf8', timeout: 7000, windowsHide: true });
+    const out = String(probe.stdout || '') + '\n' + String(probe.stderr || '');
+    const cands = process.platform === 'darwin'
+      ? ['h264_videotoolbox']
+      : (process.platform === 'win32' ? ['h264_nvenc', 'h264_qsv', 'h264_amf'] : ['h264_nvenc', 'h264_vaapi']);
+    for (const enc of cands) {
+      if (new RegExp(`\\b${enc}\\b`).test(out)) {
+        const test = spawnSync(ffBin, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=128x128:d=0.1:r=10', '-c:v', enc, '-f', 'null', '-'], { timeout: 6000, windowsHide: true });
+        if (test.status === 0) return { available: true, encoder: enc, platform: process.platform, arch: process.arch };
+      }
+    }
+  } catch (_) {}
+  return { available: false, encoder: 'libx264 (CPU)', platform: process.platform, arch: process.arch };
+}
+
+ipcMain.handle('studio:detectGpu', () => ({ ok: true, ...detectSystemGpuEncoderInfo() }));
+
+ipcMain.handle('feedback:submit', async (_e, payload = {}) => {
+  try {
+    const category = String(payload.category || '问题报错').trim();
+    const sender = String(payload.sender || '匿名同事').trim();
+    const title = String(payload.title || '').trim();
+    const description = String(payload.description || '').trim();
+    if (!title && !description) return { ok: false, error: '请填写问题标题或详细描述' };
+    const screenshots = Array.isArray(payload.screenshots) ? payload.screenshots.slice(0, 5) : [];
+    const includeLogs = payload.includeLogs !== false;
+    let diagLogs = '';
+    if (includeLogs) {
+      const parts = [];
+      try {
+        const subLog = path.join(app.getPath('userData'), 'subrender-last.log');
+        if (fs.existsSync(subLog)) parts.push('=== subrender-last.log ===\n' + fs.readFileSync(subLog, 'utf8').slice(-2500));
+      } catch (_) {}
+      try {
+        const failedJobs = (studioQueue || []).filter((j) => j.status === 'failed' || j.renderEngine === 'ass-fallback').slice(0, 3);
+        if (failedJobs.length > 0) parts.push('=== recent studio jobs ===\n' + failedJobs.map((j) => `${j.title} | engine=${j.renderEngine || ''} | err=${j.error || j.renderDiag || ''}`).join('\n'));
+      } catch (_) {}
+      diagLogs = parts.join('\n\n').slice(0, 5800);
+    }
+    const gpuInfo = detectSystemGpuEncoderInfo();
+    const bodyObj = {
+      secret: BUILTIN_FEEDBACK_SECRET,
+      category, sender, title: title || description.slice(0, 30), description,
+      screenshots: screenshots.map((s) => ({ base64: String(s.base64 || ''), mimeType: String(s.mimeType || 'image/png') })),
+      version: app.getVersion(),
+      platform: `${process.platform} (${os.release()})`,
+      arch: process.arch,
+      gpu: gpuInfo.encoder,
+      logs: diagLogs
+    };
+    const resp = await fetch(BUILTIN_FEEDBACK_ENDPOINT, {
+      method: 'POST', redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(bodyObj)
+    });
+    const rawTxt = await resp.text().catch(() => '');
+    let parsed = null;
+    try { parsed = JSON.parse(rawTxt); } catch (_) {}
+    if (parsed && parsed.ok) return { ok: true, savedScreenshots: Number(parsed.savedScreenshots || screenshots.length) };
+    if (resp.ok && !parsed) return { ok: true, savedScreenshots: screenshots.length };
+    return { ok: false, error: parsed?.error || `提交失败 (HTTP ${resp.status})` };
+  } catch (err) {
+    return { ok: false, error: `网络提交失败：${err.message || err}` };
+  }
+});
 
 ipcMain.handle('state:get', () => loadState());
 ipcMain.handle('state:save', (_event, nextState) => {
@@ -3144,7 +3881,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.51)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.63)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3165,8 +3902,9 @@ const STUDIO_QUEUE_STATE_FILE = () => path.join(app.getPath('userData'), 'studio
 
 function loadStudioRuntimeSettings() {
   const defaults = {
-    maxConcurrency: 1,
-    whisperAlign: { mode: 'offline', apiKey: '', baseUrl: '', model: '' },
+    maxConcurrency: 2,
+    encoderMode: 'auto',
+    whisperAlign: { mode: 'offline', apiKey: '', baseUrl: '', model: '', apiPool: [] },
     pushAlerts: {
       enabled: false,
       barkUrl: '',
@@ -3188,9 +3926,11 @@ function loadStudioRuntimeSettings() {
     const fp = STUDIO_SETTINGS_FILE();
     if (fs.existsSync(fp)) {
       const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      const mc = Math.max(1, Math.min(4, parseInt(parsed?.maxConcurrency, 10) || 1));
+      const mc = Math.max(1, Math.min(4, parseInt(parsed?.maxConcurrency, 10) || 2));
+      const em = ['auto', 'gpu', 'cpu'].includes(String(parsed?.encoderMode || 'auto').toLowerCase()) ? String(parsed.encoderMode).toLowerCase() : 'auto';
       return {
         maxConcurrency: mc,
+        encoderMode: em,
         whisperAlign: { ...defaults.whisperAlign, ...(parsed?.whisperAlign || {}) },
         pushAlerts: { ...defaults.pushAlerts, ...(parsed?.pushAlerts || {}) },
         schedules: { ...defaults.schedules, ...(parsed?.schedules || {}) }
@@ -3204,8 +3944,11 @@ function saveStudioRuntimeSettings(patch = {}) {
   const cur = loadStudioRuntimeSettings();
   const next = {
     maxConcurrency: patch.maxConcurrency !== undefined
-      ? Math.max(1, Math.min(4, parseInt(patch.maxConcurrency, 10) || 1))
+      ? Math.max(1, Math.min(4, parseInt(patch.maxConcurrency, 10) || 2))
       : cur.maxConcurrency,
+    encoderMode: patch.encoderMode !== undefined
+      ? (['auto', 'gpu', 'cpu'].includes(String(patch.encoderMode).toLowerCase()) ? String(patch.encoderMode).toLowerCase() : 'auto')
+      : (cur.encoderMode || 'auto'),
     whisperAlign: patch.whisperAlign
       ? { ...cur.whisperAlign, ...patch.whisperAlign }
       : cur.whisperAlign,
@@ -3222,7 +3965,7 @@ function saveStudioRuntimeSettings(patch = {}) {
   return next;
 }
 
-// ===== 📱 手机锁屏主动推送（Bark / Telegram Bot v0.16.51） =====
+// ===== 📱 手机锁屏主动推送（Bark / Telegram Bot v0.16.63） =====
 async function sendPushAlertNow(title, body, eventType = 'manual') {
   return { ok: false, skipped: true, error: '当前为纯本地安全版，已移除手机推送模块' };
   const cfg = loadStudioRuntimeSettings().pushAlerts || {};
@@ -3339,15 +4082,15 @@ function ensureStudioQueueLoaded() {
   studioQueue = loadPersistedStudioQueue();
 }
 let studioActiveWorkers = 0;
-let studioMaxConcurrency = 1;
+let studioMaxConcurrency = 2;
 const reservedStudioOutputPaths = new Set();
 
 function getEffectiveStudioMaxConcurrency() {
   try {
     const saved = loadStudioRuntimeSettings();
-    studioMaxConcurrency = saved.maxConcurrency || 1;
+    studioMaxConcurrency = saved.maxConcurrency || 2;
   } catch (_) {}
-  return Math.max(1, Math.min(4, studioMaxConcurrency || 1));
+  return Math.max(1, Math.min(4, studioMaxConcurrency || 2));
 }
 
 function broadcastStudioQueue() {
@@ -3525,7 +4268,7 @@ function runFfmpegLoudnessAndFadeCheck(videoPath, autoFix = false) {
   });
 }
 
-// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.51) =====
+// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.63) =====
 const activeSubRenderJobs = new Map(); // jobId -> { ffmpeg, resolve, reject, win, outPath, totalFrames, pushedFrames }
 
 function resolveLocalFfmpegBinForSubRender() {
@@ -3767,6 +4510,7 @@ ipcMain.handle('subrender:pushFrame', async (_event, payload = {}) => {
   }
   const buf = Buffer.from(payload.frameData);
   rec.pushedFrames += 1;
+  if (typeof rec.resetHeartbeatTimeout === 'function') rec.resetHeartbeatTimeout(60000);
   if (rec.onProgress && rec.totalFrames > 0 && rec.pushedFrames % 15 === 0) {
     rec.onProgress(Math.min(1, rec.pushedFrames / rec.totalFrames));
   }
@@ -3828,18 +4572,18 @@ function renderCloudSubtitleOverlayWithElectron({
 
     let ffmpeg = null;
     let ffErr = '';
+    const renderFps = singleFrameOnly ? fps : Math.min(Number(fps) || 30, 15);
     if (!singleFrameOnly) {
+      // 直接 -c:v copy 零重编码封装透明 PNG 序列，彻底消除 Windows 字幕渲染超时
       const ffArgs = [
         '-y',
         '-hide_banner',
         '-loglevel', 'error',
         '-f', 'image2pipe',
         '-vcodec', 'png',
-        '-framerate', String(fps),
+        '-framerate', String(renderFps),
         '-i', 'pipe:0',
-        '-c:v', 'png',
-        '-pix_fmt', 'rgba',
-        '-r', String(fps),
+        '-c:v', 'copy',
         outMovPath
       ];
       ffmpeg = spawn(ffmpegBin, ffArgs, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
@@ -3885,8 +4629,11 @@ function renderCloudSubtitleOverlayWithElectron({
       });
     };
 
-    const timeoutMs = Math.max(90000, Math.round(duration * 6000) + 45000);
-    const timeoutTimer = setTimeout(() => fail(new Error('Chromium 字幕渲染超时')), timeoutMs);
+    let timeoutTimer = null;
+    const resetHeartbeatTimeout = (ms = 60000) => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      timeoutTimer = setTimeout(() => fail(new Error(`Chromium 字幕渲染超时 (已推进 ${rec.pushedFrames}/${rec.totalFrames} 帧)`)), ms);
+    };
 
     const succeedSingleFrame = () => {
       if (settled) return;
@@ -3908,8 +4655,9 @@ function renderCloudSubtitleOverlayWithElectron({
       singleFrameDataUrl: '',
       succeedSingleFrame,
       outPath: outMovPath,
-      totalFrames: singleFrameOnly ? 1 : Math.max(1, Math.ceil(duration * fps)),
+      totalFrames: singleFrameOnly ? 1 : Math.max(1, Math.ceil(duration * renderFps)),
       pushedFrames: 0,
+      resetHeartbeatTimeout,
       engineUsed: '',
       diagText: '',
       consoleLogs: [],
@@ -3917,6 +4665,7 @@ function renderCloudSubtitleOverlayWithElectron({
       fail
     };
     activeSubRenderJobs.set(jobId, rec);
+    resetHeartbeatTimeout(120000);
 
     if (ffmpeg) {
       ffmpeg.on('error', (err) => fail(err));
@@ -3934,7 +4683,6 @@ function renderCloudSubtitleOverlayWithElectron({
         show: false,
         width,
         height,
-        transparent: true,
         frame: false,
         skipTaskbar: true,
         webPreferences: {
@@ -3960,7 +4708,7 @@ function renderCloudSubtitleOverlayWithElectron({
           jobId,
           width,
           height,
-          fps,
+          fps: renderFps,
           duration,
           segments,
           subtitle,
@@ -5093,6 +5841,7 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
       height: dim.h,
       fps: 30,
       quality: qualityVal,
+      encoderMode: (loadStudioRuntimeSettings().encoderMode || 'auto'),
       motion: String(payload.motion || 'none').toLowerCase(),
       clipPoolOrder: String(payload.clipPoolOrder || 'random').toLowerCase() === 'sequential' ? 'sequential' : 'random',
       clipDefaultSec: Math.max(1, Math.min(300, Number(payload.clipDefaultSec) || 10)),
@@ -5341,17 +6090,50 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
       }
     }
 
-    // 4) Watermarks: multi-language dual text watermark + optional PNG image watermark
+    // 4) Watermarks: multi-language auto-detection + user-defined language watermark library + PNG Logo
     const wm = payload.watermark || {};
     if (wm.enableText) {
+      const customLangs = (wm.customLangs && typeof wm.customLangs === 'object') ? wm.customLangs : {};
+      const detectScriptLangForWatermark = (txt) => {
+        const s = String(txt || '');
+        if (!s.trim()) return wm.defaultLang || 'uk';
+        if (/[іїєґІЇЄҐ]/.test(s)) return 'uk';
+        if (/[а-яА-ЯёЁ]/.test(s)) return 'ru';
+        if (/[぀-ヿ]/.test(s)) return 'ja';
+        if (/[가-힯]/.test(s)) return 'ko';
+        if (/[一-鿿]/.test(s)) return 'zh';
+        if (/[฀-๿]/.test(s)) return 'th';
+        if (/[؀-ۿ]/.test(s)) return 'ar';
+        if (/[ăâđêôơưĂÂĐÊÔƠƯạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/.test(s)) return 'vi';
+        if (/[äöüßÄÖÜ]/.test(s)) return 'de';
+        if (/[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]/.test(s)) return 'pl';
+        if (/[ğşıİöüçĞŞÖÜÇ]/.test(s) && /[ğşıİ]/.test(s)) return 'tr';
+        if (/[řěůčďňťžŘĚŮČĎŇŤŽ]/.test(s) && /[řěů]/.test(s)) return 'cs';
+        if (/[ăâîșțĂÂÎȘȚ]/.test(s) && /[șț]/.test(s)) return 'ro';
+        if (/[ñ¿¡]/.test(s)) return 'es';
+        if (/[ãõçÃÕ]/.test(s)) return 'pt';
+        if (/[éèêëàâùûçœæ]/i.test(s) && /\b(le|la|les|des|est|pour|vous|nous|dans)\b/i.test(s)) return 'fr';
+        if (/[a-zA-Z]{3,}/.test(s)) return 'en';
+        return wm.defaultLang || 'uk';
+      };
       let lang = String(wm.lang || 'auto').toLowerCase();
-      if (lang === 'auto') {
-        if (/[іїєґІЇЄҐ]/.test(scriptText)) lang = 'uk';
-        else if (/[а-яА-ЯёЁ]/.test(scriptText)) lang = 'ru';
-        else lang = wm.defaultLang || 'uk';
+      if (lang === 'auto') lang = detectScriptLangForWatermark(scriptText);
+
+      let trText = '';
+      let blText = '';
+      if (customLangs[lang] && (customLangs[lang].tr || customLangs[lang].bl)) {
+        trText = String(customLangs[lang].tr || '');
+        blText = String(customLangs[lang].bl || '');
+      } else if (lang === 'ru') {
+        trText = wm.ruTr || ''; blText = wm.ruBl || '';
+      } else if (lang === 'uk') {
+        trText = wm.ukTr || ''; blText = wm.ukBl || '';
+      } else if (lang === 'custom') {
+        trText = wm.customTr || ''; blText = wm.customBl || '';
+      } else {
+        trText = wm.customTr || wm.ukTr || '';
+        blText = wm.customBl || wm.ukBl || '';
       }
-      const trText = lang === 'ru' ? (wm.ruTr || '') : (lang === 'custom' ? (wm.customTr || '') : (wm.ukTr || ''));
-      const blText = lang === 'ru' ? (wm.ruBl || '') : (lang === 'custom' ? (wm.customBl || '') : (wm.ukBl || ''));
       if (trText.trim()) {
         taskData.overlays.push({
           id: 'wm_tr_smart',
@@ -5399,6 +6181,34 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
         });
       }
     }
+    // 4.5) User-uploaded custom overlays (multi-select stacking, custom X/Y/scale/opacity, optional black-bg removal, PNG/JPG/WebP/GIF/MP4/MOV/WebM)
+    const userCustomOverlays = Array.isArray(payload.customOverlays) ? payload.customOverlays : [];
+    for (let ci = 0; ci < userCustomOverlays.length; ci += 1) {
+      const co = userCustomOverlays[ci];
+      if (!co || !co.path || !fs.existsSync(co.path)) continue;
+      const isVidOrGif = /\.(mp4|mov|webm|mkv|m4v|avi|gif)$/i.test(co.path);
+      const baseW = Math.max(40, Math.min(dim.w, Number(co.w) || Math.round(dim.w * 0.45)));
+      const baseH = Math.max(40, Math.min(dim.h, Number(co.h) || baseW));
+      const sc = Math.max(0.1, Math.min(3, Number(co.scale) || 1));
+      const xPos = Number.isFinite(Number(co.x)) ? Number(co.x) : Math.round((dim.w - baseW) / 2);
+      const yPos = Number.isFinite(Number(co.y)) ? Number(co.y) : Math.round((dim.h - baseH) / 2);
+      const opVal = Math.max(10, Math.min(255, Math.round((co.opacity !== undefined ? Number(co.opacity) : 100) * 2.55)));
+      taskData.overlays.push({
+        id: `user_custom_ov_${ci}_${Date.now().toString(36)}`,
+        type: isVidOrGif ? 'video' : 'image',
+        content: co.path,
+        path: co.path,
+        x: xPos,
+        y: yPos,
+        w: baseW,
+        h: baseH,
+        scale: sc,
+        opacity: opVal,
+        remove_black: Boolean(co.removeBlack),
+        blend_mode: co.removeBlack ? 'screen' : 'source-over'
+      });
+    }
+
     if (wm.enableImage && wm.imagePath && fs.existsSync(wm.imagePath)) {
       const wmRX = Math.max(40, dim.w - 280);
       const wmBY = Math.max(48, dim.h - 190);
@@ -5454,7 +6264,7 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
   }
 });
 
-// ===== 👁 单帧即时预览 (v0.16.51) =====
+// ===== 👁 单帧即时预览 (v0.16.63) =====
 ipcMain.handle('cloud:pickMultipleFiles', async (_event, payload = {}) => {
   const kind = String(payload.kind || 'video');
   const filtersMap = {
@@ -5734,7 +6544,7 @@ ipcMain.handle('cloud:previewSingleFrame', async (_event, payload = {}) => {
   }
 });
 
-// ===== ⏱ 字幕时间轴预览与微调数据生成 (v0.16.51) =====
+// ===== ⏱ 字幕时间轴预览与微调数据生成 (v0.16.63) =====
 ipcMain.handle('cloud:detectLocalWhisper', async () => {
   try {
     const svc = getCloudWorkbenchService();
@@ -5744,6 +6554,52 @@ ipcMain.handle('cloud:detectLocalWhisper', async () => {
     return { ok: false, available: false, error: '当前内核不支持本机 Whisper 检测' };
   } catch (err) {
     return { ok: false, available: false, error: err.message || String(err) };
+  }
+});
+
+
+ipcMain.handle('cloud:preAlignAndCrossMatchRows', async (_event, payload = {}) => {
+  try {
+    const svc = getCloudWorkbenchService();
+    const rawRows = Array.isArray(payload.rows) ? payload.rows : [];
+    if (rawRows.length === 0) return { ok: false, error: '没有可预对齐的任务行' };
+    const prepared = [];
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const r = rawRows[i] || {};
+      let refMedia = String(r.audioPath || '').trim();
+      if (refMedia && /^https?:\/\//i.test(refMedia)) {
+        try { refMedia = await downloadRemoteCloudMedia(refMedia, 'audio'); } catch (_) { refMedia = ''; }
+      }
+      if (!refMedia) {
+        const poolVids = Array.isArray(r.bgClipPool) ? r.bgClipPool.map((c) => (typeof c === 'string' ? c : c?.path)).filter(Boolean) : [];
+        const vidCand = String(r.videoPath || poolVids.find((p) => !/\.(jpg|jpeg|png|webp|bmp)$/i.test(p)) || '').trim();
+        if (vidCand) {
+          let lv = vidCand;
+          if (/^https?:\/\//i.test(lv)) {
+            try { lv = await downloadRemoteCloudMedia(lv, 'video'); } catch (_) { lv = ''; }
+          }
+          if (lv && fs.existsSync(lv) && typeof svc.probeHasAudioStream === 'function' && svc.probeHasAudioStream(lv)) {
+            refMedia = lv;
+          }
+        }
+      }
+      prepared.push({
+        id: r.id,
+        displayIndex: r.displayIndex || (i + 1),
+        resolvedAudioPath: refMedia,
+        scriptText: String(r.scriptText || '').trim(),
+        zhScriptText: String(r.zhScriptText || '').trim(),
+        srtPath: String(r.srtPath || '').trim()
+      });
+    }
+    const rt = loadStudioRuntimeSettings();
+    const whisperCfg = payload.whisperCfg || rt.whisperAlign || { mode: 'offline', apiPool: [] };
+    return await svc.crossMatchAndPreAlignRows(prepared, {
+      whisperCfg,
+      allowCrossMatch: payload.allowCrossMatch !== false
+    });
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
   }
 });
 
@@ -5783,22 +6639,29 @@ ipcMain.handle('cloud:previewAlignedSegments', async (_event, payload = {}) => {
     }
     const rt = loadStudioRuntimeSettings();
     const whisperCfg = rt.whisperAlign || { mode: 'offline' };
+    let whisperWarn = '';
     if (refMedia && whisperCfg.mode && whisperCfg.mode !== 'offline' && typeof svc.alignScriptWithWhisper === 'function') {
       try {
         const w = await svc.alignScriptWithWhisper(scriptText, refMedia, { whisperCfg });
         if (w && Array.isArray(w.segments) && w.segments.length > 0) {
           return { ok: true, segments: w.segments, duration: w.duration, method: `${alignSourceLabel} · Whisper (${whisperCfg.mode})` };
         }
-      } catch (_) {}
+        whisperWarn = w?.error || `Whisper (${whisperCfg.mode}) 未返回有效词时间`;
+      } catch (e) {
+        whisperWarn = e?.message || String(e);
+      }
+    } else if (!refMedia && whisperCfg.mode && whisperCfg.mode !== 'offline') {
+      whisperWarn = '当前行未检测到人声配音或含音轨视频，已改用时长估算';
     }
     const gen = svc.generateSegmentsFromPlainText(scriptText, refMedia, { targetDuration: Number(payload.durationSec) || 0 });
-    return { ok: true, segments: gen.segments || [], duration: gen.duration || 0, method: `${alignSourceLabel} · ${gen.alignedBySilence ? '停顿智能吸附' : '音节权重'}` };
+    const methodLabel = `${alignSourceLabel} · ${gen.alignedBySilence ? '停顿智能吸附' : '音节权重'}${whisperWarn ? `（⚠️ ${whisperWarn}）` : ''}`;
+    return { ok: true, segments: gen.segments || [], duration: gen.duration || 0, method: methodLabel, warning: whisperWarn };
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }
 });
 
-// ===== 🌐 内置一键公网穿透（托管 cloudflared 进程 v0.16.51） =====
+// ===== 🌐 内置一键公网穿透（托管 cloudflared 进程 v0.16.63） =====
 let cloudflaredProc = null;
 let cloudflaredState = { running: false, publicBaseUrl: '', error: '', startedAt: '' };
 
@@ -5944,7 +6807,7 @@ ipcMain.handle('push:notify', async (_event, payload = {}) => {
   return await sendPushAlertNow(payload.title || 'Velo X 提醒', payload.body || '', payload.eventType || 'manual');
 });
 
-// ===== 🧹 缓存与磁盘空间一键管家 (v0.16.51) =====
+// ===== 🧹 缓存与磁盘空间一键管家 (v0.16.63) =====
 function getCacheBucketDirs() {
   const ud = app.getPath('userData');
   const cs = CLOUD_STYLE_CACHE_DIR();
@@ -6021,7 +6884,7 @@ ipcMain.handle('cache:clean', (_event, payload = {}) => {
   return { ok: true, removedFiles, freedBytes };
 });
 
-// ===== 💾 配置与收藏全量一键同步备份 / 恢复 (v0.16.51) =====
+// ===== 💾 配置与收藏全量一键同步备份 / 恢复 (v0.16.63) =====
 ipcMain.handle('configBackup:exportAll', async () => {
   try {
     const res = await dialog.showSaveDialog(mainWindow, {
@@ -6253,7 +7116,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.51 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.63 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -6316,7 +7179,7 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.51: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 🤖 Velo X v0.16.63: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
  * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
@@ -6334,7 +7197,12 @@ const DEFAULT_LOCAL_CONTROL_PERMISSIONS = {
   poolAction: false,       // 管理共享号池状态/冷却（高风险·默认关闭）
   studioRender: true,      // 启动压制任务、重试与续跑 (/api/studio/render, /retry, /resume)
   studioClear: false,      // 清空压制队列（高风险·默认关闭）
-  mobileControl: true      // 移动端扩展接口（/api/mobile/*）
+  mobileControl: true,     // 移动端扩展接口（/api/mobile/*）
+  readMuseMedia: true,     // 扫描组员/组长对话框中的视频与图片列表
+  downloadMuseMedia: true, // 下载组员/组长对话框中制作完成的视频与图片
+  elevenlabsTts: true,     // 调用 ElevenLabs 配音预设、查额度与生成音频
+  batchEngineControl: true,// 控制云端批量任务表引擎
+  smartPressManage: true   // 读写智能压制工作台任务行与参数
 };
 
 function normalizeLocalControlPermissions(raw = {}) {
@@ -6679,7 +7547,7 @@ function startLocalControlServer() {
     try {
       const perms = normalizeLocalControlPermissions(localControlConfig.permissions);
       const isMobileClient = String(req.headers['x-velo-client'] || '').toLowerCase() === 'mobile-h5';
-      const bypassPermCheck = false; // 纯本地版：所有外部调用均严格校验逐项权限开关
+      const bypassPermCheck = false;
       const requirePerm = (permKey, permLabel) => {
         if (bypassPermCheck) return true;
         if (perms[permKey]) return true;
@@ -6694,7 +7562,7 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           service: 'Velo X Local Control',
-          version: '0.16.51',
+          version: '0.16.63',
           port: cfg.port,
           paused: Boolean(localControlConfig.paused),
           permissions: perms
@@ -7007,6 +7875,57 @@ function startLocalControlServer() {
         return sendJsonRes(res, result?.ok ? 200 : 400, result);
       }
 
+      const mediaMatch = req.method === 'GET' && pathname.match(/^\/api\/account\/([^/]+)\/media$/);
+      if (mediaMatch) {
+        if (!requirePerm('readMuseMedia', '扫描组员对话框视频/图片')) return;
+        const target = decodeURIComponent(mediaMatch[1]);
+        const limit = Number(parsedUrl.searchParams.get('limit') || 20);
+        const wake = parsedUrl.searchParams.get('wake') !== 'false';
+        const result = await sendRendererBridgeCommand('listAccountMedia', { target, limit, wake }, 25000);
+        pushAuditEntry('GET', pathname, `扫描对话框媒体 ${target} (${result?.items?.length || 0}项)`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+      if (req.method === 'POST' && pathname === '/api/account/download-media') {
+        if (!requirePerm('downloadMuseMedia', '下载组员对话框视频/图片')) return;
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('downloadAccountMedia', body, 90000);
+        pushAuditEntry('POST', pathname, `下载组员媒体 ${body.target || ''} -> ${result?.filename || ''}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+      if (req.method === 'GET' && pathname === '/api/elevenlabs/state') {
+        if (!requirePerm('elevenlabsTts', '查询 ElevenLabs 配音预设与任务状态')) return;
+        const result = await sendRendererBridgeCommand('elevenlabsState', {}, 15000);
+        pushAuditEntry('GET', pathname, '读取 ElevenLabs 配音状态', Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+      if (req.method === 'POST' && pathname === '/api/elevenlabs/generate') {
+        if (!requirePerm('elevenlabsTts', '发起 ElevenLabs 音频合成')) return;
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('elevenlabsGenerate', body, 120000);
+        pushAuditEntry('POST', pathname, `ElevenLabs 配音 ${body.presetName || '默认'}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+      if (req.method === 'POST' && pathname === '/api/batch/action') {
+        if (!requirePerm('batchEngineControl', '控制批量云端流水线')) return;
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('mobileBatchAction', body, 45000);
+        pushAuditEntry('POST', pathname, `批量引擎 ${body.op || ''}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+      if (req.method === 'GET' && pathname === '/api/smart-press/rows') {
+        if (!requirePerm('smartPressManage', '读取智能压制工作台任务行')) return;
+        const result = await sendRendererBridgeCommand('smartPressGetRows', {}, 15000);
+        pushAuditEntry('GET', pathname, `读取压制工作台 (${result?.rows?.length || 0}行)`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+      if (req.method === 'POST' && pathname === '/api/smart-press/add-row') {
+        if (!requirePerm('smartPressManage', '向智能压制工作台添加压制行')) return;
+        const body = await readJsonBody(req);
+        const result = await sendRendererBridgeCommand('smartPressAddRow', body, 20000);
+        pushAuditEntry('POST', pathname, `新增压制行 ${body.outputName || body.videoPath || ''}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
+        return sendJsonRes(res, result?.ok ? 200 : 400, result);
+      }
+
       return sendJsonRes(res, 404, {
         ok: false,
         error: `未知接口: ${req.method} ${pathname}`,
@@ -7057,7 +7976,7 @@ function startLocalControlServer() {
     notifyLocalControlStatusChanged();
   });
 
-  const bindHost = '127.0.0.1'; // 纯本地安全版：强制仅监听本机回环 127.0.0.1
+  const bindHost = '127.0.0.1';
   localControlServer.listen(cfg.port, bindHost);
 }
 
@@ -7145,7 +8064,7 @@ app.whenReady().then(() => {
 });
 
 /* ============================================================================
- * 🖼️ Velo X v0.16.51: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
+ * 🖼️ Velo X v0.16.63: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
  * ============================================================================ */
 ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
   try {
@@ -7213,7 +8132,7 @@ ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
 });
 
 /* ============================================================================
- * 🔄 Velo X v0.16.51: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
+ * 🔄 Velo X v0.16.63: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
  * ============================================================================ */
 const BUILTIN_UPDATER_REPO = 'wangming19910213-sudo/velo-x';
 
@@ -7233,7 +8152,7 @@ function getUpdaterConfigFile() {
 }
 
 function loadUpdaterConfig() {
-  const defaults = { repo: BUILTIN_UPDATER_REPO, token: '', autoCheckOnStart: true };
+  const defaults = { repo: BUILTIN_UPDATER_REPO, token: '', autoCheckOnStart: true, skippedVersion: '' };
   try {
     const fp = getUpdaterConfigFile();
     if (fs.existsSync(fp)) {
@@ -7241,7 +8160,8 @@ function loadUpdaterConfig() {
       return {
         repo: normalizeGithubRepo(parsed?.repo),
         token: String(parsed?.token || '').trim(),
-        autoCheckOnStart: parsed?.autoCheckOnStart !== false
+        autoCheckOnStart: parsed?.autoCheckOnStart !== false,
+        skippedVersion: String(parsed?.skippedVersion || '').trim()
       };
     }
   } catch (_) {}
@@ -7249,10 +8169,12 @@ function loadUpdaterConfig() {
 }
 
 function saveUpdaterConfig(cfg = {}) {
+  const prev = loadUpdaterConfig();
   const next = {
-    repo: normalizeGithubRepo(cfg.repo),
-    token: String(cfg.token || '').trim(),
-    autoCheckOnStart: cfg.autoCheckOnStart !== false
+    repo: normalizeGithubRepo(cfg.repo !== undefined ? cfg.repo : prev.repo),
+    token: String(cfg.token !== undefined ? cfg.token : prev.token || '').trim(),
+    autoCheckOnStart: cfg.autoCheckOnStart !== undefined ? Boolean(cfg.autoCheckOnStart) : prev.autoCheckOnStart,
+    skippedVersion: cfg.skippedVersion !== undefined ? String(cfg.skippedVersion || '').trim() : (prev.skippedVersion || '')
   };
   try {
     fs.writeFileSync(getUpdaterConfigFile(), JSON.stringify(next, null, 2), 'utf8');
@@ -7331,43 +8253,37 @@ ipcMain.handle('updater:check', async (_event, override = {}) => {
   const cfg = { ...loadUpdaterConfig(), ...(override || {}) };
   const repo = normalizeGithubRepo(cfg.repo);
   if (!repo || !repo.includes('/')) {
-    return { ok: false, error: '请先填写 GitHub 仓库名（格式：用户名/仓库名）' };
+    return { ok: false, error: '更新服务通道暂不可用' };
   }
   const currentVersion = app.getVersion();
-  const headers = {
-    'User-Agent': `Velo-X/${currentVersion}`,
-    Accept: 'application/vnd.github+json'
-  };
-  if (cfg.token) {
-    headers.Authorization = `Bearer ${cfg.token}`;
-  }
-
+  const headers = { 'User-Agent': `Velo-X/${currentVersion}`, Accept: 'application/vnd.github+json' };
+  if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
   try {
+    let rel = null;
     const resp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers });
-    if (resp.status === 404) {
-      return { ok: false, error: '未找到仓库或暂无 Release（若为私有仓库，请填写 GitHub Token）' };
-    }
-    if (resp.status === 401 || resp.status === 403) {
-      return { ok: false, error: `GitHub 鉴权失败或触发频控 (HTTP ${resp.status})，请检查 Token` };
-    }
-    if (!resp.ok) {
+    if (resp.ok) {
+      rel = await resp.json().catch(() => null);
+    } else if (resp.status === 404) {
+      const listResp = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=10`, { headers });
+      if (listResp.ok) {
+        const arr = await listResp.json().catch(() => []);
+        const valid = (Array.isArray(arr) ? arr : []).filter((r) => r && !r.draft);
+        valid.sort((a, b) => compareSemver(String(b.tag_name || b.name || ''), String(a.tag_name || a.name || '')));
+        rel = valid[0] || null;
+      }
+      if (!rel) return { ok: false, error: '暂未检测到可用更新包，请稍后重试' };
+    } else if (resp.status === 401 || resp.status === 403) {
+      return { ok: false, error: `更新通道请求受限 (HTTP ${resp.status})，请稍后重试` };
+    } else {
       return { ok: false, error: `检查更新失败 (HTTP ${resp.status})` };
     }
-    const rel = await resp.json();
     const latestVersion = String(rel.tag_name || rel.name || '').replace(/^v/i, '').trim();
     const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
     const asset = pickBestReleaseAsset(rel.assets || []);
-
     return {
-      ok: true,
-      hasUpdate,
-      currentVersion,
-      latestVersion,
-      releaseName: rel.name || rel.tag_name || '',
-      body: String(rel.body || '').slice(0, 8000),
-      publishedAt: rel.published_at || '',
-      htmlUrl: rel.html_url || `https://github.com/${repo}/releases`,
-      asset
+      ok: true, hasUpdate, currentVersion, latestVersion, skippedVersion: cfg.skippedVersion || '',
+      releaseName: rel.name || rel.tag_name || `v${latestVersion}`,
+      body: String(rel.body || '').slice(0, 8000), publishedAt: rel.published_at || '', asset
     };
   } catch (err) {
     return { ok: false, error: `网络连接失败：${err.message || err}` };
@@ -7451,7 +8367,7 @@ ipcMain.handle('updater:revealFile', (_event, filePath) => {
 });
 
 /* ============================================================================
- * 🧩 Velo X v0.16.51: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
+ * 🧩 Velo X v0.16.63: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
  * ============================================================================ */
 const loadedExtBySession = new WeakMap(); // Session -> Set<extPath>
 
@@ -7588,7 +8504,7 @@ ipcMain.handle('extensions:remove', (_event, id) => {
 });
 
 /* ============================================================================
- * 📦 Velo X v0.16.51: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
+ * 📦 Velo X v0.16.63: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
  *    + 云端垫图抓取 + 按日期/需求者分类上传至指定 Google Drive 链接 + 外接网页剪辑器管理
  * ============================================================================ */
 let cachedGoogleAccessToken = { token: '', exp: 0, keyEmail: '' };
@@ -8030,7 +8946,10 @@ async function uploadLocalFileToGoogleDrive({ localFilePath, targetFolderUrl, da
     '.webp': 'image/webp',
     '.mp4': 'video/mp4',
     '.webm': 'video/webm',
-    '.mov': 'video/quicktime'
+    '.mov': 'video/quicktime',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4'
   };
   const mimeType = mimeMap[ext] || 'application/octet-stream';
   const fileBuf = fs.readFileSync(localFilePath);

@@ -1204,7 +1204,8 @@
                   for (let f = 0; f < totalFrames; f++) {
                     const tSec = f / fps;
                     let frameBytes = emptyPng;
-                    if (!adventStyle.png && enrichedSegs.length && (tSec < firstStart - 0.35 || tSec > lastEnd + 0.45)) {
+                    const inActiveWindow = enrichedSegs.some((s) => tSec >= (Number(s.start) || 0) - 0.25 && tSec <= (Number(s.end) || 0) + 0.48);
+                    if (!adventStyle.png && enrichedSegs.length && (!inActiveWindow || tSec < firstStart - 0.35 || tSec > lastEnd + 0.45)) {
                       frameBytes = emptyPng;
                     } else {
                       offCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1302,6 +1303,9 @@
 
                 let vkPushedAny = false;
                 try {
+                  const isStaticVkStyle = !hasKinetic && !vStyle.highlight_word && (!vStyle.anim_in_type || vStyle.anim_in_type === 'none' || vStyle.anim_in_type === 'fade');
+                  let lastVkStaticKey = '';
+                  let lastVkStaticBytes = null;
                   for (let f = 0; f < totalFrames; f++) {
                     const tSec = f / fps;
                     let activeSeg = null;
@@ -1313,9 +1317,16 @@
                     }
                     let frameBytes = emptyPng;
                     if (activeSeg) {
-                      drawVkFrameOnOffscreen(activeSeg, tSec);
-                      compositeOffscreenToMain(ctx, offCanvas, width, height, safeAdj, vkAnchor);
-                      frameBytes = await canvasToPngUint8();
+                      const inMidHold = isStaticVkStyle && (tSec - Number(activeSeg.start || 0) > 0.35) && (Number(activeSeg.end || 0) - tSec > 0.35);
+                      const staticKey = inMidHold ? `${activeSeg.start}_${activeSeg.end}_${activeSeg.text}` : '';
+                      if (staticKey && staticKey === lastVkStaticKey && lastVkStaticBytes) {
+                        frameBytes = lastVkStaticBytes;
+                      } else {
+                        drawVkFrameOnOffscreen(activeSeg, tSec);
+                        compositeOffscreenToMain(ctx, offCanvas, width, height, safeAdj, vkAnchor);
+                        frameBytes = await canvasToPngUint8();
+                        if (staticKey) { lastVkStaticKey = staticKey; lastVkStaticBytes = frameBytes; }
+                      }
                     }
                     vkPushedAny = true;
                     await window.subRenderAPI.pushFrame(jobId, frameBytes);

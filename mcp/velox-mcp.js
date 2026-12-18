@@ -239,6 +239,41 @@ const TOOLS = [
     name: 'velox_get_studio_queue',
     description: '查看当前视频压制队列的任务状态与进度。',
     inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'velox_list_member_media',
+    description: '扫描指定组员（或 leader）Muse 对话框中制作完成的视频与图片列表（返回媒体 URL、类型与文件名，供下载）。',
+    inputSchema: { type: 'object', properties: { target: { type: 'string', description: '组员名称（如 S01 / A8）或 leader' }, limit: { type: 'number', description: '最多返回条数，默认 20' }, wake: { type: 'boolean', description: '账号休眠时是否自动唤醒，默认 true' } }, required: ['target'] }
+  },
+  {
+    name: 'velox_download_member_media',
+    description: '将指定组员（或 leader）Muse 对话框里制作完成的视频或图片直接下载到本地目录（复用该组员已登录会话；若不传 url 自动下载最新视频）。',
+    inputSchema: { type: 'object', properties: { target: { type: 'string', description: '组员名称（如 S01 / A8）或 leader' }, url: { type: 'string', description: '可选：指定下载的媒体 URL（留空自动下最新视频）' }, mediaType: { type: 'string', enum: ['video', 'image', 'any'], description: '默认 video' }, saveDir: { type: 'string', description: '可选：本地保存目录' }, filename: { type: 'string', description: '可选：自定义保存文件名' } }, required: ['target'] }
+  },
+  {
+    name: 'velox_elevenlabs_state',
+    description: '查看 ElevenLabs 配音工作台的自定义预设列表、谷歌母号剩余字符额度及最近配音记录。',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'velox_elevenlabs_generate',
+    description: '使用 ElevenLabs 配音预设合成外语配音 MP3，保存到本地云端目录并自动获取 Drive 链接。',
+    inputSchema: { type: 'object', properties: { text: { type: 'string', description: '要朗读的外语文案' }, zhText: { type: 'string', description: '可选中文文案' }, presetName: { type: 'string', description: '可选配音预设名' }, sendToPress: { type: 'boolean', description: '是否自动送入智能压制工作台' } }, required: ['text'] }
+  },
+  {
+    name: 'velox_batch_action',
+    description: '控制云端批量表格流水线（scan / start / stop / clear_done）。',
+    inputSchema: { type: 'object', properties: { op: { type: 'string', description: '操作指令' } }, required: ['op'] }
+  },
+  {
+    name: 'velox_smart_press_rows',
+    description: '读取智能压制工作台当前的任务行列表、预设库及导出目录配置。',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'velox_smart_press_add_row',
+    description: '向智能压制工作台添加一条压制任务行（支持视频/图片、配音、文案与自动入队压制）。',
+    inputSchema: { type: 'object', properties: { videoPath: { type: 'string' }, audioPath: { type: 'string' }, zhScriptText: { type: 'string' }, scriptText: { type: 'string' }, presetName: { type: 'string' }, autoEnqueue: { type: 'boolean' } } }
   }
 ];
 
@@ -283,6 +318,20 @@ async function executeTool(name, args = {}) {
       return await callVeloApi('POST', '/api/studio/render', args);
     case 'velox_get_studio_queue':
       return await callVeloApi('GET', '/api/studio/queue');
+    case 'velox_list_member_media':
+      return await callVeloApi('GET', `/api/account/${encodeURIComponent(args.target || '')}/media?limit=${Number(args.limit || 20)}&wake=${args.wake !== false ? 'true' : 'false'}`);
+    case 'velox_download_member_media':
+      return await callVeloApi('POST', '/api/account/download-media', { target: args.target, url: args.url, mediaType: args.mediaType || 'video', saveDir: args.saveDir, filename: args.filename });
+    case 'velox_elevenlabs_state':
+      return await callVeloApi('GET', '/api/elevenlabs/state');
+    case 'velox_elevenlabs_generate':
+      return await callVeloApi('POST', '/api/elevenlabs/generate', args || {});
+    case 'velox_batch_action':
+      return await callVeloApi('POST', '/api/batch/action', args || {});
+    case 'velox_smart_press_rows':
+      return await callVeloApi('GET', '/api/smart-press/rows');
+    case 'velox_smart_press_add_row':
+      return await callVeloApi('POST', '/api/smart-press/add-row', args || {});
     default:
       return { ok: false, error: `未知工具: ${name}` };
   }
@@ -315,7 +364,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'velox-mcp', version: '0.16.51' }
+          serverInfo: { name: 'velox-mcp', version: '0.16.63' }
         }
       });
     }

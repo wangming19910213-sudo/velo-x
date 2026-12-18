@@ -1,6 +1,6 @@
 {
   "name": "velo-x",
-  "version": "0.16.51",
+  "version": "0.16.63",
   "description": "Velo X 桌面端·纯本地安全版（无手机远程/无公网穿透）",
   "main": "main.js",
   "scripts": {
@@ -29,7 +29,8 @@
       "package.json",
       "build/icon.png",
       "videokit-engine/**/*",
-      "mcp/**/*"
+      "mcp/**/*",
+      "lib/**/*"
     ],
     "win": {
       "target": [

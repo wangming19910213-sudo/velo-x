@@ -1164,8 +1164,8 @@ body.light-mode .waiting-leader-badge {
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: 14px 18px;
-  gap: 12px;
+  padding: 0;
+  gap: 0;
   overflow: hidden;
 }
 #viewStudio.hidden { display: none !important; }
@@ -1502,3 +1502,7 @@ body.v165-compact-mode .member-row:not(.v165-expanded) .row-msg-text {
   background: rgba(99, 102, 241, 0.22);
   border-color: rgba(129, 140, 248, 0.45);
 }
+
+
+/* Global visibility utility (v0.16.62) */
+.hidden { display: none !important; }

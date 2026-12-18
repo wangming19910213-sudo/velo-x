@@ -135,19 +135,46 @@ function classifyCloudItem(rawItem = {}) {
 
 async function fetchCloudCatalog(baseUrl, cacheDir, forceRefresh = false) {
   const base = normalizeBaseUrl(baseUrl);
-  const cacheFile = path.join(cacheDir, 'catalog-slim.json');
+  const hostTag = getHostTag(base);
+  const cacheFile = path.join(cacheDir, `catalog-slim-${hostTag}.json`);
   if (!forceRefresh && fs.existsSync(cacheFile)) {
     try {
       const st = fs.statSync(cacheFile);
-      if (Date.now() - st.mtimeMs < 6 * 60 * 60 * 1000) {
+      if (Date.now() - st.mtimeMs < 2 * 60 * 60 * 1000) {
         return JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
       }
     } catch (_) {}
   }
-  const data = await fetchJson(`${base}/api/v1/items?slim=1&limit=5000`, 25000);
+  const data = await fetchJson(`${base}/api/v1/items?slim=1&limit=5000&page=1`, 25000);
+  const itemsArr = Array.isArray(data?.items) ? [...data.items] : (Array.isArray(data) ? [...data] : []);
+  const reportedTotal = Number(data?.total || data?.count || data?.pagination?.total || 0);
+  const seenCodes = new Set(itemsArr.map((x) => String(x?.code || x?.id || '').toUpperCase()).filter(Boolean));
+  if (reportedTotal > itemsArr.length && itemsArr.length > 0) {
+    const pageSize = itemsArr.length;
+    const maxPages = Math.min(30, Math.ceil(reportedTotal / pageSize) + 1);
+    for (let page = 2; page <= maxPages; page += 1) {
+      try {
+        const nextData = await fetchJson(`${base}/api/v1/items?slim=1&limit=${pageSize}&page=${page}&offset=${(page - 1) * pageSize}`, 20000);
+        const batch = Array.isArray(nextData?.items) ? nextData.items : (Array.isArray(nextData) ? nextData : []);
+        if (batch.length === 0) break;
+        let addedAny = false;
+        for (const it of batch) {
+          const key = String(it?.code || it?.id || '').toUpperCase();
+          if (key && seenCodes.has(key)) continue;
+          if (key) seenCodes.add(key);
+          itemsArr.push(it);
+          addedAny = true;
+        }
+        if (!addedAny || itemsArr.length >= reportedTotal) break;
+      } catch (_) { break; }
+    }
+  }
+  const finalObj = (data && !Array.isArray(data) && typeof data === 'object')
+    ? { ...data, items: itemsArr, total: Math.max(reportedTotal, itemsArr.length) }
+    : { items: itemsArr, total: itemsArr.length };
   fs.mkdirSync(cacheDir, { recursive: true });
-  fs.writeFileSync(cacheFile, JSON.stringify(data), 'utf8');
-  return data;
+  fs.writeFileSync(cacheFile, JSON.stringify(finalObj), 'utf8');
+  return finalObj;
 }
 
 async function fetchCloudFontsIndex(baseUrl, cacheDir) {
@@ -1280,69 +1307,123 @@ function forceAlignLinesToAsrWords(lines, asrWords, totalDur) {
   return segments.length > 0 ? segments : null;
 }
 
-async function transcribeAudioViaWhisperApi(audioPath, whisperCfg = {}, scriptHint = '') {
-  const mode = String(whisperCfg.mode || 'offline');
-  const apiKey = String(whisperCfg.apiKey || '').trim();
-  if (!apiKey) return null;
+function detectWhisperLanguageHint(scriptText = '') {
+  const s = String(scriptText || '');
+  if (!s.trim()) return '';
+  if (/[іїєґІЇЄҐ]/.test(s)) return 'uk';
+  if (/[а-яА-ЯёЁ]/.test(s)) return 'ru';
+  if (/[\u4e00-\u9fff]/.test(s)) return 'zh';
+  if (/[äöüßÄÖÜ]/.test(s)) return 'de';
+  if (/[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]/.test(s)) return 'pl';
+  if (/[ñ¿¡]/.test(s)) return 'es';
+  return '';
+}
 
-  let endpoint = String(whisperCfg.baseUrl || '').trim();
-  let model = String(whisperCfg.model || '').trim();
-  if (mode === 'groq') {
+let _whisperApiRoundRobinCursor = 0;
+
+function collectWhisperApiCandidates(whisperCfg = {}) {
+  const mode = String(whisperCfg.mode || 'offline').toLowerCase();
+  const pool = Array.isArray(whisperCfg.apiPool) ? whisperCfg.apiPool : [];
+  const list = [];
+  for (const item of pool) {
+    if (!item || item.enabled === false) continue;
+    const key = String(item.apiKey || '').trim();
+    if (!key) continue;
+    const prov = String(item.provider || 'groq').toLowerCase();
+    // If user explicitly picked a specific cloud provider (groq/openai/custom), prefer matching entries first, then fallback to others
+    list.push({
+      id: item.id || '',
+      name: String(item.name || prov.toUpperCase()),
+      provider: prov,
+      apiKey: key,
+      baseUrl: String(item.baseUrl || '').trim(),
+      model: String(item.model || '').trim(),
+      priority: (mode === 'multi_api' || prov === mode) ? 0 : 1
+    });
+  }
+  const legacyKey = String(whisperCfg.apiKey || '').trim();
+  if (legacyKey && !list.some((x) => x.apiKey === legacyKey)) {
+    const prov = ['groq', 'openai', 'custom'].includes(mode) ? mode : 'groq';
+    list.push({
+      id: 'legacy_primary',
+      name: `主 Key (${prov.toUpperCase()})`,
+      provider: prov,
+      apiKey: legacyKey,
+      baseUrl: String(whisperCfg.baseUrl || '').trim(),
+      model: String(whisperCfg.model || '').trim(),
+      priority: 0
+    });
+  }
+  if (list.length <= 1) return list;
+  // Sort by priority group, then rotate within priority 0 for round-robin load balancing!
+  const p0 = list.filter((x) => x.priority === 0);
+  const p1 = list.filter((x) => x.priority !== 0);
+  if (p0.length > 1) {
+    const shift = (_whisperApiRoundRobinCursor++) % p0.length;
+    return [...p0.slice(shift), ...p0.slice(0, shift), ...p1];
+  }
+  return [...p0, ...p1];
+}
+
+async function transcribeAudioViaSingleWhisperEndpoint(uploadPath, fileBuf, entry, scriptHint = '') {
+  const prov = String(entry.provider || 'groq').toLowerCase();
+  const apiKey = String(entry.apiKey || '').trim();
+  let endpoint = String(entry.baseUrl || '').trim();
+  let model = String(entry.model || '').trim();
+  if (prov === 'groq') {
     endpoint = endpoint || 'https://api.groq.com/openai/v1/audio/transcriptions';
     model = model || 'whisper-large-v3-turbo';
-  } else if (mode === 'openai') {
-    endpoint = endpoint || 'https://api.openai.com/v1/audio/transcriptions';
+  } else if (prov === 'openai') {
+    endpoint = endpoint || 'https://api.openai.com/openai/v1/audio/transcriptions';
     model = model || 'whisper-1';
   } else {
     endpoint = endpoint || 'https://api.openai.com/v1/audio/transcriptions';
     model = model || 'whisper-1';
   }
+  if (prov === 'openai' && endpoint.includes('/openai/v1/')) {
+    endpoint = 'https://api.openai.com/v1/audio/transcriptions';
+  }
   if (!endpoint.endsWith('/audio/transcriptions')) {
     endpoint = endpoint.replace(/\/+$/, '') + '/audio/transcriptions';
   }
 
-  // Convert video or large audio to lightweight 16kHz mono mp3 before upload
-  const ffmpegBin = resolveBinaryPath('ffmpeg');
-  const tmpMp3 = path.join(require('os').tmpdir(), `velox_asr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp3`);
+  const boundary = `veloxWhisper${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
+  const parts = [];
+  const addField = (name, val) => {
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${val}\r\n`, 'utf8'));
+  };
+  addField('model', model);
+  addField('response_format', 'verbose_json');
+  addField('timestamp_granularities[]', 'word');
+  addField('timestamp_granularities[]', 'segment');
+  const langHint = detectWhisperLanguageHint(scriptHint);
+  if (langHint) addField('language', langHint);
+  if (scriptHint) addField('prompt', String(scriptHint).slice(0, 220));
+  const fname = path.basename(uploadPath);
+  parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fname}"\r\nContent-Type: audio/mpeg\r\n\r\n`, 'utf8'));
+  parts.push(fileBuf);
+  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+  const bodyBuf = Buffer.concat(parts);
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 50000);
   try {
-    const conv = spawnSync(
-      ffmpegBin,
-      ['-y', '-hide_banner', '-loglevel', 'error', '-i', audioPath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '48k', tmpMp3],
-      { timeout: 30000, windowsHide: true }
-    );
-    const uploadPath = (conv.status === 0 && fs.existsSync(tmpMp3) && fs.statSync(tmpMp3).size > 200) ? tmpMp3 : audioPath;
-    const fileBuf = fs.readFileSync(uploadPath);
-    const boundary = `veloxWhisper${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
-
-    const parts = [];
-    const addField = (name, val) => {
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${val}\r\n`, 'utf8'));
-    };
-    addField('model', model);
-    addField('response_format', 'verbose_json');
-    addField('timestamp_granularities[]', 'word');
-    addField('timestamp_granularities[]', 'segment');
-    if (scriptHint) {
-      addField('prompt', String(scriptHint).slice(0, 220));
-    }
-    const fname = path.basename(uploadPath);
-    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fname}"\r\nContent-Type: audio/mpeg\r\n\r\n`, 'utf8'));
-    parts.push(fileBuf);
-    parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
-    const bodyBuf = Buffer.concat(parts);
-
     const resp = await fetch(endpoint, {
       method: 'POST',
+      signal: ctrl.signal,
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': `multipart/form-data; boundary=${boundary}`
       },
       body: bodyBuf
     });
-    if (!resp.ok) return null;
+    clearTimeout(timer);
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => '');
+      return { error: `[${entry.name}] HTTP ${resp.status} ${errTxt.slice(0, 90)}` };
+    }
     const json = await resp.json().catch(() => null);
-    if (!json) return null;
-
+    if (!json) return { error: `[${entry.name}] 返回 JSON 无效` };
     const words = [];
     if (Array.isArray(json.words) && json.words.length > 0) {
       words.push(...json.words);
@@ -1358,9 +1439,41 @@ async function transcribeAudioViaWhisperApi(audioPath, whisperCfg = {}, scriptHi
         }
       }
     }
-    return { words, segments: Array.isArray(json.segments) ? json.segments : [] };
-  } catch (_) {
-    return null;
+    return { words, segments: Array.isArray(json.segments) ? json.segments : [], text: String(json.text || ''), usedApi: entry.name };
+  } catch (err) {
+    clearTimeout(timer);
+    return { error: `[${entry.name}] ${err?.message || err}` };
+  }
+}
+
+async function transcribeAudioViaWhisperApi(audioPath, whisperCfg = {}, scriptHint = '') {
+  const candidates = collectWhisperApiCandidates(whisperCfg);
+  if (candidates.length === 0) {
+    return { error: '未配置任何可用的 Whisper 云端 API Key（请在「🎙️ 人声对齐 / 多API」中添加）' };
+  }
+
+  const ffmpegBin = resolveBinaryPath('ffmpeg');
+  const tmpMp3 = path.join(require('os').tmpdir(), `velox_asr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp3`);
+  try {
+    const conv = spawnSync(
+      ffmpegBin,
+      ['-y', '-hide_banner', '-loglevel', 'error', '-i', audioPath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '48k', tmpMp3],
+      { timeout: 30000, windowsHide: true }
+    );
+    const uploadPath = (conv.status === 0 && fs.existsSync(tmpMp3) && fs.statSync(tmpMp3).size > 200) ? tmpMp3 : audioPath;
+    const fileBuf = fs.readFileSync(uploadPath);
+
+    const errors = [];
+    for (const cand of candidates) {
+      const res = await transcribeAudioViaSingleWhisperEndpoint(uploadPath, fileBuf, cand, scriptHint);
+      if (res && !res.error && (res.words?.length || res.segments?.length)) {
+        return res;
+      }
+      errors.push(res?.error || `[${cand.name}] 无返回结果`);
+    }
+    return { error: `全部 ${candidates.length} 个 Whisper API 均调用失败：${errors.join('；').slice(0, 220)}` };
+  } catch (err) {
+    return { error: `Whisper 音频预处理失败: ${err?.message || err}` };
   } finally {
     try { if (fs.existsSync(tmpMp3)) fs.unlinkSync(tmpMp3); } catch (_) {}
   }
@@ -1445,9 +1558,10 @@ function detectLocalWhisperEnvironment() {
   };
 }
 
-function transcribeAudioViaLocalWhisper(audioPath) {
+function transcribeAudioViaLocalWhisper(audioPath, scriptHint = '') {
   const envInfo = detectLocalWhisperEnvironment();
-  if (!envInfo.available) return null;
+  if (!envInfo.available) return { error: '本机未安装 Whisper (faster-whisper / whisper-cli)，请安装或改用 Groq 云端并填写 Key' };
+  const langHint = detectWhisperLanguageHint(scriptHint);
 
   const outDir = path.join(require('os').tmpdir(), `velox_lw_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`);
   fs.mkdirSync(outDir, { recursive: true });
@@ -1460,14 +1574,15 @@ function transcribeAudioViaLocalWhisper(audioPath) {
         'from faster_whisper import WhisperModel',
         'audio_p, out_p = sys.argv[1], sys.argv[2]',
         'model = WhisperModel("small", device="auto", compute_type="int8")',
-        'segs_iter, _ = model.transcribe(audio_p, word_timestamps=True)',
+        'lang_arg = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None',
+        'segs_iter, _ = model.transcribe(audio_p, word_timestamps=True, language=lang_arg)',
         'segs = []',
         'for s in segs_iter:',
         '  ws = [{"word": w.word, "start": float(w.start), "end": float(w.end)} for w in (s.words or [])]',
         '  segs.append({"start": float(s.start), "end": float(s.end), "text": s.text, "words": ws})',
         'open(out_p, "w", encoding="utf-8").write(json.dumps({"segments": segs}, ensure_ascii=False))'
       ].join('\n');
-      const r = spawnSync(envInfo.pythonBin, ['-c', pyScript, audioPath, outJson], { encoding: 'utf8', timeout: 180000, windowsHide: true });
+      const r = spawnSync(envInfo.pythonBin, ['-c', pyScript, audioPath, outJson, langHint || ''], { encoding: 'utf8', timeout: 180000, windowsHide: true });
       if (r.status === 0 && fs.existsSync(outJson)) {
         const parsed = JSON.parse(fs.readFileSync(outJson, 'utf8'));
         const words = [];
@@ -1523,11 +1638,15 @@ async function alignScriptWithWhisper(scriptText, mediaPath, options = {}) {
   }
   let asr = null;
   if (mode === 'local_whisper') {
-    asr = transcribeAudioViaLocalWhisper(mediaPath);
-  } else if (mode === 'groq' || mode === 'openai' || mode === 'custom') {
+    asr = transcribeAudioViaLocalWhisper(mediaPath, scriptText);
+    if ((!asr || asr.error) && collectWhisperApiCandidates(whisperCfg).length > 0) {
+      asr = await transcribeAudioViaWhisperApi(mediaPath, { ...whisperCfg, mode: 'multi_api' }, scriptText);
+    }
+  } else if (mode === 'multi_api' || mode === 'groq' || mode === 'openai' || mode === 'custom') {
     asr = await transcribeAudioViaWhisperApi(mediaPath, whisperCfg, scriptText);
   }
-  if (!asr || (!asr.words?.length && !asr.segments?.length)) return null;
+  if (asr && asr.error) return { error: asr.error, segments: [] };
+  if (!asr || (!asr.words?.length && !asr.segments?.length)) return { error: 'Whisper 未能从音轨中识别出有效人声词段', segments: [] };
 
   const totalDur = probeMediaDurationSec(mediaPath) || 8;
   const cleanScript = String(scriptText || '').trim();
@@ -1783,6 +1902,311 @@ async function ensureCloudEngineScripts(baseUrl, cacheDir) {
   };
 }
 
+
+function computeAsrScriptMatchScore(asrWords = [], scriptText = '') {
+  const cleanScript = String(scriptText || '').trim();
+  if (!cleanScript || !Array.isArray(asrWords) || asrWords.length === 0) return 0;
+  const sToks = cleanScript.split(/\s+/).map(normAlignToken).filter((t) => t.length >= 2);
+  const aToks = asrWords.map((w) => normAlignToken(w.word || w.text || '')).filter((t) => t.length >= 2);
+  if (sToks.length === 0 || aToks.length === 0) return 0;
+
+  // Token-level soft overlap (exact + fuzzy >= 0.72) in both directions -> F1-like similarity in [0, 1]
+  let hitsS = 0;
+  for (const st of sToks) {
+    let best = 0;
+    for (const at of aToks) {
+      if (st === at) { best = 1; break; }
+      const sim = tokenSimilarity(st, at);
+      if (sim > best) best = sim;
+    }
+    if (best >= 0.72) hitsS += best;
+  }
+  let hitsA = 0;
+  for (const at of aToks) {
+    let best = 0;
+    for (const st of sToks) {
+      if (at === st) { best = 1; break; }
+      const sim = tokenSimilarity(at, st);
+      if (sim > best) best = sim;
+    }
+    if (best >= 0.72) hitsA += best;
+  }
+  const prec = hitsS / sToks.length;
+  const rec = hitsA / aToks.length;
+  if (prec + rec === 0) return 0;
+  return (2 * prec * rec) / (prec + rec);
+}
+
+function buildSegmentsFromAsrTranscript(asr, totalDur = 8) {
+  if (!asr) return { scriptText: '', segments: [] };
+  const rawSegs = Array.isArray(asr.segments) ? asr.segments : [];
+  const rawWords = Array.isArray(asr.words) ? asr.words : [];
+  const segments = [];
+
+  if (rawWords.length > 0) {
+    let curWords = [];
+    const flushWords = () => {
+      if (curWords.length === 0) return;
+      const start = Math.max(0, Number(curWords[0].start) || 0);
+      const end = Math.max(start + 0.2, Number(curWords[curWords.length - 1].end) || start + 0.4);
+      const text = curWords.map((w) => String(w.word || w.text || '').trim()).filter(Boolean).join(' ').replace(/\s+([.,!?;:，。！？；：])/g, '$1').trim();
+      if (text) {
+        segments.push({
+          start: Number(start.toFixed(3)),
+          end: Number(end.toFixed(3)),
+          text,
+          words: curWords.map((w) => ({
+            word: String(w.word || w.text || '').trim(),
+            start: Number(Math.max(start, Number(w.start) || start).toFixed(3)),
+            end: Number(Math.min(end, Math.max((Number(w.start) || start) + 0.05, Number(w.end) || end)).toFixed(3))
+          }))
+        });
+      }
+      curWords = [];
+    };
+
+    for (let i = 0; i < rawWords.length; i += 1) {
+      const w = rawWords[i];
+      const tok = String(w.word || w.text || '').trim();
+      if (!tok) continue;
+      curWords.push(w);
+      const joined = curWords.map((x) => String(x.word || x.text || '').trim()).join(' ');
+      const dur = (Number(w.end) || 0) - (Number(curWords[0].start) || 0);
+      const nextStart = (i + 1 < rawWords.length) ? (Number(rawWords[i + 1].start) || Number(w.end) || 0) : (Number(w.end) || 0);
+      const gap = nextStart - (Number(w.end) || 0);
+      if (/[.!?。！？;]$/.test(tok) && joined.length >= 6) flushWords();
+      else if (/[,，、:：]$/.test(tok) && (joined.length >= 18 || dur >= 2.2)) flushWords();
+      else if (gap >= 0.45 && joined.length >= 8) flushWords();
+      else if (joined.length >= 34 || dur >= 3.6) flushWords();
+    }
+    flushWords();
+  } else if (rawSegs.length > 0) {
+    for (const s of rawSegs) {
+      const text = String(s.text || '').trim();
+      if (!text) continue;
+      const start = Math.max(0, Number(s.start) || 0);
+      const end = Math.max(start + 0.25, Number(s.end) || start + 1);
+      segments.push({ start: Number(start.toFixed(3)), end: Number(end.toFixed(3)), text });
+    }
+  }
+
+  const scriptText = segments.map((s) => s.text).join('\n').trim() || String(asr.text || '').trim();
+  return { scriptText, segments };
+}
+
+async function crossMatchAndPreAlignRows(rows = [], options = {}) {
+  const whisperCfg = options.whisperCfg || { mode: 'offline' };
+  const mode = String(whisperCfg.mode || 'offline').toLowerCase();
+  const hasApiKeys = collectWhisperApiCandidates(whisperCfg).length > 0;
+  const allowCrossMatch = options.allowCrossMatch !== false;
+  const useWhisper = (mode !== 'offline') || hasApiKeys;
+
+  const rowAsr = new Array(rows.length).fill(null);
+  const rowDur = new Array(rows.length).fill(0);
+  const warnings = [];
+  let asrSuccessCount = 0;
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i];
+    const mediaPath = String(r.resolvedAudioPath || '').trim();
+    if (!mediaPath || !fs.existsSync(mediaPath)) continue;
+    rowDur[i] = probeMediaDurationSec(mediaPath) || 8;
+    if (!useWhisper) continue;
+    let asr = null;
+    if (mode === 'local_whisper') {
+      asr = transcribeAudioViaLocalWhisper(mediaPath, '');
+      if ((!asr || asr.error) && hasApiKeys) {
+        asr = await transcribeAudioViaWhisperApi(mediaPath, { ...whisperCfg, mode: 'multi_api' }, '');
+      }
+    } else {
+      asr = await transcribeAudioViaWhisperApi(mediaPath, { ...whisperCfg, mode: (hasApiKeys && mode === 'offline') ? 'multi_api' : mode }, '');
+    }
+    if (asr && !asr.error && ((Array.isArray(asr.words) && asr.words.length > 0) || (Array.isArray(asr.segments) && asr.segments.length > 0))) {
+      if (!Array.isArray(asr.words) || asr.words.length === 0) {
+        asr.words = [];
+        for (const seg of (asr.segments || [])) {
+          const toks = String(seg.text || '').trim().split(/\s+/).filter(Boolean);
+          const s0 = Number(seg.start) || 0;
+          const e0 = Math.max(s0 + 0.15, Number(seg.end) || s0 + 1);
+          const step = (e0 - s0) / Math.max(1, toks.length);
+          toks.forEach((tk, idx) => asr.words.push({ word: tk, start: s0 + idx * step, end: s0 + (idx + 1) * step }));
+        }
+      }
+      rowAsr[i] = asr;
+      asrSuccessCount += 1;
+    } else if (asr && asr.error) {
+      warnings.push(`第 ${r.displayIndex || (i + 1)} 行: ${asr.error}`);
+    }
+  }
+
+  const scriptPool = rows.map((r, idx) => ({
+    origIdx: idx,
+    scriptText: String(r.scriptText || '').trim(),
+    zhScriptText: String(r.zhScriptText || '').trim(),
+    srtPath: String(r.srtPath || '').trim()
+  }));
+
+  const assignedScriptIdx = rows.map((_, i) => i);
+  const matchScores = rows.map(() => 0);
+  const needsAutoTranscribe = rows.map(() => false);
+  const swaps = [];
+  let transcribedCount = 0;
+
+  if (allowCrossMatch && asrSuccessCount > 0) {
+    const audioIndices = rows.map((_, i) => i).filter((i) => rowAsr[i] && rowAsr[i].words.length > 0);
+    const scriptIndices = scriptPool.map((_, j) => j).filter((j) => scriptPool[j].scriptText.length > 0);
+
+    const pairs = [];
+    const selfScore = new Map();
+    for (const ai of audioIndices) {
+      let bestForAudio = 0;
+      for (const sj of scriptIndices) {
+        const score = computeAsrScriptMatchScore(rowAsr[ai].words, scriptPool[sj].scriptText);
+        if (ai === sj) selfScore.set(ai, score);
+        if (score > bestForAudio) bestForAudio = score;
+        pairs.push({ ai, sj, score });
+      }
+      if (bestForAudio < 0.32) needsAutoTranscribe[ai] = true;
+    }
+
+    pairs.sort((a, b) => (b.score + (b.ai === b.sj ? 0.04 : 0)) - (a.score + (a.ai === a.sj ? 0.04 : 0)));
+
+    const usedAudio = new Set();
+    const usedScript = new Set();
+    const matchedMap = new Map();
+
+    for (const p of pairs) {
+      if (usedAudio.has(p.ai) || usedScript.has(p.sj)) continue;
+      if (p.score < 0.32) break;
+      usedAudio.add(p.ai);
+      usedScript.add(p.sj);
+      matchedMap.set(p.ai, p);
+      needsAutoTranscribe[p.ai] = false;
+    }
+
+    const remainingScripts = [];
+    for (let j = 0; j < rows.length; j += 1) {
+      if (!usedScript.has(j)) remainingScripts.push(j);
+    }
+
+    let remPtr = 0;
+    for (let i = 0; i < rows.length; i += 1) {
+      if (matchedMap.has(i)) {
+        const m = matchedMap.get(i);
+        const ownS = selfScore.get(i) || 0;
+        assignedScriptIdx[i] = m.sj;
+        matchScores[i] = m.score;
+        if (m.sj !== i) {
+          swaps.push({
+            toRow: rows[i].displayIndex || (i + 1),
+            fromRow: rows[m.sj].displayIndex || (m.sj + 1),
+            score: Number((m.score * 100).toFixed(0)),
+            oldScore: Number((ownS * 100).toFixed(0))
+          });
+        }
+      } else if (rowAsr[i] && rowAsr[i].words.length > 0) {
+        needsAutoTranscribe[i] = true;
+        assignedScriptIdx[i] = -1;
+        matchScores[i] = 0;
+      } else {
+        if (!usedScript.has(i)) {
+          assignedScriptIdx[i] = i;
+          const idxInRem = remainingScripts.indexOf(i);
+          if (idxInRem >= 0) remainingScripts.splice(idxInRem, 1);
+        } else {
+          assignedScriptIdx[i] = remainingScripts[remPtr++] ?? -1;
+        }
+      }
+    }
+  }
+
+  const results = [];
+  let alignedCount = 0;
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i];
+    const srcIdx = assignedScriptIdx[i];
+    const mediaPath = String(r.resolvedAudioPath || '').trim();
+    const scorePct = Math.round((matchScores[i] || 0) * 100);
+
+    let finalScript = '';
+    let finalZh = '';
+    let finalSrt = '';
+    let movedFromRow = 0;
+    let segments = null;
+    let alignMethod = '';
+    let autoTranscribed = false;
+
+    if (needsAutoTranscribe[i] && rowAsr[i]) {
+      const tr = buildSegmentsFromAsrTranscript(rowAsr[i], rowDur[i] || 8);
+      if (tr.scriptText && tr.segments.length > 0) {
+        finalScript = tr.scriptText;
+        finalZh = r.zhScriptText || '';
+        finalSrt = '';
+        segments = tr.segments;
+        autoTranscribed = true;
+        transcribedCount += 1;
+        alignedCount += 1;
+        alignMethod = `📝 所有行无匹配 · 已自动转录纠错并逐字对齐 (${tr.segments.length}句)`;
+      }
+    }
+
+    if (!autoTranscribed) {
+      const picked = srcIdx >= 0 ? scriptPool[srcIdx] : { scriptText: '', zhScriptText: '', srtPath: '' };
+      finalScript = picked.scriptText;
+      finalZh = picked.zhScriptText;
+      finalSrt = picked.srtPath;
+      movedFromRow = (srcIdx >= 0 && srcIdx !== i) ? (rows[srcIdx]?.displayIndex || (srcIdx + 1)) : 0;
+
+      if (finalScript && mediaPath && fs.existsSync(mediaPath)) {
+        if (rowAsr[i] && rowAsr[i].words.length > 0) {
+          const lines = splitPlainTextIntoLines(finalScript, options);
+          const forced = forceAlignLinesToAsrWords(lines, rowAsr[i].words, rowDur[i] || 8);
+          if (forced && forced.length > 0) {
+            segments = forced;
+            alignMethod = movedFromRow
+              ? `🔀 从第${movedFromRow}行跨行纠偏 + 逐字对齐 (${scorePct}%)`
+              : `🎯 Whisper 逐字逐句对齐 (${scorePct || 99}%)`;
+            alignedCount += 1;
+          }
+        }
+        if (!segments) {
+          const gen = generateSegmentsFromPlainText(finalScript, mediaPath, { targetDuration: rowDur[i] || 0 });
+          if (gen && Array.isArray(gen.segments) && gen.segments.length > 0) {
+            segments = gen.segments;
+            alignMethod = gen.alignedBySilence ? '🎵 离线停顿预对齐' : '⏱ 音节时长预对齐';
+            alignedCount += 1;
+          }
+        }
+      }
+    }
+
+    results.push({
+      rowId: r.id,
+      rowIndex: i,
+      scriptText: finalScript,
+      zhScriptText: finalZh,
+      srtPath: finalSrt,
+      movedFromRow,
+      autoTranscribed,
+      matchScore: scorePct,
+      segments,
+      alignMethod
+    });
+  }
+
+  return {
+    ok: true,
+    usedWhisper: asrSuccessCount > 0,
+    asrSuccessCount,
+    alignedCount,
+    transcribedCount,
+    swaps,
+    results,
+    warning: warnings.slice(0, 3).join(' | ')
+  };
+}
+
 module.exports = {
   DEFAULT_CLOUD_BASE,
   CLOUD_MIRRORS,
@@ -1805,6 +2229,8 @@ module.exports = {
   generateSegmentsFromPlainText,
   detectLocalWhisperEnvironment,
   alignScriptWithWhisper,
+  computeAsrScriptMatchScore,
+  crossMatchAndPreAlignRows,
   segmentsToSrt,
   parseSrtFileToSegments,
   scanMediaItemsInDir,

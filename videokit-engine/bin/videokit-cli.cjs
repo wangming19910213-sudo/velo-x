@@ -936,7 +936,7 @@ function resolveTaskEngine(task, subConfig = {}, overlays = [], cliArgs = {}, ta
     if (Array.isArray(overlays)) {
         for (const ov of overlays) {
             if (!ov || typeof ov !== 'object') continue;
-            const bm = String(ov.blend_mode || 'source-over').toLowerCase();
+            const bm = String(ov.blend_mode || (ov.remove_black ? 'screen' : 'source-over')).toLowerCase();
             if (bm !== 'source-over' && bm !== 'normal') {
                 wysiwygReasons.push(`overlay_blend_mode=${bm}`);
                 break;
@@ -1097,7 +1097,7 @@ function validateTaskFile(taskFilePath, cliArgs = {}) {
     if (contentVideoPath) assertFileExistsAndNonEmpty(contentVideoPath, 'contentVideoPath', taskId);
 
         const clipDefaultSec = Math.max(1, Math.min(300, Number(task.clipDefaultSec) || 10));
-    const clipPoolOrder = String(task.clipPoolOrder || 'random').toLowerCase() === 'sequential' ? 'sequential' : 'random';
+    const clipPoolOrder = String(task.clipPoolOrder || 'sequential').toLowerCase() === 'random' ? 'random' : 'sequential';
     const allowedClipTrans = new Set(['fade', 'hblur', 'fadewhite', 'none']);
     const clipTransition = allowedClipTrans.has(String(task.clipTransition || 'fade').toLowerCase())
         ? String(task.clipTransition || 'fade').toLowerCase()
@@ -1399,6 +1399,7 @@ function validateTaskFile(taskFilePath, cliArgs = {}) {
         clipDefaultSec,
         clipPoolOrder,
         clipTransition,
+        encoderMode: ['auto', 'gpu', 'cpu'].includes(String(task.encoderMode || 'auto').toLowerCase()) ? String(task.encoderMode || 'auto').toLowerCase() : 'auto',
         contentVideoPath,
         audioPath,
         bgmPath,
@@ -1581,7 +1582,63 @@ function isImagePath(filePath) {
  * Build FFmpeg command arguments for a validated task plan.
  * Executes inside `tempDir` so ASS and fonts paths are simple relative names (`subtitles.ass`, `fonts`).
  */
-function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
+let _cachedHwEncoder = undefined;
+function detectHardwareH264Encoder(ffmpegBin) {
+    if (_cachedHwEncoder !== undefined) return _cachedHwEncoder;
+    _cachedHwEncoder = null;
+    try {
+        const probe = spawnSync(ffmpegBin, ['-hide_banner', '-encoders'], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+        const out = String(probe.stdout || '') + '\n' + String(probe.stderr || '');
+        const cands = process.platform === 'darwin'
+            ? ['h264_videotoolbox']
+            : (process.platform === 'win32' ? ['h264_nvenc', 'h264_qsv', 'h264_amf'] : ['h264_nvenc', 'h264_vaapi']);
+        for (const enc of cands) {
+            if (new RegExp(`\\b${enc}\\b`).test(out)) {
+                const test = spawnSync(
+                    ffmpegBin,
+                    ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=128x128:d=0.1:r=10', '-c:v', enc, '-f', 'null', '-'],
+                    { timeout: 6000, windowsHide: true }
+                );
+                if (test.status === 0) {
+                    _cachedHwEncoder = enc;
+                    return _cachedHwEncoder;
+                }
+            }
+        }
+    } catch (_) {}
+    return _cachedHwEncoder;
+}
+
+function buildVideoCodecArgs(quality, encoderMode, hwEncoder) {
+    const useGpu = (encoderMode !== 'cpu') && Boolean(hwEncoder);
+    if (useGpu) {
+        if (hwEncoder === 'h264_videotoolbox') {
+            const qv = quality === 'high' ? '70' : (quality === 'low' ? '54' : '64');
+            return ['-c:v', 'h264_videotoolbox', '-q:v', qv, '-prio_speed', '1', '-allow_sw', '1'];
+        }
+        if (hwEncoder === 'h264_nvenc') {
+            const cq = quality === 'high' ? '19' : (quality === 'low' ? '26' : '22');
+            return ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'll', '-rc', 'vbr', '-cq', cq, '-b:v', '0'];
+        }
+        if (hwEncoder === 'h264_qsv') {
+            const gq = quality === 'high' ? '20' : (quality === 'low' ? '26' : '23');
+            return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', gq];
+        }
+        if (hwEncoder === 'h264_amf') {
+            const qp = quality === 'high' ? '20' : (quality === 'low' ? '26' : '23');
+            return ['-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp_i', qp, '-qp_p', qp];
+        }
+    }
+    const cpuPresets = {
+        high: { crf: '18', preset: 'superfast' },
+        medium: { crf: '20', preset: 'ultrafast' },
+        low: { crf: '24', preset: 'ultrafast' },
+    };
+    const q = cpuPresets[quality] || cpuPresets.medium;
+    return ['-c:v', 'libx264', '-preset', q.preset, '-crf', q.crf, '-threads', '0'];
+}
+
+function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null, overrideCodecArgs = null) {
     const {
         width,
         height,
@@ -1812,9 +1869,12 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
                 continue;
             }
 
-            const isImg = isImagePath(ovPath);
+            const isGif = /\.gif$/i.test(ovPath);
+            const isImg = !isGif && isImagePath(ovPath);
             if (isImg) {
                 inputs.push('-loop', '1', '-framerate', String(fps), '-t', durStr, '-i', ovPath);
+            } else if (isGif) {
+                inputs.push('-ignore_loop', '0', '-t', durStr, '-i', ovPath);
             } else {
                 const isWebm = /\.webm$/i.test(ovPath);
                 if (ov.no_loop === true) {
@@ -2074,9 +2134,7 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
         '-filter_complex', filterComplex,
         '-map', '[vout]',
         '-map', '[aout]',
-        '-c:v', 'libx264',
-        '-preset', q.preset,
-        '-crf', q.crf,
+        ...(Array.isArray(overrideCodecArgs) ? overrideCodecArgs : buildVideoCodecArgs(quality, plan.encoderMode || 'auto', null)),
         '-pix_fmt', 'yuv420p',
         '-r', String(fps),
         '-c:a', 'aac',
@@ -2314,7 +2372,14 @@ async function renderReelsTask(taskFilePath, cliArgs = {}, isBatch = false) {
     }
 
     const tmpOutputPath = `${outputPath}.tmp`;
-    const ffmpegArgs = buildFFmpegArgs(plan, tmpOutputPath, tempDir);
+    const reqEncMode = String(plan.encoderMode || 'auto').toLowerCase();
+    const detectedHw = reqEncMode === 'cpu' ? null : detectHardwareH264Encoder(binaries.ffmpeg);
+    const activeCodecArgs = buildVideoCodecArgs(plan.quality, reqEncMode, detectedHw);
+    const cpuFallbackCodecArgs = buildVideoCodecArgs(plan.quality, 'cpu', null);
+    let ffmpegArgs = buildFFmpegArgs(plan, tmpOutputPath, tempDir, activeCodecArgs);
+    if (detectedHw) {
+        logStderr(`[videokit-cli] Hardware GPU encoder enabled: ${detectedHw}`);
+    }
 
     if (cliArgs.dryRun) {
         logStderr(`[videokit-cli] [dry-run] [engine=${engine} reason=${engineReason}] ${binaries.ffmpeg} ${ffmpegArgs.map(a => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`);
@@ -2388,12 +2453,12 @@ async function renderReelsTask(taskFilePath, cliArgs = {}, isBatch = false) {
         }
     }
 
-    return new Promise((resolve, reject) => {
+    const runFfmpegAttempt = (argsToRun, isGpuAttempt) => new Promise((resolve, reject) => {
         let timedOut = false;
         let lastProgressPercent = -1;
         let stderrTail = '';
 
-        const child = spawn(binaries.ffmpeg, ffmpegArgs, {
+        const child = spawn(binaries.ffmpeg, argsToRun, {
             cwd: tempDir,
             stdio: ['ignore', 'ignore', 'pipe'],
             windowsHide: true,
@@ -2470,9 +2535,13 @@ async function renderReelsTask(taskFilePath, cliArgs = {}, isBatch = false) {
             }
 
             if (code !== 0) {
+                const lastLines = stderrTail.trim().split(/\r?\n/).slice(-5).join(' | ');
+                if (isGpuAttempt) {
+                    cleanupTmpOutput();
+                    return reject({ __gpuFallback: true, detail: lastLines });
+                }
                 cleanupTmpOutput();
                 cleanupTemp();
-                const lastLines = stderrTail.trim().split(/\r?\n/).slice(-5).join(' | ');
                 return reject(
                     new CLIError(
                         'RENDER_FAILED',
@@ -2545,6 +2614,18 @@ async function renderReelsTask(taskFilePath, cliArgs = {}, isBatch = false) {
             });
         });
     });
+
+    if (detectedHw) {
+        return runFfmpegAttempt(ffmpegArgs, true).catch((err) => {
+            if (err && err.__gpuFallback) {
+                logStderr(`[videokit-cli] GPU encoder (${detectedHw}) failed, auto-retrying on fast CPU libx264: ${err.detail || ''}`);
+                const cpuArgs = buildFFmpegArgs(plan, tmpOutputPath, tempDir, cpuFallbackCodecArgs);
+                return runFfmpegAttempt(cpuArgs, false);
+            }
+            throw err;
+        });
+    }
+    return runFfmpegAttempt(ffmpegArgs, false);
 }
 
 /**
