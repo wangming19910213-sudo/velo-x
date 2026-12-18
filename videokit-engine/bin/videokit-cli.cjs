@@ -1096,12 +1096,29 @@ function validateTaskFile(taskFilePath, cliArgs = {}) {
         : null;
     if (contentVideoPath) assertFileExistsAndNonEmpty(contentVideoPath, 'contentVideoPath', taskId);
 
-    const bgClipPool = hasBgClipPool
-        ? task.bgClipPool.map((p, idx) => {
-            const resolved = resolveTaskPath(p, taskDir, `bgClipPool[${idx}]`, taskId);
-            assertFileExistsAndNonEmpty(resolved, `bgClipPool[${idx}]`, taskId);
-            return resolved;
-        })
+        const clipDefaultSec = Math.max(1, Math.min(300, Number(task.clipDefaultSec) || 10));
+    const clipPoolOrder = String(task.clipPoolOrder || 'random').toLowerCase() === 'sequential' ? 'sequential' : 'random';
+    const allowedClipTrans = new Set(['fade', 'hblur', 'fadewhite', 'none']);
+    const clipTransition = allowedClipTrans.has(String(task.clipTransition || 'fade').toLowerCase())
+        ? String(task.clipTransition || 'fade').toLowerCase()
+        : 'fade';
+    const bgClipPool = Array.isArray(task.bgClipPool)
+        ? task.bgClipPool
+            .map((entry) => {
+                if (typeof entry === 'string') {
+                    const rp = resolveTaskPath(entry, taskDir, 'bgClipPool', taskId);
+                    return (rp && fs.existsSync(rp)) ? { path: rp, durationSec: clipDefaultSec } : null;
+                }
+                if (entry && typeof entry === 'object' && entry.path) {
+                    const rp = resolveTaskPath(entry.path, taskDir, 'bgClipPool', taskId);
+                    const d = Number(entry.durationSec);
+                    return (rp && fs.existsSync(rp))
+                        ? { path: rp, durationSec: (Number.isFinite(d) && d >= 1 && d <= 300) ? d : clipDefaultSec }
+                        : null;
+                }
+                return null;
+            })
+            .filter(Boolean)
         : [];
 
     // Validate audio & BGM
@@ -1379,6 +1396,9 @@ function validateTaskFile(taskFilePath, cliArgs = {}) {
         motion: String(task.motion || 'none').toLowerCase(),
         bgPath,
         bgClipPool,
+        clipDefaultSec,
+        clipPoolOrder,
+        clipTransition,
         contentVideoPath,
         audioPath,
         bgmPath,
@@ -1570,6 +1590,9 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
         motion,
         bgPath,
         bgClipPool,
+        clipDefaultSec,
+        clipPoolOrder,
+        clipTransition,
         contentVideoPath,
         audioPath,
         bgmPath,
@@ -1618,46 +1641,96 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null) {
     const adSuffix = adVideoChain ? `,${adVideoChain}` : '';
 
     if (bgClipPool && bgClipPool.length > 0) {
+        const defSec = Math.max(1, Math.min(300, Number(clipDefaultSec) || 10));
+        const poolItems = bgClipPool.map((c) => {
+            if (typeof c === 'string') return { path: c, durationSec: defSec };
+            return {
+                path: c.path,
+                durationSec: Math.max(1, Math.min(300, Number(c.durationSec) || defSec))
+            };
+        });
+
+        const trMode = String(clipTransition || 'fade').toLowerCase();
+        const useXfade = trMode !== 'none' && poolItems.length >= 1;
+        const baseTransDur = useXfade ? 0.75 : 0;
+
         const expandedClips = [];
         let accDur = 0;
         let safetyCounter = 0;
-        const imgClipSec = Math.max(2.5, Math.min(6, targetDuration / Math.max(1, bgClipPool.length)));
-        while (accDur < targetDuration && safetyCounter < 200) {
-            for (const clipPath of bgClipPool) {
-                expandedClips.push(clipPath);
-                const clipDur = isImagePath(clipPath)
-                    ? imgClipSec
-                    : (probeMediaDuration(binaries.ffprobe, clipPath) || 5.0);
-                accDur += clipDur;
+        const shuffleCopy = (arr, prevPath) => {
+            const cp = [...arr];
+            for (let i = cp.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [cp[i], cp[j]] = [cp[j], cp[i]];
+            }
+            if (cp.length > 1 && prevPath && cp[0].path === prevPath) {
+                [cp[0], cp[1]] = [cp[1], cp[0]];
+            }
+            return cp;
+        };
+
+        while (accDur < targetDuration + baseTransDur && safetyCounter < 160) {
+            const lastPath = expandedClips.length > 0 ? expandedClips[expandedClips.length - 1].path : '';
+            const round = (clipPoolOrder === 'sequential') ? poolItems : shuffleCopy(poolItems, lastPath);
+            for (const item of round) {
+                const clipDur = Math.max(1.2, Number(item.durationSec) || defSec);
+                expandedClips.push({ path: item.path, durationSec: clipDur });
+                const overlap = (expandedClips.length > 1 && useXfade) ? Math.min(baseTransDur, clipDur * 0.35) : 0;
+                accDur += (clipDur - overlap);
                 safetyCounter++;
-                if (accDur >= targetDuration || safetyCounter >= 200) break;
+                if (accDur >= targetDuration + 0.1 || safetyCounter >= 160) break;
             }
         }
 
-        const concatLabels = [];
+        const clipLabels = [];
+        const clipDurs = [];
         for (let i = 0; i < expandedClips.length; i++) {
-            const clipPath = expandedClips[i];
+            const clip = expandedClips[i];
+            const clipPath = clip.path;
+            const cDur = Math.max(1.2, Number(clip.durationSec) || defSec);
+            const cDurStr = cDur.toFixed(3);
+            clipDurs.push(cDur);
+
             if (isImagePath(clipPath)) {
-                inputs.push('-loop', '1', '-framerate', String(fps), '-t', imgClipSec.toFixed(2), '-i', clipPath);
+                inputs.push('-loop', '1', '-framerate', String(fps), '-t', cDurStr, '-i', clipPath);
                 const idx = inputIdx++;
                 let clipMotion = `${fitScaleExpr},setsar=1,fps=${fps}`;
                 if (motion === 'zoom_in' || motion === 'ken_burns') {
-                    const totalF = Math.max(1, Math.round(imgClipSec * fps));
+                    const totalF = Math.max(1, Math.round(cDur * fps));
                     clipMotion = `${fitScaleExpr},zoompan=z='min(1+0.12*on/${totalF},1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps},setsar=1`;
                 }
-                filterParts.push(`[${idx}:v]${clipMotion}${adSuffix},format=yuv420p[vclip${i}]`);
+                filterParts.push(`[${idx}:v]${clipMotion}${adSuffix},trim=duration=${cDurStr},setpts=PTS-STARTPTS,settb=1/${fps},format=yuv420p[vclip${i}]`);
             } else {
-                inputs.push('-i', clipPath);
+                inputs.push('-stream_loop', '-1', '-t', cDurStr, '-i', clipPath);
                 const idx = inputIdx++;
+                if (i === 0 && primaryVideoInputIdx < 0) primaryVideoInputIdx = idx;
                 const spdF = adSpeed ? ',setpts=PTS/1.02' : '';
-                filterParts.push(`[${idx}:v]${fitScaleExpr}${spdF},setsar=1,fps=${fps}${adSuffix},format=yuv420p[vclip${i}]`);
+                filterParts.push(`[${idx}:v]${fitScaleExpr}${spdF},setsar=1,fps=${fps}${adSuffix},trim=duration=${cDurStr},setpts=PTS-STARTPTS,settb=1/${fps},format=yuv420p[vclip${i}]`);
             }
-            concatLabels.push(`[vclip${i}]`);
+            clipLabels.push(`[vclip${i}]`);
         }
 
-        filterParts.push(
-            `${concatLabels.join('')}concat=n=${expandedClips.length}:v=1:a=0,trim=duration=${durStr},setpts=PTS-STARTPTS,format=yuv420p[vbase]`
-        );
+        if (expandedClips.length === 1) {
+            filterParts.push(`[vclip0]trim=duration=${durStr},setpts=PTS-STARTPTS,format=yuv420p[vbase]`);
+        } else if (useXfade) {
+            let prevLabel = 'vclip0';
+            let curTimelineDur = clipDurs[0];
+            for (let i = 1; i < expandedClips.length; i++) {
+                const td = Math.max(0.25, Math.min(0.8, curTimelineDur * 0.3, clipDurs[i] * 0.3));
+                const offset = Math.max(0.1, curTimelineDur - td);
+                const outLabel = (i === expandedClips.length - 1) ? 'vxf_last' : `vxf${i}`;
+                filterParts.push(
+                    `[${prevLabel}][vclip${i}]xfade=transition=${trMode}:duration=${td.toFixed(3)}:offset=${offset.toFixed(3)},settb=1/${fps},format=yuv420p[${outLabel}]`
+                );
+                prevLabel = outLabel;
+                curTimelineDur = offset + clipDurs[i];
+            }
+            filterParts.push(`[${prevLabel}]trim=duration=${durStr},setpts=PTS-STARTPTS,format=yuv420p[vbase]`);
+        } else {
+            filterParts.push(
+                `${clipLabels.join('')}concat=n=${expandedClips.length}:v=1:a=0,trim=duration=${durStr},setpts=PTS-STARTPTS,format=yuv420p[vbase]`
+            );
+        }
     } else {
         const primaryVisual = contentVideoPath || bgPath;
         if (isImagePath(primaryVisual)) {

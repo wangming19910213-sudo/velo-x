@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('deskAPI', {
   selectFolder: () => ipcRenderer.invoke('dialog:selectFolder'),
   saveChatGptImage: (payload) => ipcRenderer.invoke('chatgpt:saveImage', payload),
   fetchBridgeRefImages: (payload) => ipcRenderer.invoke('bridge:fetchRefImages', payload),
+  fetchBridgeImageDataUrl: (payload) => ipcRenderer.invoke('bridge:fetchImageDataUrl', payload),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   openInViewer: (payload) => ipcRenderer.invoke('viewer:openUrl', payload),
   setKeepAwake: (enabled) => ipcRenderer.invoke('power:setKeepAwake', enabled),

@@ -1,6 +1,6 @@
 {
   "name": "velo-x",
-  "version": "0.16.49",
+  "version": "0.16.51",
   "description": "Velo X 桌面端·纯本地安全版（无手机远程/无公网穿透）",
   "main": "main.js",
   "scripts": {
