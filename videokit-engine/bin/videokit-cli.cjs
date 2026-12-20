@@ -1143,16 +1143,10 @@ function validateTaskFile(taskFilePath, cliArgs = {}) {
             if (!seg || typeof seg !== 'object') {
                 throw new CLIError('INVALID_SCHEMA', `segments[${idx}] must be an object`, EXIT_CODES.VALIDATION_ERROR, taskId);
             }
-            const start = Number(seg.start);
-            const end = Number(seg.end);
-            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= end) {
-                throw new CLIError(
-                    'INVALID_SEGMENT_TIME',
-                    `Invalid segment time at segments[${idx}]: start=${seg.start}, end=${seg.end} (must satisfy 0 <= start < end)`,
-                    EXIT_CODES.VALIDATION_ERROR,
-                    taskId
-                );
-            }
+            const rawStart = Number(seg.start);
+            const rawEnd = Number(seg.end);
+            const start = (Number.isFinite(rawStart) && rawStart >= 0) ? rawStart : 0;
+            const end = (Number.isFinite(rawEnd) && rawEnd > start) ? rawEnd : Number((start + 0.6).toFixed(3));
             return {
                 start,
                 end,
@@ -1166,29 +1160,51 @@ function validateTaskFile(taskFilePath, cliArgs = {}) {
         segments = parseSRTContent(srtContent, taskId);
         for (let idx = 0; idx < segments.length; idx++) {
             const seg = segments[idx];
-            if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end) || seg.start < 0 || seg.start >= seg.end) {
-                throw new CLIError(
-                    'INVALID_SEGMENT_TIME',
-                    `Invalid SRT segment time at index ${idx + 1}: start=${seg.start}, end=${seg.end}`,
-                    EXIT_CODES.VALIDATION_ERROR,
-                    taskId
-                );
-            }
+            if (!Number.isFinite(seg.start) || seg.start < 0) seg.start = idx > 0 ? Number(segments[idx - 1].end) + 0.02 : 0;
+            if (!Number.isFinite(seg.end) || seg.end <= seg.start) seg.end = Number((seg.start + 0.6).toFixed(3));
         }
     }
 
-    // Check segment ordering and overlap
-    for (let i = 1; i < segments.length; i++) {
-        const prev = segments[i - 1];
+    // Auto-repair any overlapping or out-of-order subtitle segments (prevents SEGMENT_OVERLAP crashes on malformed SRT / Whisper chunk resets!)
+    for (let i = 0; i < segments.length; i++) {
         const curr = segments[i];
-        if (curr.start < prev.end - 0.001) {
-            throw new CLIError(
-                'SEGMENT_OVERLAP',
-                `Subtitle segment ${i} (start=${curr.start}s) overlaps with previous segment ${i - 1} (end=${prev.end}s)`,
-                EXIT_CODES.VALIDATION_ERROR,
-                taskId
-            );
+        let st = Number(curr.start);
+        let en = Number(curr.end);
+        if (!Number.isFinite(st) || st < 0) st = i > 0 ? Number(segments[i - 1].end) + 0.02 : 0;
+        if (!Number.isFinite(en) || en <= st) en = st + 0.6;
+        if (i > 0) {
+            const prev = segments[i - 1];
+            if (st < prev.end - 0.001) {
+                const overlap = prev.end - st;
+                const origDur = Math.max(0.35, Math.min(6.0, en - st));
+                if (overlap <= 1.5 && (st - prev.start) >= 0.25) {
+                    prev.end = Number(st.toFixed(3));
+                    if (Array.isArray(prev.words)) {
+                        prev.words.forEach((w) => {
+                            if (Number(w.end) > prev.end) w.end = prev.end;
+                            if (Number(w.start) > prev.end) w.start = Math.max(prev.start, prev.end - 0.05);
+                        });
+                    }
+                } else {
+                    const shift = (prev.end + 0.02) - st;
+                    st = Number((prev.end + 0.02).toFixed(3));
+                    en = Number(Math.max(st + 0.25, en > st ? en : st + origDur).toFixed(3));
+                    if (Array.isArray(curr.words)) {
+                        curr.words = curr.words.map((w) => {
+                            const ws = Number.isFinite(Number(w.start)) ? Number(w.start) + shift : st;
+                            const we = Number.isFinite(Number(w.end)) ? Number(w.end) + shift : ws + 0.1;
+                            return {
+                                ...w,
+                                start: Number(Math.max(st, Math.min(en, ws)).toFixed(3)),
+                                end: Number(Math.max(st, Math.min(en, Math.max(ws + 0.04, we))).toFixed(3))
+                            };
+                        });
+                    }
+                }
+            }
         }
+        curr.start = Number(st.toFixed(3));
+        curr.end = Number(Math.max(st + 0.12, en).toFixed(3));
     }
 
     // Check ffmpeg/ffprobe availability

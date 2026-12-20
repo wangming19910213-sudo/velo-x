@@ -27,6 +27,14 @@ let state = null;
 let currentView = 'commander';
 let activeGroupId = 'all';
 let activeAccount = null;
+let openDetailTabIds = [];
+let previewDetailTabId = '';
+const pinnedDetailTabIds = new Set();
+const DETAIL_MAX_UNPINNED_TABS = 5;
+let detailSidebarCollapsed = false;
+let detailSidebarFilter = 'all';
+let detailSidebarGroupId = 'all';
+let poppedOutMemberIds = new Set();
 let editingCloudAccount = null;
 let editingCloudProfileId = null;
 let contextTarget = null;
@@ -329,6 +337,7 @@ const qpCancelBtn = document.getElementById('qpCancelBtn');
 const qpConfirmBtn = document.getElementById('qpConfirmBtn');
 const activeSessionCounter = document.getElementById('activeSessionCounter');
 const maxActiveInput = document.getElementById('maxActiveInput');
+const maxActiveUnlimitedChk = document.getElementById('maxActiveUnlimitedChk');
 const wakeCurrentGroupBtn = document.getElementById('wakeCurrentGroupBtn');
 const sleepAllBtn = document.getElementById('sleepAllBtn');
 const clearCacheBtn = document.getElementById('clearCacheBtn');
@@ -663,6 +672,7 @@ const contextMenuEl = document.getElementById('contextMenu');
 const ctxPinBtnEl = document.getElementById('ctxPinBtn');
 const ctxRenameBtnEl = document.getElementById('ctxRenameBtn');
 const ctxWakeSleepBtnEl = document.getElementById('ctxWakeSleepBtn');
+const ctxPopoutBtnEl = document.getElementById('ctxPopoutBtn');
 const ctxCloudBtnEl = document.getElementById('ctxCloudBtn');
 const ctxDeleteBtnEl = document.getElementById('ctxDeleteBtn');
 const renameModalEl = document.getElementById('renameModal');
@@ -1141,6 +1151,70 @@ function getGroupCloudProfile(groupId) {
   return state.cloudProfiles.find((p) => p.groupId === groupId) || getDefaultCloudProfile();
 }
 
+function getGoogleCloudAccounts() {
+  if (!Array.isArray(state?.googleCloudAccounts) || state.googleCloudAccounts.length === 0) {
+    if (state) {
+      state.googleCloudAccounts = [{
+        id: 'gc_primary',
+        label: '软件主邮箱',
+        email: '',
+        partition: 'persist:velox_google_primary',
+        sheetUrl: '',
+        driveFolderUrl: '',
+        isPrimary: true,
+        lastLoginAt: 0
+      }];
+    } else {
+      return [];
+    }
+  }
+  if (!state.googleCloudAccounts.some((x) => x.isPrimary)) {
+    state.googleCloudAccounts[0].isPrimary = true;
+  }
+  return state.googleCloudAccounts;
+}
+
+function getPrimaryGoogleAccount() {
+  const list = getGoogleCloudAccounts();
+  return list.find((x) => x.isPrimary) || list[0] || null;
+}
+
+function getEffectiveGoogleAccountForMember(acc) {
+  const list = getGoogleCloudAccounts();
+  const primary = getPrimaryGoogleAccount();
+  const chosenId = String(acc?.cloud?.googleAccountId || '').trim();
+  if (chosenId === 'self') {
+    return { mode: 'self', id: 'self', label: '组员独立自登', email: '', partition: getPartitionForAccount(acc.id), account: null };
+  }
+  if (chosenId && chosenId !== 'primary') {
+    const exact = list.find((g) => g.id === chosenId);
+    if (exact) return { mode: 'assigned', ...exact, account: exact };
+  }
+  if (primary) {
+    return { mode: 'primary', ...primary, account: primary };
+  }
+  return { mode: 'self', id: 'self', label: '未设主邮箱', email: '', partition: getPartitionForAccount(acc.id), account: null };
+}
+
+async function syncMemberGoogleAccount(acc, silent = true) {
+  if (!acc || !window.deskAPI?.googleCloudSyncToMember) return { ok: false };
+  const effGc = getEffectiveGoogleAccountForMember(acc);
+  if (effGc.mode === 'self' || !effGc.partition) return { ok: true, skipped: true };
+  const targetPart = getPartitionForAccount(acc.id);
+  const res = await window.deskAPI.googleCloudSyncToMember({
+    sourcePartition: effGc.partition,
+    targetPartition: targetPart
+  }).catch((e) => ({ ok: false, error: e.message }));
+  if (!silent) {
+    if (res && res.ok) {
+      showToast(`✅ 已将「${effGc.email || effGc.label}」登录态同步到组员「${acc.name}」，现在可直接在 Muse 内绑定云端与表格！`, 4000);
+    } else {
+      showToast(`⚠️ ${res?.error || '同步邮箱登录态失败'}`, 4200);
+    }
+  }
+  return res || { ok: false };
+}
+
 function getEffectiveCloudForAccount(acc) {
   const c = acc.cloud || { mode: 'auto' };
   const def = getDefaultCloudProfile();
@@ -1165,10 +1239,11 @@ function getEffectiveCloudForAccount(acc) {
     }
   }
   const matched = getGroupCloudProfile(acc.groupId);
+  const effGc = getEffectiveGoogleAccountForMember(acc);
   return {
-    sourceLabel: matched ? matched.name : '未配置',
-    sheetUrl: matched?.sheetUrl || '',
-    driveFolderUrl: matched?.driveFolderUrl || '',
+    sourceLabel: matched ? matched.name : (effGc.email || effGc.label || '未配置'),
+    sheetUrl: matched?.sheetUrl || effGc.account?.sheetUrl || '',
+    driveFolderUrl: matched?.driveFolderUrl || effGc.account?.driveFolderUrl || '',
     appsScriptUrl: matched?.appsScriptUrl || def.appsScriptUrl || ''
   };
 }
@@ -1187,7 +1262,7 @@ function getStatusPillInfo(acc, isAwake) {
 }
 
 function updateSummaryCounters() {
-  activeSessionCounter.textContent = `${webviewMap.size} / ${getMaxActiveSessions()}`;
+  activeSessionCounter.textContent = `${webviewMap.size} / ${isUnlimitedActiveSessions() ? '♾️' : getMaxActiveSessions()}`;
   const list = getFilteredAccounts();
   const awakeInGroup = list.filter((a) => webviewMap.has(a.id)).length;
   accountCountEl.textContent = `共 ${list.length} 名组员 · 当前唤醒 ${awakeInGroup} 名`;
@@ -1220,6 +1295,15 @@ function patchEntityRowDOM(itemObj, isLeader = false) {
     row.classList.toggle('has-unread', Boolean(itemObj.hasUnread));
     const wb = row.querySelector('.waiting-leader-badge');
     if (wb) wb.classList.toggle('hidden', !waitingLeaderMemberIds.has(itemObj.id));
+    const popBtn = row.querySelector('.member-popout-btn');
+    if (popBtn) {
+      const popped = poppedOutMemberIds.has(itemObj.id);
+      popBtn.classList.toggle('is-popped', popped);
+      popBtn.textContent = popped ? '🪟 切到独立窗' : '🪟 独立窗';
+    }
+    if (detailModalEl && !detailModalEl.classList.contains('hidden') && typeof renderDetailWorkspaceChrome === 'function') {
+      renderDetailWorkspaceChrome();
+    }
     if (typeof renderGroups === 'function') {
       renderGroups();
     }
@@ -1258,16 +1342,36 @@ function patchEntityRowDOM(itemObj, isLeader = false) {
 }
 
 /* ================= 按需唤醒 & 并发控制 ================= */
+function isUnlimitedActiveSessions() {
+  const raw = state?.settings?.maxActiveSessions;
+  return raw === 0 || raw === '0' || raw === 'unlimited';
+}
+
 function getMaxActiveSessions() {
+  if (isUnlimitedActiveSessions()) return 999999;
   const val = Number(state?.settings?.maxActiveSessions ?? 20);
-  return Math.max(1, Math.min(30, Number.isFinite(val) ? val : 20));
+  return Math.max(1, Math.min(999, Number.isFinite(val) ? val : 20));
+}
+
+function syncMaxActiveUI() {
+  const unlim = isUnlimitedActiveSessions();
+  if (maxActiveUnlimitedChk) maxActiveUnlimitedChk.checked = unlim;
+  if (maxActiveInput) {
+    maxActiveInput.value = unlim ? '0' : String(getMaxActiveSessions());
+    maxActiveInput.disabled = unlim;
+    maxActiveInput.style.opacity = unlim ? '0.5' : '1';
+  }
 }
 
 function sleepSessionById(id, silent = false) {
   const entry = webviewMap.get(id);
   if (!entry) return false;
 
-  if (activeAccount && activeAccount.id === id) closeAccountDetail();
+  if (openDetailTabIds.includes(id)) {
+    closeDetailTab(id);
+  } else if (activeAccount && activeAccount.id === id) {
+    closeAccountDetail();
+  }
   if (entry.el && entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
   webviewMap.delete(id);
 
@@ -1293,6 +1397,7 @@ function sleepSessionById(id, silent = false) {
 }
 
 function evictLruIfNeeded(incomingId) {
+  if (isUnlimitedActiveSessions()) return;
   const maxAllowed = getMaxActiveSessions();
   if (webviewMap.has(incomingId) || webviewMap.size < maxAllowed) return;
 
@@ -4150,10 +4255,22 @@ function buildMemberRowElement(acc) {
     }
   });
 
+  const popoutBtn = document.createElement('button');
+  popoutBtn.type = 'button';
+  const isPopped = poppedOutMemberIds.has(acc.id);
+  popoutBtn.className = `btn-ghost member-popout-btn${isPopped ? ' is-popped' : ''}`;
+  popoutBtn.textContent = isPopped ? '🪟 切到独立窗' : '🪟 独立窗';
+  popoutBtn.title = '一键弹出为独立系统窗口（可同时多开多个组员，不挡住配音/压制界面）';
+  popoutBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    popoutMemberWindow(acc);
+  });
+
   const expandBtn = document.createElement('button');
   expandBtn.type = 'button';
   expandBtn.className = 'btn-secondary';
-  expandBtn.textContent = '放大查看 ↗';
+  expandBtn.textContent = '多标签打开 ↗';
+  expandBtn.title = '在多标签放大工作台打开该组员（可同时开多个标签并从左侧秒切）';
   expandBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     openAccountDetail(acc);
@@ -4165,6 +4282,7 @@ function buildMemberRowElement(acc) {
   actions.appendChild(flowBtn);
   actions.appendChild(cloudBtn);
   actions.appendChild(syncBtn);
+  actions.appendChild(popoutBtn);
   actions.appendChild(expandBtn);
 
   header.appendChild(identity);
@@ -4658,9 +4776,171 @@ function resetCloudProfileForm() {
   cpSaveProfileBtn.textContent = '添加为新方案';
 }
 
+async function renderGoogleCloudAccountsSection() {
+  const box = document.getElementById('gcAccountsList');
+  if (!box) return;
+  const list = getGoogleCloudAccounts();
+  const statusMap = {};
+  for (const g of list) {
+    try {
+      const st = await window.deskAPI?.googleCloudCheckStatus?.({ partition: g.partition });
+      statusMap[g.id] = Boolean(st && st.loggedIn);
+    } catch (_) {
+      statusMap[g.id] = false;
+    }
+  }
+  box.innerHTML = list.map((g) => {
+    const isOn = Boolean(statusMap[g.id]);
+    const isPrim = Boolean(g.isPrimary);
+    return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:8px;background:rgba(30,41,59,0.65);border:1px solid ${isPrim ? 'rgba(56,189,248,0.6)' : 'rgba(148,163,184,0.2)'};font-size:12px;">
+      <div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:3px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          ${isPrim ? '<span class="badge" style="font-size:10px;color:#fde68a;background:rgba(251,191,36,0.18);">⭐ 软件主邮箱</span>' : ''}
+          <strong>${escapeHtml(g.label || 'Google 邮箱')}</strong>
+          ${g.email ? `<span style="color:#7dd3fc;">${escapeHtml(g.email)}</span>` : '<span class="muted">（登录后自动识别邮箱）</span>'}
+          <span class="badge" style="font-size:10px;color:${isOn ? '#4ade80' : '#f87171'};background:${isOn ? 'rgba(74,222,128,0.14)' : 'rgba(248,113,113,0.14)'};">${isOn ? '🟢 已登录' : '⚪ 未登录'}</span>
+        </div>
+        ${(g.driveFolderUrl || g.sheetUrl) ? `<div class="muted" style="font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${g.driveFolderUrl ? `云端：${escapeHtml(g.driveFolderUrl)} ` : ''}${g.sheetUrl ? `表格：${escapeHtml(g.sheetUrl)}` : ''}</div>` : ''}
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap;flex-shrink:0;">
+        <button type="button" class="btn-primary xs-btn" data-gc-login="${escapeHtml(g.id)}">🌐 ${isOn ? '切换/查看' : '登录邮箱'}</button>
+        ${!isPrim ? `<button type="button" class="btn-secondary xs-btn" data-gc-setprim="${escapeHtml(g.id)}" style="color:#fde68a;">⭐ 设为主邮箱</button>` : ''}
+        <button type="button" class="btn-ghost xs-btn" data-gc-opendrive="${escapeHtml(g.id)}">📂 云端</button>
+        ${list.length > 1 ? `<button type="button" class="btn-danger xs-btn" data-gc-del="${escapeHtml(g.id)}">删</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+
+  box.querySelectorAll('[data-gc-login]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const g = list.find((x) => x.id === btn.getAttribute('data-gc-login'));
+      if (!g) return;
+      await window.deskAPI?.googleCloudOpenLoginWindow?.({
+        accountId: g.id,
+        partition: g.partition,
+        label: g.email || g.label,
+        startUrl: 'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fdrive.google.com%2Fdrive%2Fmy-drive'
+      });
+      showToast(`🌐 已打开「${g.label}」Google 登录窗，登录成功后关闭窗口即自动保存并同步到组员！`, 4500);
+    });
+  });
+  box.querySelectorAll('[data-gc-setprim]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-gc-setprim');
+      list.forEach((x) => { x.isPrimary = x.id === id; });
+      await persist();
+      renderGoogleCloudAccountsSection();
+      const prim = getPrimaryGoogleAccount();
+      showToast(`⭐ 已将「${prim?.email || prim?.label}」设为软件主邮箱！所有默认组员将自动使用该邮箱`, 4000);
+    });
+  });
+  box.querySelectorAll('[data-gc-opendrive]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const g = list.find((x) => x.id === btn.getAttribute('data-gc-opendrive'));
+      if (!g) return;
+      window.deskAPI?.openInViewer?.({
+        url: g.driveFolderUrl || 'https://drive.google.com/drive/my-drive',
+        partition: g.partition,
+        title: `📂 ${g.email || g.label} · Google Drive`
+      });
+    });
+  });
+  box.querySelectorAll('[data-gc-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-gc-del');
+      state.googleCloudAccounts = list.filter((x) => x.id !== id);
+      if (!state.googleCloudAccounts.some((x) => x.isPrimary) && state.googleCloudAccounts[0]) {
+        state.googleCloudAccounts[0].isPrimary = true;
+      }
+      await persist();
+      renderGoogleCloudAccountsSection();
+      showToast('已删除该 Google 邮箱配置');
+    });
+  });
+}
+
+document.getElementById('gcAddAccountBtn')?.addEventListener('click', async () => {
+  const lbl = (document.getElementById('gcNewLabelInput')?.value || '').trim();
+  const em = (document.getElementById('gcNewEmailInput')?.value || '').trim();
+  const drv = (document.getElementById('gcNewDriveInput')?.value || '').trim();
+  const sht = (document.getElementById('gcNewSheetInput')?.value || '').trim();
+  const list = getGoogleCloudAccounts();
+  const newId = `gc_${Date.now()}`;
+  const item = {
+    id: newId,
+    label: lbl || (em ? em.split('@')[0] : `Google邮箱#${list.length + 1}`),
+    email: em,
+    partition: `persist:velox_google_${newId}`,
+    driveFolderUrl: drv,
+    sheetUrl: sht,
+    isPrimary: false,
+    lastLoginAt: 0
+  };
+  list.push(item);
+  ['gcNewLabelInput', 'gcNewEmailInput', 'gcNewDriveInput', 'gcNewSheetInput'].forEach((fid) => {
+    const el = document.getElementById(fid);
+    if (el) el.value = '';
+  });
+  await persist();
+  renderGoogleCloudAccountsSection();
+  await window.deskAPI?.googleCloudOpenLoginWindow?.({
+    accountId: item.id,
+    partition: item.partition,
+    label: item.email || item.label
+  });
+  showToast(`➕ 已添加「${item.label}」并弹出 Google 登录窗，登录后即可分配给任意组员`, 4500);
+});
+
+document.getElementById('gcSyncPrimaryAllBtn')?.addEventListener('click', async () => {
+  const prim = getPrimaryGoogleAccount();
+  if (!prim) return showToast('⚠️ 请先配置软件主邮箱');
+  const targets = (state?.accounts || []).filter((a) => {
+    const gid = String(a?.cloud?.googleAccountId || '').trim();
+    return !gid || gid === 'primary' || gid === prim.id;
+  });
+  if (targets.length === 0) return showToast('暂无使用默认主邮箱的组员');
+  let okCnt = 0;
+  let lastErr = '';
+  for (const acc of targets) {
+    const r = await syncMemberGoogleAccount(acc, true);
+    if (r && r.ok) okCnt += 1;
+    else if (r?.error) lastErr = r.error;
+  }
+  if (okCnt > 0) {
+    showToast(`✅ 已将主邮箱「${prim.email || prim.label}」同步到 ${okCnt}/${targets.length} 个 Muse 组员（不掉 Muse 登录）`, 4500);
+  } else {
+    showToast(`⚠️ ${lastErr || '请先点「🌐 登录邮箱」完成主邮箱登录'}`, 4500);
+  }
+});
+
+window.deskAPI?.onGoogleCloudLoginWindowClosed?.(async (info) => {
+  if (!info || !info.partition) return;
+  const list = getGoogleCloudAccounts();
+  const hit = list.find((g) => (info.accountId && g.id === info.accountId) || g.partition === info.partition);
+  if (hit) {
+    if (info.email) hit.email = info.email;
+    if (info.loggedIn) hit.lastLoginAt = Date.now();
+    await persist();
+  }
+  renderGoogleCloudAccountsSection();
+  if (info.loggedIn && hit) {
+    // 登录完成后自动把该邮箱同步给所有已绑定该邮箱的 Muse 组员！
+    const targets = (state?.accounts || []).filter((a) => {
+      const eff = getEffectiveGoogleAccountForMember(a);
+      return eff.mode !== 'self' && eff.partition === hit.partition;
+    });
+    for (const acc of targets) {
+      await syncMemberGoogleAccount(acc, true);
+    }
+    showToast(`✅ 邮箱「${hit.email || hit.label}」已保存登录态并自动同步到 ${targets.length} 名绑定组员！`, 4200);
+  }
+});
+
 function renderCloudProfilesModal() {
   shareLeaderGoogleToggle.checked = state.settings.shareLeaderGoogleForViewer !== false;
   cloudAutoSyncToggle.checked = Boolean(state.settings.autoSyncToSheet);
+  renderGoogleCloudAccountsSection();
   cloudProfilesList.innerHTML = '';
 
   state.cloudProfiles.forEach((p) => {
@@ -4781,7 +5061,7 @@ importBackupBtn.addEventListener('click', async () => {
     const ids = Array.from(webviewMap.keys());
     ids.forEach((id) => sleepSessionById(id, true));
     state = res.state;
-    maxActiveInput.value = String(getMaxActiveSessions());
+    syncMaxActiveUI();
     applyThemeAndDecor();
     fullRender();
     backupModal.classList.add('hidden');
@@ -4798,18 +5078,22 @@ function updateMemberCloudModalPreview() {
   mcProfilePickerWrap.classList.toggle('hidden', mode !== 'profile');
   mcCustomFields.classList.toggle('hidden', mode !== 'custom');
 
+  const googleAccountId = document.getElementById('mcGoogleAccountSelect')?.value || '';
   const tempAcc = {
     ...editingCloudAccount,
     cloud: {
       mode,
       profileId: mcProfileSelect.value,
+      googleAccountId,
       sheetUrl: mcSheetUrl.value.trim(),
       driveFolderUrl: mcDriveUrl.value.trim(),
       appsScriptUrl: mcAppsScriptUrl.value.trim()
     }
   };
   const eff = getEffectiveCloudForAccount(tempAcc);
+  const effGc = getEffectiveGoogleAccountForMember(tempAcc);
   mcEffectivePreview.innerHTML = `
+    <div><b>绑定 Google 邮箱：</b><span style="color:#7dd3fc;">${escapeHtml(effGc.email || effGc.label)}</span>${effGc.mode === 'primary' ? '（⭐ 默认跟随主邮箱）' : (effGc.mode === 'self' ? '（独立自登）' : '（指定独立邮箱）')}</div>
     <div><b>当前生效方案：</b>${escapeHtml(eff.sourceLabel)}</div>
     <div><b>Google 表格：</b>${eff.sheetUrl ? escapeHtml(eff.sheetUrl) : '<span style="color:#94a3b8">未设置</span>'}</div>
     <div><b>Google 云端：</b>${eff.driveFolderUrl ? escapeHtml(eff.driveFolderUrl) : '<span style="color:#94a3b8">未设置</span>'}</div>
@@ -4818,8 +5102,21 @@ function updateMemberCloudModalPreview() {
 
 function openMemberCloudModal(acc) {
   editingCloudAccount = acc;
-  acc.cloud = acc.cloud || { mode: 'auto', profileId: '', sheetUrl: '', driveFolderUrl: '', appsScriptUrl: '' };
+  acc.cloud = acc.cloud || { mode: 'auto', profileId: '', googleAccountId: '', sheetUrl: '', driveFolderUrl: '', appsScriptUrl: '' };
   memberCloudTitle.textContent = `☁️ 「${acc.name}」专属 Google 云端与表格连接`;
+
+  const gcSel = document.getElementById('mcGoogleAccountSelect');
+  if (gcSel) {
+    const gcList = getGoogleCloudAccounts();
+    const prim = getPrimaryGoogleAccount();
+    const primDesc = prim ? `${prim.email || prim.label}` : '未设定';
+    gcSel.innerHTML =
+      `<option value="">⭐ 默认跟随软件主邮箱（${escapeHtml(primDesc)}）</option>` +
+      gcList.filter((g) => !g.isPrimary).map((g) => `<option value="${escapeHtml(g.id)}">📧 ${escapeHtml(g.label)}${g.email ? ` (${escapeHtml(g.email)})` : ''}</option>`).join('') +
+      `<option value="self">🔒 该组员独立自登其他邮箱（不同步软件邮箱）</option>`;
+    const curGid = String(acc.cloud.googleAccountId || '');
+    gcSel.value = Array.from(gcSel.options).some((o) => o.value === curGid) ? curGid : '';
+  }
 
   mcProfileSelect.innerHTML = state.cloudProfiles
     .map((p) => `<option value="${p.id}">${escapeHtml(p.name)}（${escapeHtml(getGroupName(p.groupId))}）</option>`)
@@ -4851,13 +5148,53 @@ async function saveEditingMemberCloud() {
     ...(editingCloudAccount.cloud || {}),
     mode: mcModeSelect.value,
     profileId: mcProfileSelect.value,
+    googleAccountId: document.getElementById('mcGoogleAccountSelect')?.value || '',
     sheetUrl: mcSheetUrl.value.trim(),
     driveFolderUrl: mcDriveUrl.value.trim(),
     appsScriptUrl: mcAppsScriptUrl.value.trim()
   };
   await persist();
   patchEntityRowDOM(editingCloudAccount, false);
+  // 保存后若选择了软件主邮箱或指定邮箱，立即静默把该邮箱 Google 登录态同步进组员 Muse 会话！
+  await syncMemberGoogleAccount(editingCloudAccount, true);
+  if (activeAccount && activeAccount.id === editingCloudAccount.id) {
+    const effGc = getEffectiveGoogleAccountForMember(activeAccount);
+    modalCloudBtn.textContent = `☁️ 云端/表格 · ${effGc.mode === 'primary' ? '主邮箱' : (effGc.email ? effGc.email.split('@')[0] : effGc.label)}`;
+  }
 }
+
+document.getElementById('mcGoogleAccountSelect')?.addEventListener('change', updateMemberCloudModalPreview);
+document.getElementById('mcManageEmailsBtn')?.addEventListener('click', () => {
+  memberCloudModal.classList.add('hidden');
+  openGlobalCloudModal();
+});
+document.getElementById('mcSyncGoogleNowBtn')?.addEventListener('click', async () => {
+  if (!editingCloudAccount) return;
+  await saveEditingMemberCloud();
+  await syncMemberGoogleAccount(editingCloudAccount, false);
+});
+document.getElementById('mcOpenDriveWithEmailBtn')?.addEventListener('click', async () => {
+  if (!editingCloudAccount) return;
+  await saveEditingMemberCloud();
+  const eff = getEffectiveCloudForAccount(editingCloudAccount);
+  const effGc = getEffectiveGoogleAccountForMember(editingCloudAccount);
+  window.deskAPI?.openInViewer?.({
+    url: eff.driveFolderUrl || 'https://drive.google.com/drive/my-drive',
+    partition: effGc.partition,
+    title: `📂 ${editingCloudAccount.name} · Google Drive (${effGc.email || effGc.label})`
+  });
+});
+document.getElementById('mcOpenSheetWithEmailBtn')?.addEventListener('click', async () => {
+  if (!editingCloudAccount) return;
+  await saveEditingMemberCloud();
+  const eff = getEffectiveCloudForAccount(editingCloudAccount);
+  const effGc = getEffectiveGoogleAccountForMember(editingCloudAccount);
+  window.deskAPI?.openInViewer?.({
+    url: eff.sheetUrl || 'https://docs.google.com/spreadsheets/',
+    partition: effGc.partition,
+    title: `📊 ${editingCloudAccount.name} · Google Sheets (${effGc.email || effGc.label})`
+  });
+});
 
 mcSaveBtn.addEventListener('click', async () => {
   await saveEditingMemberCloud();
@@ -4882,33 +5219,489 @@ mcPushRowBtn.addEventListener('click', async () => {
 });
 
 /* ================= 放大弹窗 & Cookie 免登录 ================= */
-async function openAccountDetail(account) {
+const DETAIL_GROUP_PALETTE = [
+  { fg: '#7dd3fc', bg: 'rgba(56, 189, 248, 0.16)', dot: '#38bdf8' },
+  { fg: '#86efac', bg: 'rgba(74, 222, 128, 0.16)', dot: '#4ade80' },
+  { fg: '#c4b5fd', bg: 'rgba(167, 139, 250, 0.18)', dot: '#a78bfa' },
+  { fg: '#fda4af', bg: 'rgba(251, 113, 133, 0.16)', dot: '#fb7185' },
+  { fg: '#fcd34d', bg: 'rgba(251, 191, 36, 0.16)', dot: '#fbbf24' },
+  { fg: '#5eead4', bg: 'rgba(45, 212, 191, 0.16)', dot: '#2dd4bf' },
+  { fg: '#f9a8d4', bg: 'rgba(244, 114, 182, 0.16)', dot: '#f472b6' },
+  { fg: '#93c5fd', bg: 'rgba(96, 165, 250, 0.18)', dot: '#60a5fa' }
+];
+
+function getGroupColorStyle(groupId) {
+  if (groupId === '__leader__') {
+    return { fg: '#fde68a', bg: 'rgba(251, 191, 36, 0.2)', dot: '#fbbf24' };
+  }
+  const s = String(groupId || 'all');
+  let h = 0;
+  for (let i = 0; i < s.length; i += 1) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return DETAIL_GROUP_PALETTE[h % DETAIL_GROUP_PALETTE.length];
+}
+
+function isLeaderAccountObj(acc) {
+  return Boolean(acc && state?.leader && acc.id === state.leader.id);
+}
+
+function findDetailEntityById(id) {
+  if (!id) return null;
+  if (state?.leader && state.leader.id === id) return state.leader;
+  return (state?.accounts || []).find((a) => a.id === id) || null;
+}
+
+function returnWebviewToBackground(entityObj) {
+  if (!entityObj) return;
+  const entry = webviewMap.get(entityObj.id);
+  if (!entry || !entry.el || entry.el.parentNode !== webviewHostEl) return;
+  if (isLeaderAccountObj(entityObj) && currentView === 'leader' && typeof leaderWebviewHost !== 'undefined' && leaderWebviewHost) {
+    leaderWebviewHost.innerHTML = '';
+    leaderWebviewHost.appendChild(entry.el);
+  } else {
+    webviewPoolEl.appendChild(entry.el);
+  }
+}
+
+function promoteDetailTab(accountId, { pin = false, silent = true } = {}) {
+  if (!accountId) return;
+  if (!openDetailTabIds.includes(accountId)) {
+    openDetailTabIds.push(accountId);
+  }
+  if (previewDetailTabId === accountId) {
+    previewDetailTabId = '';
+  }
+  if (pin) {
+    pinnedDetailTabIds.add(accountId);
+  }
+  enforceDetailTabCap();
+  if (detailModalEl && !detailModalEl.classList.contains('hidden')) {
+    renderDetailWorkspaceChrome();
+  }
+  if (!silent) {
+    const ent = findDetailEntityById(accountId);
+    showToast(`📌 已将「${ent?.name || accountId}」保留为常驻标签`, 2000);
+  }
+}
+
+function enforceDetailTabCap() {
+  const unpinned = openDetailTabIds.filter(
+    (id) => !pinnedDetailTabIds.has(id) && id !== previewDetailTabId && (!activeAccount || id !== activeAccount.id)
+  );
+  const totalUnpinned = openDetailTabIds.filter((id) => !pinnedDetailTabIds.has(id) && id !== previewDetailTabId).length;
+  let excess = totalUnpinned - DETAIL_MAX_UNPINNED_TABS;
+  while (excess > 0 && unpinned.length > 0) {
+    const dropId = unpinned.shift();
+    const di = openDetailTabIds.indexOf(dropId);
+    if (di >= 0) openDetailTabIds.splice(di, 1);
+    excess -= 1;
+  }
+}
+
+async function popoutMemberWindow(account) {
+  if (!account || !window.deskAPI?.museOpenMemberWindow) return;
+  const isLeaderEnt = isLeaderAccountObj(account);
+  if (!isLeaderEnt && account.hasUnread) await clearUnreadBorder(account);
+  if (!isLeaderEnt) await syncMemberGoogleAccount(account, true).catch(() => {});
+  const partition = getPartitionForAccount(account.id);
+  const effCloud = isLeaderEnt ? (getDefaultCloudProfile() || {}) : getEffectiveCloudForAccount(account);
+  const effGc = isLeaderEnt
+    ? { partition: getPrimaryGoogleAccount()?.partition || partition }
+    : getEffectiveGoogleAccountForMember(account);
+  const res = await window.deskAPI.museOpenMemberWindow({
+    id: account.id,
+    name: isLeaderEnt ? `👑 ${account.name}` : account.name,
+    groupName: isLeaderEnt ? '总指挥组长' : getGroupName(account.groupId),
+    url: account.url || 'https://muse.ai',
+    partition,
+    driveUrl: effCloud.driveFolderUrl || '',
+    sheetUrl: effCloud.sheetUrl || '',
+    googlePartition: effGc.partition || partition
+  });
+  if (res && res.ok) {
+    poppedOutMemberIds.add(account.id);
+    if (!isLeaderEnt) patchEntityRowDOM(account, false);
+    if (detailModalEl && !detailModalEl.classList.contains('hidden')) renderDetailWorkspaceChrome();
+    if (!res.reused) {
+      showToast(`🪟 已为「${account.name}」弹出独立多开窗口（共用已登录会话，支持顶置与多窗并排）`, 3200);
+    }
+  } else {
+    showToast(`⚠️ 弹出独立窗口失败：${res?.error || '未知错误'}`, 3500);
+  }
+}
+
+function renderDetailTabBar() {
+  const tabListEl = document.getElementById('detailTabList');
+  const closeOthersBtn = document.getElementById('detailCloseOtherTabsBtn');
+  const clearAllBtn = document.getElementById('detailClearAllTabsBtn');
+  if (!tabListEl) return;
+
+  openDetailTabIds = openDetailTabIds.filter((id) => Boolean(findDetailEntityById(id)));
+  if (previewDetailTabId && !openDetailTabIds.includes(previewDetailTabId)) previewDetailTabId = '';
+  if (closeOthersBtn) closeOthersBtn.classList.toggle('hidden', openDetailTabIds.length < 2);
+  if (clearAllBtn) clearAllBtn.classList.toggle('hidden', openDetailTabIds.length === 0);
+
+  tabListEl.innerHTML = '';
+  openDetailTabIds.forEach((id, idx) => {
+    const ent = findDetailEntityById(id);
+    if (!ent) return;
+    const isLeaderEnt = isLeaderAccountObj(ent);
+    const isAct = Boolean(activeAccount && activeAccount.id === ent.id);
+    const isAwake = webviewMap.has(ent.id);
+    const isPreview = previewDetailTabId === ent.id && !pinnedDetailTabIds.has(ent.id);
+    const isPinned = pinnedDetailTabIds.has(ent.id);
+    const grpName = isLeaderEnt ? '组长' : getGroupName(ent.groupId);
+    const grpCol = getGroupColorStyle(isLeaderEnt ? '__leader__' : ent.groupId);
+
+    const tab = document.createElement('div');
+    tab.className = `detail-tab${isAct ? ' active' : ''}${ent.hasUnread ? ' has-unread' : ''}${isPreview ? ' is-preview' : ''}${isPinned ? ' is-pinned' : ''}`;
+    const shortcutHint = idx < 9 ? ` · Alt/Option+${idx + 1}` : '';
+    tab.title = `${ent.name}（${grpName}）${isPreview ? ' [临时预览标签 · 双击固定]' : (isPinned ? ' [已固定]' : '')} · 中键关闭${shortcutHint}`;
+
+    const dot = document.createElement('span');
+    dot.className = `detail-tab-dot${ent.hasUnread ? ' unread' : (isAwake ? ' online' : '')}`;
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'detail-tab-name';
+    nameSpan.textContent = isLeaderEnt ? `👑 ${ent.name}` : ent.name;
+
+    const grpTag = document.createElement('span');
+    grpTag.className = 'detail-tab-group-tag';
+    grpTag.textContent = grpName;
+    grpTag.style.color = grpCol.fg;
+    grpTag.style.background = grpCol.bg;
+
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = `detail-tab-pin${isPinned ? ' pinned' : ''}`;
+    pinBtn.textContent = '📌';
+    pinBtn.title = isPinned ? '取消固定此标签' : '固定此标签（不会被临时预览替换或自动顶掉）';
+    pinBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (pinnedDetailTabIds.has(ent.id)) {
+        pinnedDetailTabIds.delete(ent.id);
+      } else {
+        pinnedDetailTabIds.add(ent.id);
+        if (previewDetailTabId === ent.id) previewDetailTabId = '';
+      }
+      renderDetailWorkspaceChrome();
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'detail-tab-close';
+    closeBtn.textContent = '✕';
+    closeBtn.title = '关闭此标签（后台会话保持唤醒）';
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeDetailTab(ent.id);
+    });
+
+    tab.appendChild(dot);
+    tab.appendChild(nameSpan);
+    tab.appendChild(grpTag);
+    tab.appendChild(pinBtn);
+    tab.appendChild(closeBtn);
+
+    tab.addEventListener('click', () => {
+      if (!isAct) openAccountDetail(ent, { keepTabType: true });
+    });
+    tab.addEventListener('dblclick', (e) => {
+      e.stopPropagation();
+      promoteDetailTab(ent.id, { pin: true, silent: false });
+    });
+    tab.addEventListener('auxclick', (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeDetailTab(ent.id);
+      }
+    });
+    tabListEl.appendChild(tab);
+  });
+}
+
+function renderDetailSidebar() {
+  const listEl = document.getElementById('detailSidebarList');
+  const sidebarEl = document.getElementById('detailSidebar');
+  const toggleBtn = document.getElementById('detailToggleSidebarBtn');
+  const leaderSlotEl = document.getElementById('detailSidebarLeaderSlot');
+  const groupBarEl = document.getElementById('detailSidebarGroupBar');
+
+  if (sidebarEl) sidebarEl.classList.toggle('collapsed', detailSidebarCollapsed);
+  if (toggleBtn) toggleBtn.textContent = detailSidebarCollapsed ? '▶ 组员栏' : '◀ 组员栏';
+  if (!listEl || detailSidebarCollapsed) return;
+
+  // 1) 顶部固定入口：👑 组长 Muse
+  if (leaderSlotEl && state?.leader) {
+    const ld = state.leader;
+    const ldAct = Boolean(activeAccount && activeAccount.id === ld.id);
+    const ldAwake = webviewMap.has(ld.id);
+    const ldPopped = poppedOutMemberIds.has(ld.id);
+    leaderSlotEl.innerHTML = '';
+    const card = document.createElement('div');
+    card.className = `detail-leader-card${ldAct ? ' active' : ''}`;
+    card.title = '单击临时预览组长 Muse · 双击固定在顶部多标签';
+    const left = document.createElement('div');
+    left.className = 'detail-member-name-row';
+    left.innerHTML = `<span class="detail-tab-dot${ldAwake ? ' online' : ''}"></span><span>👑 ${escapeHtml(ld.name || '组长 Muse')}</span>`;
+    const popB = document.createElement('button');
+    popB.type = 'button';
+    popB.className = `detail-member-pop-btn${ldPopped ? ' is-popped' : ''}`;
+    popB.textContent = '🪟';
+    popB.title = ldPopped ? '切到组长独立窗口' : '将组长 Muse 弹出独立窗口';
+    popB.addEventListener('click', (e) => {
+      e.stopPropagation();
+      popoutMemberWindow(ld);
+    });
+    card.appendChild(left);
+    card.appendChild(popB);
+    card.addEventListener('click', () => openAccountDetail(ld, { permanent: false }));
+    card.addEventListener('dblclick', (e) => {
+      e.stopPropagation();
+      openAccountDetail(ld, { permanent: true, pin: true });
+    });
+    leaderSlotEl.appendChild(card);
+  }
+
+  // 2) 用途分组胶囊栏（同步主界面全部分组 + 显示各组未读小红点）
+  if (groupBarEl) {
+    const groups = Array.isArray(state?.groups) && state.groups.length > 0
+      ? state.groups
+      : [{ id: 'all', name: '全部组员' }];
+    if (!groups.some((g) => g.id === detailSidebarGroupId)) detailSidebarGroupId = 'all';
+
+    groupBarEl.innerHTML = '';
+    groups.forEach((g) => {
+      const membersInG = g.id === 'all'
+        ? (state.accounts || [])
+        : (state.accounts || []).filter((a) => a.groupId === g.id);
+      const unreadCnt = membersInG.filter((a) => a.hasUnread).length;
+      const gCol = getGroupColorStyle(g.id);
+
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `detail-group-chip${detailSidebarGroupId === g.id ? ' active' : ''}`;
+      const labelTxt = g.id === 'all' ? '全部组' : g.name;
+      chip.innerHTML =
+        (g.id !== 'all' ? `<span class="detail-group-chip-dot" style="background:${gCol.dot};"></span>` : '') +
+        `<span>${escapeHtml(labelTxt)}</span>` +
+        (unreadCnt > 0 ? `<span class="detail-group-chip-unread">${unreadCnt}</span>` : '');
+      chip.addEventListener('click', () => {
+        detailSidebarGroupId = g.id;
+        renderDetailSidebar();
+      });
+      groupBarEl.appendChild(chip);
+    });
+  }
+
+  // 3) 组员列表（按分组 + 状态 + 搜索关键词过滤）
+  const q = (document.getElementById('detailSidebarSearch')?.value || '').trim().toLowerCase();
+  const filtered = (state.accounts || [])
+    .filter((a) => {
+      if (detailSidebarGroupId !== 'all' && a.groupId !== detailSidebarGroupId) return false;
+      if (detailSidebarFilter === 'unread' && !a.hasUnread) return false;
+      if (detailSidebarFilter === 'awake' && !webviewMap.has(a.id)) return false;
+      if (q) {
+        const hay = `${a.name || ''} ${getGroupName(a.groupId)} ${a.latestMessage || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (Boolean(b.hasUnread) !== Boolean(a.hasUnread)) return Number(Boolean(b.hasUnread)) - Number(Boolean(a.hasUnread));
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      return Number(b.lastUpdatedTs || 0) - Number(a.lastUpdatedTs || 0);
+    });
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = '<div class="muted" style="font-size:11.5px;padding:16px 8px;text-align:center;">该分组/筛选下暂无组员</div>';
+    return;
+  }
+
+  listEl.innerHTML = '';
+  filtered.forEach((acc) => {
+    const isAct = Boolean(activeAccount && activeAccount.id === acc.id);
+    const inTabs = openDetailTabIds.includes(acc.id);
+    const isPinnedTab = pinnedDetailTabIds.has(acc.id);
+    const isAwake = webviewMap.has(acc.id);
+    const isPopped = poppedOutMemberIds.has(acc.id);
+    const grpName = getGroupName(acc.groupId);
+    const grpCol = getGroupColorStyle(acc.groupId);
+
+    const item = document.createElement('div');
+    item.className = `detail-member-item${isAct ? ' active' : ''}${inTabs && !isAct ? ' in-tabs' : ''}${acc.hasUnread ? ' has-unread' : ''}`;
+    item.title = `单击临时预览「${acc.name}」· 双击固定为顶部常驻多标签`;
+
+    const meta = document.createElement('div');
+    meta.className = 'detail-member-meta';
+    meta.innerHTML = `
+      <div class="detail-member-name-row">
+        <span class="detail-tab-dot${acc.hasUnread ? ' unread' : (isAwake ? ' online' : '')}"></span>
+        <span class="detail-member-name">${escapeHtml(acc.name)}</span>
+      </div>
+      <div class="detail-member-sub">
+        <span class="detail-member-group-badge" style="color:${grpCol.fg};background:${grpCol.bg};">${escapeHtml(grpName)}</span>
+        <span>${isPinnedTab ? '📌常驻' : (inTabs ? (previewDetailTabId === acc.id ? '预览中' : '已开标签') : '')}${isPopped ? ' · 独立窗' : ''}</span>
+      </div>
+    `;
+
+    const popBtn = document.createElement('button');
+    popBtn.type = 'button';
+    popBtn.className = `detail-member-pop-btn${isPopped ? ' is-popped' : ''}`;
+    popBtn.textContent = '🪟';
+    popBtn.title = isPopped ? '切换到已弹出的独立窗口' : '弹出为独立窗口';
+    popBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      popoutMemberWindow(acc);
+    });
+
+    item.appendChild(meta);
+    item.appendChild(popBtn);
+    item.addEventListener('click', () => openAccountDetail(acc, { permanent: false }));
+    item.addEventListener('dblclick', (e) => {
+      e.stopPropagation();
+      openAccountDetail(acc, { permanent: true, pin: true });
+    });
+    listEl.appendChild(item);
+  });
+}
+
+function renderDetailWorkspaceChrome() {
+  renderDetailTabBar();
+  renderDetailSidebar();
+  const popBtn = document.getElementById('modalPopoutBtn');
+  if (popBtn && activeAccount) {
+    const isPopped = poppedOutMemberIds.has(activeAccount.id);
+    popBtn.textContent = isPopped ? '🪟 切到独立窗' : '🪟 弹出独立窗';
+  }
+}
+
+async function openAccountDetail(account, opts = {}) {
+  if (!account) return;
+  const isLeaderEnt = isLeaderAccountObj(account);
+  const { permanent = false, pin = false, keepTabType = false } = opts || {};
+
+  if (activeAccount && activeAccount.id !== account.id) {
+    returnWebviewToBackground(activeAccount);
+    if (!isLeaderAccountObj(activeAccount)) patchEntityRowDOM(activeAccount, false);
+  }
+
   activeAccount = account;
-  if (account.hasUnread) await clearUnreadBorder(account);
+
+  // 多标签插入/复用逻辑（单击复用临时预览标签，双击或发消息固定为常驻多标签，超 5 个未固定自动顶掉最早的）
+  if (!openDetailTabIds.includes(account.id)) {
+    if (!permanent && previewDetailTabId && openDetailTabIds.includes(previewDetailTabId) && !pinnedDetailTabIds.has(previewDetailTabId)) {
+      const pIdx = openDetailTabIds.indexOf(previewDetailTabId);
+      openDetailTabIds[pIdx] = account.id;
+      previewDetailTabId = account.id;
+    } else {
+      openDetailTabIds.push(account.id);
+      if (!permanent) {
+        previewDetailTabId = account.id;
+      } else if (pin) {
+        pinnedDetailTabIds.add(account.id);
+      }
+    }
+  } else if (!keepTabType && permanent) {
+    if (previewDetailTabId === account.id) previewDetailTabId = '';
+    if (pin) pinnedDetailTabIds.add(account.id);
+  }
+  enforceDetailTabCap();
+
+  if (!isLeaderEnt && account.hasUnread) await clearUnreadBorder(account);
 
   const partition = getPartitionForAccount(account.id);
-  modalTitleEl.textContent = `${account.name} - 放大查看`;
-  modalPartitionEl.textContent = `独立会话: ${partition}`;
+  modalTitleEl.textContent = isLeaderEnt ? `👑 ${account.name}` : account.name;
+  modalTitleEl.title = `独立会话分区: ${partition}`;
+  if (modalPartitionEl) {
+    modalPartitionEl.textContent = `独立会话: ${partition}`;
+    modalPartitionEl.classList.add('hidden');
+  }
+  const grpBadgeEl = document.getElementById('modalGroupBadge');
+  if (grpBadgeEl) {
+    const gName = isLeaderEnt ? '总指挥组长' : getGroupName(account.groupId);
+    const gCol = getGroupColorStyle(isLeaderEnt ? '__leader__' : account.groupId);
+    grpBadgeEl.textContent = gName;
+    grpBadgeEl.style.color = gCol.fg;
+    grpBadgeEl.style.background = gCol.bg;
+    grpBadgeEl.classList.remove('hidden');
+  }
   captureStatusBadgeEl.textContent =
-    account.status === 'online' ? `已同步 (${account.latestTime})` : '正在唤醒连接...';
+    account.status === 'online' ? `已同步 (${account.latestTime || '--:--'})` : '正在唤醒连接...';
   quickReplyInputEl.value = '';
 
-  const entry = wakeSession(account.id, account.url, false);
-  entry.lastUsed = Date.now();
-  webviewHostEl.innerHTML = '';
-  webviewHostEl.appendChild(entry.el);
-  detailModalEl.classList.remove('hidden');
+  if (modalCloudBtn) {
+    if (isLeaderEnt) {
+      modalCloudBtn.textContent = '☁️ 云端与表格库';
+    } else {
+      const effGc = getEffectiveGoogleAccountForMember(account);
+      modalCloudBtn.textContent = `☁️ 云端/表格 · ${effGc.mode === 'primary' ? '主邮箱' : (effGc.email ? effGc.email.split('@')[0] : effGc.label)}`;
+    }
+  }
+  if (!isLeaderEnt) syncMemberGoogleAccount(account, true).catch(() => {});
 
-  if (entry.ready) captureLatestForAccount(account, true);
+  const entry = wakeSession(account.id, account.url, isLeaderEnt);
+  entry.lastUsed = Date.now();
+  Array.from(webviewHostEl.children).forEach((child) => {
+    if (child !== entry.el) webviewPoolEl.appendChild(child);
+  });
+  if (entry.el.parentNode !== webviewHostEl) {
+    webviewHostEl.appendChild(entry.el);
+  }
+  detailModalEl.classList.remove('hidden');
+  renderDetailWorkspaceChrome();
+
+  if (entry.ready) {
+    if (isLeaderEnt) captureLatestForLeader(true);
+    else captureLatestForAccount(account, true);
+  }
+}
+
+function closeDetailTab(accountId) {
+  const idx = openDetailTabIds.indexOf(accountId);
+  if (idx >= 0) openDetailTabIds.splice(idx, 1);
+  if (previewDetailTabId === accountId) previewDetailTabId = '';
+  pinnedDetailTabIds.delete(accountId);
+
+  const isClosingActive = Boolean(activeAccount && activeAccount.id === accountId);
+  if (isClosingActive) {
+    const closedEnt = activeAccount;
+    returnWebviewToBackground(closedEnt);
+    activeAccount = null;
+    if (closedEnt && !isLeaderAccountObj(closedEnt)) patchEntityRowDOM(closedEnt, false);
+
+    const nextId = openDetailTabIds[Math.min(idx, openDetailTabIds.length - 1)] || openDetailTabIds[0];
+    const nextEnt = nextId ? findDetailEntityById(nextId) : null;
+    if (nextEnt) {
+      openAccountDetail(nextEnt, { keepTabType: true });
+      return;
+    }
+    detailModalEl.classList.add('hidden');
+    return;
+  }
+  renderDetailWorkspaceChrome();
+}
+
+function clearAllDetailTabs() {
+  if (activeAccount) {
+    returnWebviewToBackground(activeAccount);
+    if (!isLeaderAccountObj(activeAccount)) patchEntityRowDOM(activeAccount, false);
+  }
+  activeAccount = null;
+  openDetailTabIds = [];
+  previewDetailTabId = '';
+  pinnedDetailTabIds.clear();
+  detailModalEl.classList.add('hidden');
+  showToast('已清空全部多标签（后台会话保持唤醒）', 2200);
 }
 
 function closeAccountDetail() {
   if (activeAccount) {
-    const entry = webviewMap.get(activeAccount.id);
-    if (entry && entry.el) webviewPoolEl.appendChild(entry.el);
-    patchEntityRowDOM(activeAccount, false);
+    returnWebviewToBackground(activeAccount);
+    const prev = activeAccount;
+    activeAccount = null;
+    if (!isLeaderAccountObj(prev)) patchEntityRowDOM(prev, false);
   }
-  activeAccount = null;
   detailModalEl.classList.add('hidden');
 }
 
@@ -5070,6 +5863,7 @@ function showContextMenu(x, y, target) {
 
   ctxRenameBtnEl.style.display = isLeader ? 'none' : 'block';
   ctxWakeSleepBtnEl.style.display = canPin ? 'block' : 'none';
+  if (ctxPopoutBtnEl) ctxPopoutBtnEl.style.display = isAccount ? 'block' : 'none';
   ctxCloudBtnEl.style.display = isAccount ? 'block' : 'none';
   ctxDeleteBtnEl.style.display = isLeader ? 'none' : 'block';
 
@@ -5133,6 +5927,16 @@ ctxWakeSleepBtnEl.addEventListener('click', (e) => {
   }
 });
 
+ctxPopoutBtnEl?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const t = contextTarget;
+  hideContextMenu();
+  if (t && t.type === 'account') {
+    const acc = state.accounts.find((a) => a.id === t.id);
+    if (acc) popoutMemberWindow(acc);
+  }
+});
+
 ctxCloudBtnEl.addEventListener('click', (e) => {
   e.stopPropagation();
   const t = contextTarget;
@@ -5188,7 +5992,7 @@ async function confirmRename() {
     const a = state.accounts.find((x) => x.id === contextTarget.id);
     if (a) {
       a.name = trimmed;
-      if (activeAccount && activeAccount.id === a.id) modalTitleEl.textContent = `${a.name} - 放大查看`;
+      if (activeAccount && activeAccount.id === a.id) { modalTitleEl.textContent = a.name; renderDetailWorkspaceChrome(); }
     }
   }
   await persist();
@@ -5205,10 +6009,35 @@ renameDialogInputEl.addEventListener('keydown', (e) => {
 });
 
 /* ================= 各类按钮事件 ================= */
+maxActiveUnlimitedChk?.addEventListener('change', async () => {
+  if (maxActiveUnlimitedChk.checked) {
+    state.settings.maxActiveSessions = 0;
+    syncMaxActiveUI();
+    await persist();
+    updateSummaryCounters();
+    showToast('♾️ 同时唤醒上限已设为「无上限」（所有组员均可同时保持在线，不自动休眠）', 3600);
+  } else {
+    state.settings.maxActiveSessions = 20;
+    syncMaxActiveUI();
+    await persist();
+    updateSummaryCounters();
+    showToast('同时唤醒上限已恢复为 20 个会话（可手动修改数字，填 0 或勾选即无上限）', 3200);
+  }
+});
+
 maxActiveInput.addEventListener('change', async () => {
-  const val = Math.max(1, Math.min(30, parseInt(maxActiveInput.value, 10) || 5));
-  maxActiveInput.value = String(val);
+  const parsed = parseInt(maxActiveInput.value, 10);
+  if (parsed === 0) {
+    state.settings.maxActiveSessions = 0;
+    syncMaxActiveUI();
+    await persist();
+    updateSummaryCounters();
+    showToast('♾️ 同时唤醒上限已设为「无上限」', 3200);
+    return;
+  }
+  const val = Math.max(1, Math.min(999, Number.isFinite(parsed) ? parsed : 20));
   state.settings.maxActiveSessions = val;
+  syncMaxActiveUI();
   await persist();
   while (webviewMap.size > val) {
     const prevSize = webviewMap.size;
@@ -5442,18 +6271,85 @@ addTplBtn.addEventListener('click', async () => {
 
 // 放大弹窗按钮
 modalCloudBtn.addEventListener('click', () => {
-  if (activeAccount) openMemberCloudModal(activeAccount);
+  if (!activeAccount) return;
+  if (isLeaderAccountObj(activeAccount)) openGlobalCloudModal();
+  else openMemberCloudModal(activeAccount);
 });
+
+document.getElementById('modalPopoutBtn')?.addEventListener('click', () => {
+  if (activeAccount) popoutMemberWindow(activeAccount);
+});
+
+document.getElementById('detailToggleSidebarBtn')?.addEventListener('click', () => {
+  detailSidebarCollapsed = !detailSidebarCollapsed;
+  renderDetailSidebar();
+});
+
+document.getElementById('detailCloseOtherTabsBtn')?.addEventListener('click', () => {
+  if (!activeAccount) return;
+  const keepId = activeAccount.id;
+  openDetailTabIds = [keepId];
+  if (previewDetailTabId !== keepId) previewDetailTabId = '';
+  Array.from(pinnedDetailTabIds).forEach((pid) => { if (pid !== keepId) pinnedDetailTabIds.delete(pid); });
+  renderDetailWorkspaceChrome();
+  showToast('已关闭其他标签（后台会话仍保持唤醒）', 2200);
+});
+
+document.getElementById('detailClearAllTabsBtn')?.addEventListener('click', () => {
+  clearAllDetailTabs();
+});
+
+// ⌨️ Alt / Option + 1~9 快捷键秒切顶部多标签（使用 e.code 完美兼容 Mac Option 键）
+document.addEventListener('keydown', (e) => {
+  if (!detailModalEl || detailModalEl.classList.contains('hidden')) return;
+  if (e.altKey && !e.ctrlKey && !e.metaKey && /^Digit[1-9]$/.test(e.code || '')) {
+    const idx = parseInt(e.code.slice(5), 10) - 1;
+    const targetId = openDetailTabIds[idx];
+    const ent = targetId ? findDetailEntityById(targetId) : null;
+    if (ent) {
+      e.preventDefault();
+      openAccountDetail(ent, { keepTabType: true });
+    }
+  }
+});
+
+document.getElementById('detailSidebarSearch')?.addEventListener('input', () => {
+  renderDetailSidebar();
+});
+
+document.querySelectorAll('.detail-filter-pill').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    detailSidebarFilter = btn.getAttribute('data-ds-filter') || 'all';
+    document.querySelectorAll('.detail-filter-pill').forEach((b) => b.classList.toggle('active', b === btn));
+    renderDetailSidebar();
+  });
+});
+
+window.deskAPI?.onMusePopoutChanged?.((info) => {
+  const arr = Array.isArray(info?.openIds) ? info.openIds : [];
+  poppedOutMemberIds = new Set(arr);
+  (state?.accounts || []).forEach((a) => patchEntityRowDOM(a, false));
+  if (detailModalEl && !detailModalEl.classList.contains('hidden')) {
+    renderDetailWorkspaceChrome();
+  }
+});
+
+window.deskAPI?.museListPopoutWindows?.().then((res) => {
+  if (res && Array.isArray(res.openIds)) {
+    poppedOutMemberIds = new Set(res.openIds);
+  }
+}).catch(() => {});
 
 captureNowBtnEl.addEventListener('click', async () => {
   if (!activeAccount) return;
-  await captureLatestForAccount(activeAccount, false);
+  if (isLeaderAccountObj(activeAccount)) await captureLatestForLeader(false);
+  else await captureLatestForAccount(activeAccount, false);
   showToast('已触发抓取最新消息');
 });
 
 openCookieModalBtn.addEventListener('click', () => {
   if (!activeAccount) return;
-  const entry = wakeSession(activeAccount.id, activeAccount.url, false);
+  const entry = wakeSession(activeAccount.id, activeAccount.url, isLeaderAccountObj(activeAccount));
   openCookieImportModal(activeAccount.name, getPartitionForAccount(activeAccount.id), entry.el);
 });
 
@@ -5468,12 +6364,14 @@ closeModalBtnEl.addEventListener('click', closeAccountDetail);
 sendQuickReplyBtnEl.dataset.defaultText = '直接发送到 Muse';
 sendQuickReplyBtnEl.addEventListener('click', () => {
   if (!activeAccount) return;
+  if ((quickReplyInputEl.value || '').trim()) promoteDetailTab(activeAccount.id);
   sendDirectReplyToAccount(activeAccount, quickReplyInputEl.value, quickReplyInputEl, sendQuickReplyBtnEl);
 });
 
 quickReplyInputEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && activeAccount) {
     e.preventDefault();
+    if ((quickReplyInputEl.value || '').trim()) promoteDetailTab(activeAccount.id);
     sendDirectReplyToAccount(activeAccount, quickReplyInputEl.value, quickReplyInputEl, sendQuickReplyBtnEl);
   }
 });
@@ -6931,6 +7829,7 @@ async function executeChatGptImageBridge(account, promptText, filename, excluded
               const cdHours = Math.max(0.5, Number(selectedPoolAcc.cooldownHours ?? 24));
               selectedPoolAcc.status = 'cooldown';
               selectedPoolAcc.cooldownUntil = Date.now() + cdHours * 60 * 60 * 1000;
+            if (typeof window.markGoogleMasterCooling === 'function') window.markGoogleMasterCooling(selectedPoolAcc, 'chatgpt', selectedPoolAcc.cooldownUntil, 'ChatGPT 额度已达上限');
               appendBridgeLog(`🔄 [${runnerLabel}] ${pollRes.reason}，自动进入 ${cdHours} 小时冷却...`);
             } else {
               selectedPoolAcc.status = 'auth_needed';
@@ -8054,7 +8953,8 @@ function pickAvailableFlowPoolAccount(excludeIds = new Set(), minCredits = 0) {
       if (p.disabled) return false;
       if (p.status === 'auth_needed' || p.status === 'login_failed' || p.status === 'banned') return false;
       if (p.cooldownUntil && p.cooldownUntil > now) return false;
-      if (minCredits > 0 && p.flowCredits !== undefined && p.flowCredits !== null && Number.isFinite(Number(p.flowCredits)) && Number(p.flowCredits) < minCredits) {
+      const effMin = Math.max(10, Number(minCredits) || 10);
+      if (p.flowCredits !== undefined && p.flowCredits !== null && Number.isFinite(Number(p.flowCredits)) && Number(p.flowCredits) < effMin) {
         return false;
       }
       return true;
@@ -8344,22 +9244,40 @@ async function sendFlowPromptInPage(promptText, refImages = [], minCreditsNeeded
             t.querySelector('button')?.getAttribute('aria-checked') === 'true' ||
             t.querySelector('button')?.getAttribute('aria-pressed') === 'true';
 
-          const pickToggle = async (re) => {
+          const OPTION_ICONS = {
+            video: ['videocam'],
+            image: ['image'],
+            frames: ['crop_free'],
+            ingredients: ['chrome_extension'],
+            '9:16': ['crop_9_16', 'crop_portrait'],
+            '16:9': ['crop_16_9', 'crop_landscape'],
+            '1:1': ['crop_square'],
+            '4:3': ['crop_landscape'],
+            '3:4': ['crop_portrait']
+          };
+          const pickToggle = async (re, iconKey = '') => {
             const pNow = document.querySelector('.cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings') || panel;
             const toggles = Array.from(pNow.querySelectorAll('mat-button-toggle'));
-            const hit = toggles.find((el) => re.test(stripIconsText(el).replace(/\s+/g, '')));
+            const wantIcons = iconKey ? (OPTION_ICONS[iconKey] || []) : [];
+            const hit = toggles.find((el) => {
+              if (wantIcons.length > 0) {
+                const ic = cleanTxt(el.querySelector('mat-icon')?.textContent || '').toLowerCase();
+                if (wantIcons.includes(ic)) return true;
+              }
+              return re.test(stripIconsText(el).replace(/\s+/g, ''));
+            });
             if (hit && !isToggleChecked(hit)) {
               const b = hit.querySelector('button') || hit;
               if (!b.disabled && b.getAttribute('aria-disabled') !== 'true') {
                 try { b.click(); } catch (_) {}
-                await sleep(320);
+                await sleep(350);
               }
             }
           };
 
-          // 1) 切模式：视频 vs 图片（先剥离 mat-icon，避免 "videocam 视频" 匹配失败！）
-          await pickToggle(wantVideo ? /^(视频|影片|video|视讯)$/i : /^(图片|圖像|图像|image)$/i);
-          await sleep(280);
+          // 1) 切模式：视频 vs 图片（优先按 mat-icon 图标名精确匹配，兼容中/繁/英全部语言！）
+          await pickToggle(wantVideo ? /^(视频|影片|video|视讯)$/i : /^(图片|圖像|图像|image)$/i, wantVideo ? 'video' : 'image');
+          await sleep(300);
 
           // 2) 切模型（先切模型再切比例/时长，防止切模型重置参数）
           const wantModel = String(flowOpts?.model || '').trim();
@@ -8386,15 +9304,17 @@ async function sendFlowPromptInPage(promptText, refImages = [], minCreditsNeeded
             }
           }
 
-          // 3) 切比例（9:16 竖屏 / 16:9 横屏）
+          // 3) 切比例（优先按 crop_9_16 / crop_16_9 图标名精确点击，彻底解决生图变成 16:9 横图的问题！）
           const ratioStr = String(flowOpts?.ratio || '9:16');
-          if (ratioStr.includes('16:9')) await pickToggle(/(16:9|横屏|橫屏|landscape)/i);
-          else if (ratioStr.includes('9:16')) await pickToggle(/(9:16|竖屏|豎屏|portrait)/i);
+          if (ratioStr.includes('16:9')) await pickToggle(/(16:9|横屏|橫屏|landscape)/i, '16:9');
+          else if (ratioStr.includes('1:1')) await pickToggle(/(1:1|方形|square)/i, '1:1');
+          else if (ratioStr.includes('4:5') || ratioStr.includes('3:4')) await pickToggle(/(3:4|4:5|竖屏|portrait)/i, '3:4');
+          else if (ratioStr.includes('9:16')) await pickToggle(/(9:16|竖屏|豎屏|portrait)/i, '9:16');
 
-          // 4) 视频模式下切时长与首尾帧/素材
+          // 4) 视频模式下切时长与首尾帧/素材（按图标名 crop_free / chrome_extension 精确匹配）
           if (wantVideo) {
-            if (flowOpts?.footage === '素材') await pickToggle(/^(素材|参考|ingredients?|references?)$/i);
-            else await pickToggle(/^(帧|幀|首尾帧|frames?)$/i);
+            if (flowOpts?.footage === '素材') await pickToggle(/^(素材|参考|ingredients?|references?)$/i, 'ingredients');
+            else await pickToggle(/^(帧|幀|首尾帧|frames?)$/i, 'frames');
 
             const durMatch = String(flowOpts?.duration || '8秒').match(/(\d+)/);
             const wantSec = durMatch ? Number(durMatch[1]) : 8;
@@ -8479,73 +9399,104 @@ async function sendFlowPromptInPage(promptText, refImages = [], minCreditsNeeded
       }
     }
 
-    // ✍️ Step 5：用 DOM Range 精准写入提示词到 ProseMirror，并强制读回校验！
-    const bareStr = (s) => String(s || '').replace(/\s+/g, '');
-    const wantBare = bareStr(promptText);
-    const writePromptReliable = async (el) => {
-      if (!el) return false;
-      el.scrollIntoView({ block: 'center' });
-      el.click();
-      el.focus();
-      await sleep(150);
-      if (el.tagName === 'TEXTAREA') {
-        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-        if (setter) setter.call(el, promptText);
-        else el.value = promptText;
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        await sleep(300);
-        return bareStr(el.value).includes(wantBare.slice(0, 20));
-      }
-
-      // 方式 1：Range 选中 + execCommand('insertText')（与 Flow-Ext 插件完全一致）
-      try {
-        const sel = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        sel.removeAllRanges();
-        sel.addRange(range);
-        document.execCommand('delete', false, null);
-        await sleep(160);
-        document.execCommand('insertText', false, promptText);
-        await sleep(450);
-      } catch (_) {}
-      if (bareStr(el.textContent).includes(wantBare.slice(0, 20))) return true;
-
-      // 方式 2：ClipboardEvent('paste') 兜底（后台无焦点 webview 时 ProseMirror 仍接收 paste 事件！）
-      try {
-        el.focus();
-        const dt = new DataTransfer();
-        dt.setData('text/plain', promptText);
-        el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
-        await sleep(450);
-      } catch (_) {}
-      if (bareStr(el.textContent).includes(wantBare.slice(0, 20))) return true;
-
-      // 方式 3：ProseMirror <p> 节点直接写入 + InputEvent
-      try {
-        el.focus();
-        const p = el.querySelector('p') || document.createElement('p');
-        p.textContent = promptText;
-        if (!p.parentNode) { el.innerHTML = ''; el.appendChild(p); }
-        el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: promptText }));
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
-        await sleep(450);
-      } catch (_) {}
-      return bareStr(el.textContent).includes(wantBare.slice(0, 20));
-    };
-
+    // 📍 Step 5（配合外部原生 Chromium 硬件键鼠输入）：把编辑器滚到可视区，清空旧词并返回坐标！
     inputEl = findRealEditor() || inputEl;
-    const wroteOk = await writePromptReliable(inputEl);
-    if (!wroteOk) {
-      return {
-        ok: false,
-        isNavTimeout: true,
-        reason: `Flow 编辑器写入提示词未生效（当前框内：${cleanTxt(inputEl?.textContent || '').slice(0, 30) || '空'}）`
-      };
+    if (!inputEl) {
+      return { ok: false, isNavTimeout: true, reason: 'Flow 编辑器节点丢失' };
+    }
+    inputEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+    await sleep(160);
+    const edRect = inputEl.getBoundingClientRect();
+    return {
+      ok: true,
+      needsNativeInput: true,
+      editorPoint: {
+        x: Math.round(edRect.left + Math.min(edRect.width * 0.4, 160)),
+        y: Math.round(edRect.top + edRect.height / 2)
+      },
+      flowCredits: detectedCredits,
+      nextRefreshAt: detectedRefreshAt
+    };
+  } catch (err) {
+    return { ok: false, reason: err.message || String(err) };
+  }
+}
+
+// Flow 原生硬件键鼠提交后的收尾与确认函数（在真实 insertText + 原生鼠标点击生成按钮后校验）
+async function prepareFlowNativeClickInPage(expectedPrompt) {
+  try {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const cleanTxt = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const bareStr = (s) => String(s || '').replace(/\s+/g, '');
+    const isVis = (el) => {
+      if (!el) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 8 && r.height > 8;
+    };
+    const findRealEditor = () =>
+      document.querySelector('flow-rich-text-editor div.ProseMirror') ||
+      document.querySelector('div.ProseMirror[contenteditable="true"]') ||
+      Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')).find((el) => isVis(el) && !el.disabled && el.getBoundingClientRect().width > 120);
+
+    const ed = findRealEditor();
+    const curBare = bareStr(ed ? (ed.tagName === 'TEXTAREA' ? ed.value : ed.textContent) : '');
+    const wantBare = bareStr(expectedPrompt);
+    const promptPresent = curBare.length >= Math.min(8, wantBare.length) && curBare.includes(wantBare.slice(0, Math.min(18, wantBare.length)));
+
+    const hasPromptNow = () => {
+      const b = bareStr(ed ? (ed.tagName === 'TEXTAREA' ? ed.value : ed.textContent) : '');
+      return b.length >= Math.min(8, wantBare.length) && b.includes(wantBare.slice(0, Math.min(18, wantBare.length)));
+    };
+    if (!promptPresent && ed) {
+      ed.click();
+      ed.focus();
+      if (ed.tagName === 'TEXTAREA') {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        if (setter) setter.call(ed, expectedPrompt);
+        else ed.value = expectedPrompt;
+        ed.dispatchEvent(new InputEvent('input', { bubbles: true, data: expectedPrompt, inputType: 'insertText' }));
+        ed.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(250);
+      } else {
+        try {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(ed);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand('delete', false, null);
+          await sleep(100);
+          document.execCommand('insertText', false, expectedPrompt);
+          await sleep(300);
+        } catch (_) {}
+        if (!hasPromptNow()) {
+          try {
+            ed.focus();
+            const dt = new DataTransfer();
+            dt.setData('text/plain', expectedPrompt);
+            ed.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+            await sleep(350);
+          } catch (_) {}
+        }
+        if (!hasPromptNow()) {
+          try {
+            ed.focus();
+            const p = ed.querySelector('p') || document.createElement('p');
+            p.textContent = expectedPrompt;
+            if (!p.parentNode) { ed.innerHTML = ''; ed.appendChild(p); }
+            ed.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: expectedPrompt }));
+            ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: expectedPrompt }));
+            await sleep(350);
+          } catch (_) {}
+        }
+      }
     }
 
-    // 📸 在真正点击生成前的最后一刻，对页面所有已有图片/视频/Tile 完整打标！
+    const finalBare = bareStr(ed ? (ed.tagName === 'TEXTAREA' ? ed.value : ed.textContent) : '');
+
+    // 记录点击生成前的页面基线（所有已有 img / video / tile）
     const beforeSetFlow = new Set();
     document.querySelectorAll('img').forEach((img) => {
       const s = img.currentSrc || img.src || '';
@@ -8557,14 +9508,14 @@ async function sendFlowPromptInPage(promptText, refImages = [], minCreditsNeeded
       if (s) beforeSetFlow.add(s);
       try { v.dataset.veloxPreSend = '1'; } catch (_) {}
     });
-    const beforePendingCnt = document.querySelectorAll('flow-pending-tile').length;
-    const beforeTileCnt = document.querySelectorAll('flow-grid-tile-container, [data-tile-id]').length;
+    const beforePendingCnt = document.querySelectorAll('flow-pending-tile, mat-progress-spinner, [role="progressbar"]').length;
+    const beforeTileCnt = document.querySelectorAll('flow-grid-tile-container, [data-tile-id], flow-media-tile').length;
+    const beforeMainImgCnt = document.querySelectorAll('main img, flow-grid-tile-container img, [data-tile-id] img').length;
 
-    // 🚀 Step 6：等待 Flow 生成按钮真正变成可点状态，然后点击并确认任务已真正下发！
     const findGenBtn = () => {
       const direct = Array.from(document.querySelectorAll('button.generate-icon-button, flow-generate-icon-button button')).find(isVis);
       if (direct) return direct;
-      const box = inputEl.closest('flow-prompt-box, form') || document;
+      const box = (ed && ed.closest('flow-prompt-box, form')) || document;
       const arrows = Array.from(box.querySelectorAll('mat-icon')).filter((m) => cleanTxt(m.textContent) === 'arrow_forward').map((m) => m.closest('button')).filter(isVis);
       if (arrows.length > 0) return arrows[arrows.length - 1];
       return null;
@@ -8575,65 +9526,80 @@ async function sendFlowPromptInPage(promptText, refImages = [], minCreditsNeeded
     for (let g = 0; g < 16; g += 1) {
       genBtn = findGenBtn();
       if (isBtnReady(genBtn)) break;
-      await sleep(350);
+      await sleep(300);
     }
 
-    if (!isBtnReady(genBtn)) {
+    if (!genBtn || !isBtnReady(genBtn)) {
       return {
         ok: false,
-        isNavTimeout: true,
-        reason: 'Flow 生成按钮保持禁用状态（未点击提交，已自动切号重试）'
+        reason: `Flow 生成按钮不可点（框内字数:${finalBare.length}，按钮存在:${Boolean(genBtn)}）`
       };
     }
 
-    genBtn.click();
-
-    // 确认任务已真正开始：等待 flow-pending-tile 出现、tile 数量增加、或输入框被清空（最多 6 秒）
-    let startedConfirmed = false;
-    for (let k = 0; k < 15; k += 1) {
-      await sleep(400);
-      const afterIssue = detectFlowAccountIssue();
-      if (afterIssue) return { ok: false, ...afterIssue };
-      const curPending = document.querySelectorAll('flow-pending-tile').length;
-      const curTiles = document.querySelectorAll('flow-grid-tile-container, [data-tile-id]').length;
-      const curTextBare = bareStr((findRealEditor() || inputEl)?.textContent || '');
-      if (curPending > beforePendingCnt || curTiles > beforeTileCnt || curTextBare.length === 0) {
-        startedConfirmed = true;
-        break;
-      }
-    }
-
-    if (!startedConfirmed) {
-      // 补点一次完整鼠标事件链再确认 3 秒
-      try {
-        genBtn = findGenBtn();
-        if (isBtnReady(genBtn)) {
-          genBtn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
-          genBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-          genBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
-          genBtn.click();
-        }
-      } catch (_) {}
-      for (let k = 0; k < 8; k += 1) {
-        await sleep(400);
-        if (document.querySelectorAll('flow-pending-tile').length > beforePendingCnt || document.querySelectorAll('flow-grid-tile-container, [data-tile-id]').length > beforeTileCnt) {
-          startedConfirmed = true;
-          break;
-        }
-      }
-    }
-
-    if (!startedConfirmed) {
-      return {
-        ok: false,
-        isNavTimeout: true,
-        reason: '点击 Flow 生成按钮后页面未出现生成任务卡片（已拦截空等并自动重试）'
-      };
-    }
-
-    return { ok: true, beforeMedia: Array.from(beforeSetFlow), flowCredits: detectedCredits, nextRefreshAt: detectedRefreshAt };
+    genBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
+    await sleep(120);
+    const br = genBtn.getBoundingClientRect();
+    return {
+      ok: true,
+      btnPoint: { x: Math.round(br.left + br.width / 2), y: Math.round(br.top + br.height / 2) },
+      beforeMedia: Array.from(beforeSetFlow),
+      beforePendingCnt,
+      beforeTileCnt,
+      beforeMainImgCnt,
+      editorLenBefore: finalBare.length
+    };
   } catch (err) {
     return { ok: false, reason: err.message || String(err) };
+  }
+}
+
+async function confirmFlowGenerationStartedInPage(baseline) {
+  try {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const bareStr = (s) => String(s || '').replace(/\s+/g, '');
+    const beforeSet = new Set(Array.isArray(baseline?.beforeMedia) ? baseline.beforeMedia : []);
+    for (let i = 0; i < 20; i += 1) {
+      await sleep(450);
+      const txt = (document.body && document.body.innerText) || '';
+      if (/(out of credits|0 credits|no credits|insufficient credits|点数不足|积分不足|daily limit|quota exceeded)/i.test(txt)) {
+        return { started: false, isQuotaError: true, reason: 'Flow 提示积分不足或触达限流' };
+      }
+      if (/(not available in your country|suspended|disabled|unusual activity|异常活动|无法使用|没有权限)/i.test(txt)) {
+        return { started: false, isBanned: true, reason: 'Flow 账号受限或触发异常活动提示' };
+      }
+      const curPending = document.querySelectorAll('flow-pending-tile, mat-progress-spinner, [role="progressbar"]').length;
+      const curTiles = document.querySelectorAll('flow-grid-tile-container, [data-tile-id], flow-media-tile').length;
+      const curMainImgs = Array.from(document.querySelectorAll('main img, flow-grid-tile-container img, [data-tile-id] img')).filter((img) => {
+        const s = img.currentSrc || img.src || '';
+        return s && !beforeSet.has(s) && !(img.dataset && img.dataset.veloxPreSend === '1');
+      }).length;
+      const curVids = Array.from(document.querySelectorAll('video')).filter((v) => {
+        const s = v.currentSrc || v.src || v.querySelector('source')?.src || '';
+        return s && !beforeSet.has(s);
+      }).length;
+      const ed = document.querySelector('flow-rich-text-editor div.ProseMirror') || document.querySelector('div.ProseMirror[contenteditable="true"]');
+      const curEdLen = bareStr(ed ? ed.textContent : '').length;
+      const hasPct = /\b\d{1,2}%\b/.test(txt);
+
+      if (
+        curPending > (baseline?.beforePendingCnt || 0) ||
+        curTiles > (baseline?.beforeTileCnt || 0) ||
+        curMainImgs > 0 ||
+        curVids > 0 ||
+        hasPct ||
+        ((baseline?.editorLenBefore || 0) > 10 && curEdLen === 0)
+      ) {
+        return { started: true };
+      }
+    }
+    const edNow = document.querySelector('flow-rich-text-editor div.ProseMirror') || document.querySelector('div.ProseMirror[contenteditable="true"]');
+    const curEdLen = bareStr(edNow ? edNow.textContent : '').length;
+    return {
+      started: false,
+      diag: `url=${location.pathname.slice(0, 28)} edLen=${curEdLen} tiles=${document.querySelectorAll('flow-grid-tile-container, [data-tile-id], flow-media-tile').length}`
+    };
+  } catch (err) {
+    return { started: false, diag: err.message || String(err) };
   }
 }
 
@@ -8747,13 +9713,11 @@ async function inspectFlowLatestMediaInPage(mediaType, beforeMediaList, refFinge
         return false;
       };
 
-      const tileScopedImgs = Array.from(document.querySelectorAll('flow-grid-tile-container img, [data-tile-id] img, flow-media-tile img, flow-asset-grid img'));
-      const candidateImgPool = tileScopedImgs.length > 0 ? tileScopedImgs : Array.from(document.querySelectorAll('main img'));
-      const imgs = candidateImgPool.filter((img) => {
+      const isValidGeneratedFlowImg = (img, requireMainArea = false) => {
         const src = img.currentSrc || img.src || '';
         if (!src || beforeSet.has(src)) return false;
         if (img.dataset && img.dataset.veloxPreSend === '1') return false;
-        if (img.closest('aside, nav, header, footer, flow-sidebar, flow-prompt-box, .cdk-overlay-pane, [class*="sidebar"], [class*="library"], [class*="drawer"], form, [role="textbox"], [data-testid*="attachment"], [aria-label*="upload" i], [aria-label*="reference" i], [aria-label*="ingredient" i]')) {
+        if (img.closest('aside, nav, header, footer, flow-sidebar, flow-prompt-box, .cdk-overlay-pane, [class*="sidebar"], [class*="library"], [class*="drawer"], [class*="avatar"], form, [role="textbox"], [data-testid*="attachment"], [aria-label*="upload" i], [aria-label*="reference" i], [aria-label*="ingredient" i]')) {
           return false;
         }
         if (src.includes('avatar') || src.includes('icon') || src.includes('favicon') || src.includes('googleusercontent.com/a/')) {
@@ -8763,14 +9727,21 @@ async function inspectFlowLatestMediaInPage(mediaType, beforeMediaList, refFinge
         const nw = img.naturalWidth || 0;
         const nh = img.naturalHeight || 0;
         const r = img.getBoundingClientRect();
-        if (!((nw >= 256 && nh >= 256) && (r.width >= 180 && r.height >= 180))) return false;
+        if (!(nw >= 256 && nh >= 256 && r.width >= 150 && r.height >= 120)) return false;
+        if (requireMainArea && (r.left < 140 || r.top < 45)) return false;
         if (isFlowImgRef(img)) {
           try { img.dataset.veloxPreSend = '1'; } catch (_) {}
           beforeSet.add(src);
           return false;
         }
         return true;
-      });
+      };
+
+      const tileScopedImgs = Array.from(document.querySelectorAll('flow-grid-tile-container img, [data-tile-id] img, flow-media-tile img, flow-asset-grid img'))
+        .filter((img) => isValidGeneratedFlowImg(img, false));
+      const imgs = tileScopedImgs.length > 0
+        ? tileScopedImgs
+        : Array.from(document.querySelectorAll('img')).filter((img) => isValidGeneratedFlowImg(img, true));
       if (imgs.length === 0) {
         return { status: 'pending' };
       }
@@ -8829,7 +9800,7 @@ async function executeFlowBridge(account, mediaType, promptText, filename, exclu
   let runnerLabel = account.name;
 
   const isVideoReq = mediaType === 'video';
-  const minFlowCredits = isVideoReq ? 10 : 2;
+  const minFlowCredits = 10;
   const usePool = Boolean(account?.isStudioWorkbench) || Boolean(fCfg.useSharedPool) || (Array.isArray(fCfg.pool) && fCfg.pool.length > 0);
   if (usePool) {
     selectedFlowPoolAcc = pickAvailableFlowPoolAccount(excludedPoolIds, minFlowCredits);
@@ -8897,7 +9868,105 @@ async function executeFlowBridge(account, mediaType, promptText, filename, exclu
       resolvedFlowRefs = await resolveBridgeRefImagesForAccount(account, refImages);
     }
     const sendCode = `(${sendFlowPromptInPage.toString()})(${JSON.stringify(promptText)}, ${JSON.stringify(resolvedFlowRefs)}, ${JSON.stringify(minFlowCredits)}, ${JSON.stringify({ mediaType, ...(flowOpts || {}) })})`;
-    const sendRes = await entry.el.executeJavaScript(sendCode, true);
+    let sendRes = await entry.el.executeJavaScript(sendCode, true);
+
+    // 🖱️⌨️ 原生 Chromium 硬件级键鼠注入（穿透后台无焦点 webview，让 ProseMirror + Angular + reCAPTCHA 100% 识别为真实用户操作！）
+    if (sendRes && sendRes.ok && sendRes.needsNativeInput && sendRes.editorPoint) {
+      const nativeClickWv = async (wv, x, y) => {
+        try {
+          if (typeof wv.focus === 'function') wv.focus();
+          wv.sendInputEvent({ type: 'mouseMove', x, y });
+          await new Promise((r) => setTimeout(r, 40));
+          wv.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+          await new Promise((r) => setTimeout(r, 65));
+          wv.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+        } catch (_) {}
+      };
+      const isMac = /mac/i.test(navigator.platform || navigator.userAgent || '');
+      const modKey = isMac ? 'meta' : 'control';
+
+      // 1) 原生点击 ProseMirror 输入框获取 Chromium 焦点
+      await nativeClickWv(entry.el, sendRes.editorPoint.x, sendRes.editorPoint.y);
+      await new Promise((r) => setTimeout(r, 180));
+
+      // 2) 原生全选删除 + Chromium 原生 insertText 写入提示词
+      try {
+        entry.el.sendInputEvent({ type: 'keyDown', keyCode: 'A', modifiers: [modKey] });
+        entry.el.sendInputEvent({ type: 'keyUp', keyCode: 'A', modifiers: [modKey] });
+        await new Promise((r) => setTimeout(r, 60));
+        entry.el.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
+        entry.el.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
+        await new Promise((r) => setTimeout(r, 140));
+        if (typeof entry.el.insertText === 'function') {
+          await entry.el.insertText(promptText);
+        }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 450));
+
+      // 3) 校验框内提示词并获取已激活的生成按钮坐标 + 基线
+      const prepCode = `(${prepareFlowNativeClickInPage.toString()})(${JSON.stringify(promptText)})`;
+      const prepRes = await entry.el.executeJavaScript(prepCode, true).catch((e) => ({ ok: false, reason: e.message }));
+      if (!prepRes || !prepRes.ok || !prepRes.btnPoint) {
+        sendRes = {
+          ok: false,
+          isNavTimeout: true,
+          flowCredits: sendRes.flowCredits,
+          nextRefreshAt: sendRes.nextRefreshAt,
+          reason: prepRes?.reason || 'Flow 编辑器未就绪或生成按钮不可点'
+        };
+      } else {
+        // 4) 原生硬件鼠标点击 Flow 生成按钮（isTrusted: true！）
+        await nativeClickWv(entry.el, prepRes.btnPoint.x, prepRes.btnPoint.y);
+        const confCode = `(${confirmFlowGenerationStartedInPage.toString()})(${JSON.stringify({
+          beforeMedia: prepRes.beforeMedia,
+          beforePendingCnt: prepRes.beforePendingCnt,
+          beforeTileCnt: prepRes.beforeTileCnt,
+          beforeMainImgCnt: prepRes.beforeMainImgCnt,
+          editorLenBefore: prepRes.editorLenBefore
+        })})`;
+        let confRes = await entry.el.executeJavaScript(confCode, true).catch(() => ({ started: false }));
+
+        // 若首次原生硬件点击未触发（后台 webview 无焦点），补发 DOM 完整鼠标事件链点击生成按钮 + 原生 Enter！
+        if (!confRes?.started && !confRes?.isQuotaError && !confRes?.isBanned) {
+          try {
+            await entry.el.executeJavaScript(`(() => {
+              const btn = document.querySelector('button.generate-icon-button, flow-generate-icon-button button') ||
+                Array.from(document.querySelectorAll('mat-icon')).filter((m) => (m.textContent || '').trim() === 'arrow_forward').map((m) => m.closest('button')).filter(Boolean).pop();
+              if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+                btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                btn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+                btn.click();
+              }
+            })()`, true).catch(() => {});
+            await new Promise((r) => setTimeout(r, 150));
+            entry.el.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+            entry.el.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+          } catch (_) {}
+          confRes = await entry.el.executeJavaScript(confCode, true).catch(() => ({ started: false }));
+        }
+
+        if (confRes && confRes.started) {
+          sendRes = {
+            ok: true,
+            beforeMedia: prepRes.beforeMedia || [],
+            flowCredits: sendRes.flowCredits,
+            nextRefreshAt: sendRes.nextRefreshAt
+          };
+        } else {
+          sendRes = {
+            ok: false,
+            isQuotaError: Boolean(confRes?.isQuotaError),
+            isBanned: Boolean(confRes?.isBanned),
+            isNavTimeout: !confRes?.isQuotaError && !confRes?.isBanned,
+            flowCredits: sendRes.flowCredits,
+            nextRefreshAt: sendRes.nextRefreshAt,
+            reason: confRes?.reason || `点击 Flow 生成按钮后页面未启动生成 [${confRes?.diag || 'no-diag'}]`
+          };
+        }
+      }
+    }
+
     if (!sendRes || !sendRes.ok) {
       const errMsg = sendRes?.reason || '发送提示词到 Google Flow 失败';
       if (selectedFlowPoolAcc) {
@@ -8914,6 +9983,7 @@ async function executeFlowBridge(account, mediaType, promptText, filename, exclu
           if (Number.isFinite(Number(sendRes.flowCredits))) selectedFlowPoolAcc.flowCredits = Number(sendRes.flowCredits);
           else selectedFlowPoolAcc.flowCredits = 0;
           selectedFlowPoolAcc.loginNote = sendRes.reason || `今日积分不足（剩 ${selectedFlowPoolAcc.flowCredits} 点）`;
+          if (typeof window.markGoogleMasterCooling === 'function') window.markGoogleMasterCooling(selectedFlowPoolAcc, 'flow', selectedFlowPoolAcc.cooldownUntil, selectedFlowPoolAcc.loginNote, { flowCredits: selectedFlowPoolAcc.flowCredits });
         } else if (sendRes?.isNavTimeout) {
           selectedFlowPoolAcc.status = 'cooldown';
           selectedFlowPoolAcc.cooldownUntil = Date.now() + 2 * 60 * 1000;
@@ -9410,7 +10480,7 @@ function autoWakeConfiguredAccounts() {
     state.settings.maxActiveSessions = 20;
     await persist();
   }
-  maxActiveInput.value = String(getMaxActiveSessions());
+  syncMaxActiveUI();
   autoSleepMinsInput.value = String(getAutoSleepMinutes());
   rollingWakeIntervalInput.value = String(getRollingWakeIntervalMinutes());
   rollingWakeStayInput.value = String(getRollingWakeStaySeconds());
@@ -10748,10 +11818,14 @@ async function initStudioWorkspace() {
     try {
       const st = await window.deskAPI.studioGetSettings?.();
       const encSel = document.getElementById('studioEncoderModeSelect');
-      if (encSel && st?.settings?.encoderMode) encSel.value = st.settings.encoderMode;
+      if (encSel) {
+        const em = String(st?.settings?.encoderMode || 'auto').toLowerCase();
+        encSel.value = ['auto', 'gpu', 'cpu'].includes(em) ? em : 'auto';
+      }
       const gpu = await window.deskAPI.studioDetectGpu?.();
       if (encSel && gpu?.ok && gpu.available && encSel.options[0]) {
-        encSel.options[0].textContent = `GPU 加速优先 (${gpu.encoder.replace('h264_', '').toUpperCase()})`;
+        const encTag = String(gpu.encoder || 'GPU').replace('h264_', '').toUpperCase();
+        encSel.options[0].textContent = `GPU 加速优先 (${encTag})`;
       }
     } catch (_) {}
   })();
@@ -11318,6 +12392,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       }
       const txt = buildShortDispatchText(pname, typeof activeAccount !== 'undefined' ? activeAccount : null);
       if (typeof activeAccount !== 'undefined' && activeAccount && typeof sendDirectReplyToAccount === 'function') {
+        if (typeof promoteDetailTab === 'function') promoteDetailTab(activeAccount.id);
         sendDirectReplyToAccount(activeAccount, txt, quickReplyInputEl, sendQuickReplyBtnEl);
       }
     });
@@ -12623,46 +13698,9 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         return { ok: true, updated: count, total: pool.length };
       }
 
-      if (action === 'mobileWorkbenchSubmit') {
-        const promptRaw = String(payload.prompt || '').trim();
-        if (!promptRaw) return { ok: false, error: '提示词不能为空' };
-        const engine = String(payload.engine || 'chatgpt');
-        const ratio = String(payload.ratio || '');
-        const count = Math.max(1, Math.min(4, Number(payload.count) || 1));
-        const prefix = String(payload.prefix || '').trim().replace(/[\\/:*?"<>|]/g, '_');
-        const refs = Array.isArray(payload.refImages) ? payload.refImages.slice(0, 6) : [];
-        const finalPrompt = ratio && !promptRaw.includes(ratio) ? `${ratio}比例，${promptRaw}` : promptRaw;
-        const studioAcc = { id: 'studio-workbench', name: '自由创作台', groupId: 'studio', isStudioWorkbench: true };
-        const ts = Date.now();
-
-        if (engine === 'chatgpt') {
-          for (let i = 0; i < count; i += 1) {
-            const suf = count > 1 ? `_${i + 1}` : '';
-            const fn = prefix ? `${prefix}${suf}.png` : `mob_${ts}${suf}.png`;
-            enqueueGlobalDrawTask(studioAcc, finalPrompt, fn, refs);
-          }
-        } else {
-          const mediaType = engine === 'flow_video' ? 'video' : 'image';
-          const ext = mediaType === 'video' ? '.mp4' : '.png';
-          for (let i = 0; i < count; i += 1) {
-            const suf = count > 1 ? `_${i + 1}` : '';
-            const fn = prefix ? `${prefix}${suf}${ext}` : `mob_flow_${ts}${suf}${ext}`;
-            executeFlowBridge(studioAcc, mediaType, finalPrompt, fn, new Set(), refs);
-          }
-        }
-        return { ok: true, submitted: count };
-      }
-
-      if (action === 'mobileWorkbenchResults') {
-        const list = typeof window.getVeloWorkbenchResultsList === 'function'
-          ? window.getVeloWorkbenchResultsList()
-          : [];
-        return { ok: true, results: list };
-      }
-
-      if (action === 'mobileBatchAction') {
-        if (typeof window.runVeloBatchMobileAction === 'function') {
-          return await window.runVeloBatchMobileAction(payload);
+      if (action === 'batchEngineAction') {
+        if (typeof window.runVeloBatchScheduledAction === 'function') {
+          return await window.runVeloBatchScheduledAction(payload);
         }
         return { ok: false, error: '批量引擎未就绪' };
       }
@@ -12920,8 +13958,6 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         if (lcPortInput) lcPortInput.value = String(cfg.port || 17890);
         if (lcRateLimitInput) lcRateLimitInput.value = String(cfg.rateLimitPer5Min || 3);
         if (lcTokenInput) lcTokenInput.value = cfg.token || '';
-        const bypassEl = document.getElementById('lcBypassMobileH5Toggle');
-        if (bypassEl) bypassEl.checked = cfg.bypassPermsForMobileH5 !== false;
         if (cfg.permissions) applyLcPermissionsToUI(cfg.permissions);
         else updateLcPermCountBadge();
         updateAiStatusIndicators(cfg);
@@ -12979,9 +14015,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       const port = Math.max(1024, Math.min(65535, Number(lcPortInput?.value) || 17890));
       const rateLimitPer5Min = Math.max(1, Math.min(30, Number(lcRateLimitInput?.value) || 3));
       const permissions = readLcPermissionsFromUI();
-      const bypassEl = document.getElementById('lcBypassMobileH5Toggle');
-      const bypassPermsForMobileH5 = bypassEl ? Boolean(bypassEl.checked) : true;
-      const cfg = await window.deskAPI.localControlUpdateConfig({ enabled, paused, port, rateLimitPer5Min, permissions, bypassPermsForMobileH5 });
+      const cfg = await window.deskAPI.localControlUpdateConfig({ enabled, paused, port, rateLimitPer5Min, permissions });
       if (cfg && cfg.ok) {
         updateAiStatusIndicators(cfg);
         lcModal?.classList.add('hidden');
@@ -13734,6 +14768,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     if (p.status === 'auth_needed' || p.status === 'login_failed') return 'auth';
     const elResetMs = Number(p.elevenNextResetUnix || 0) * 1000;
     if (Number.isFinite(Number(p.elevenRemainingChars)) && Number(p.elevenRemainingChars) <= 0 && elResetMs > now) return 'cooldown';
+    if (p.flowCredits !== undefined && p.flowCredits !== null && Number.isFinite(Number(p.flowCredits)) && Number(p.flowCredits) < 10) return 'cooldown';
     if (p.cooldownUntil && p.cooldownUntil > now) return 'cooldown';
     return 'available';
   }
@@ -14685,14 +15720,22 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         else if (p.disabled) badgeHtml = '<span style="color:#94a3b8;font-weight:600;">⏸️ 已停用</span>';
         else if (bucket === 'auth') badgeHtml = `<span style="color:#f87171;font-weight:600;" title="${escapeHtml(p.loginNote || '')}">🔐 ${escapeHtml(reasonTxt || '需验证/登录')}</span>`;
         else if (isElMonthlyCool) badgeHtml = `<span style="color:#fbbf24;font-weight:600;">⏳ 月额度已满 · ${escapeHtml(elResetLeft)}后重置</span>`;
+        else if (cpActiveTab === 'flow' && p.flowCredits !== undefined && p.flowCredits !== null && Number.isFinite(Number(p.flowCredits)) && Number(p.flowCredits) < 10) {
+          const fRefLeft = Number(p.flowRefreshAt) > now ? formatPoolCountdown(Number(p.flowRefreshAt), now) : (coolLeft || '');
+          badgeHtml = `<span style="color:#fbbf24;font-weight:600;">⏳ 冷却中（积分不足 · 剩${Number(p.flowCredits)}点${fRefLeft ? ` · ${escapeHtml(fRefLeft)}后刷新` : ''}）</span>`;
+        }
         else if (isCooling) badgeHtml = `<span style="color:#fbbf24;font-weight:600;">⏳ 冷却中 · 剩 ${escapeHtml(coolLeft)}</span>`;
 
         const banObj = (p.bannedIn && typeof p.bannedIn === 'object') ? p.bannedIn : {};
+        const coolObj = (p.coolingIn && typeof p.coolingIn === 'object') ? p.coolingIn : {};
         const banPills = isUnified ? `
           <span style="display:inline-flex;gap:3px;align-items:center;">
             ${[['chatgpt', 'GPT'], ['flow', 'Flow'], ['elevenlabs', 'EL']].map(([pk, pl]) => {
               const isB = Boolean(banObj[pk]);
-              return `<button type="button" data-cp-ban-toggle="${escapeHtml(p.id)}:${pk}" class="badge" style="cursor:pointer;border:1px solid ${isB ? 'rgba(248,113,113,0.6)' : 'rgba(148,163,184,0.22)'};font-size:9.5px;padding:1px 5px;color:${isB ? '#fca5a5' : '#94a3b8'};background:${isB ? 'rgba(248,113,113,0.16)' : 'transparent'};" title="点击标记/取消该谷歌母号在 ${pl} 是否已被封禁（封禁后绝不自动进入 ${pl} 专属池）">${isB ? `🚫${pl}封` : `${pl}可`}</button>`;
+              const cUntil = Number(coolObj[pk] || 0);
+              const isC = !isB && cUntil > now;
+              const cTxt = isC ? formatPoolCountdown(cUntil, now) : '';
+              return `<button type="button" data-cp-ban-toggle="${escapeHtml(p.id)}:${pk}" class="badge" style="cursor:pointer;border:1px solid ${isB ? 'rgba(248,113,113,0.6)' : (isC ? 'rgba(251,191,36,0.55)' : 'rgba(148,163,184,0.22)')};font-size:9.5px;padding:1px 5px;color:${isB ? '#fca5a5' : (isC ? '#fde68a' : '#94a3b8')};background:${isB ? 'rgba(248,113,113,0.16)' : (isC ? 'rgba(251,191,36,0.14)' : 'transparent')};" title="点击标记/取消该谷歌母号在 ${pl} 是否已被封禁（封禁或冷却中均自动跳过）">${isB ? `🚫${pl}封` : (isC ? `⏳${pl}冷(${cTxt})` : `${pl}可`)}</button>`;
             }).join('')}
           </span>` : '';
 
@@ -14701,7 +15744,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
           hasCred ? '<span class="badge" style="font-size:10px;color:#86efac;background:rgba(74,222,128,0.14);">🔑 账密</span>' : '',
           has2FA ? '<span class="badge" style="font-size:10px;color:#7dd3fc;background:rgba(56,189,248,0.14);">🛡️ 2FA</span>' : '',
           p.sharedPartition ? '<span class="badge" style="font-size:10px;color:#fde68a;background:rgba(251,191,36,0.14);">🌐 三站共用</span>' : '',
-          (cpActiveTab === 'flow' && flowCredVal !== null) ? `<span class="badge" style="font-size:10px;color:${flowCredVal > 0 ? '#7dd3fc' : '#fca5a5'};background:rgba(56,189,248,0.14);">⚡ 剩 ${flowCredVal} 点</span>` : '',
+          (cpActiveTab === 'flow' && flowCredVal !== null) ? `<span class="badge" style="font-size:10px;color:${flowCredVal >= 10 ? '#7dd3fc' : '#fca5a5'};background:${flowCredVal >= 10 ? 'rgba(56,189,248,0.14)' : 'rgba(248,113,113,0.16)'};">⚡ 剩 ${flowCredVal} 点</span>` : '',
           elRem !== null ? `<span class="badge" style="font-size:10px;color:${elRem > 500 ? '#c4b5fd' : '#fca5a5'};background:rgba(167,139,250,0.14);">🎙️ 剩 ${elRem.toLocaleString()}/${elLim.toLocaleString()}字${elResetLeft ? ` · ${elResetLeft}后重置` : ''}</span>` : '',
           banPills
         ].filter(Boolean).join(' ');
@@ -15036,7 +16079,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     document.getElementById('wbGoPoolBtn')?.addEventListener('click', () => switchView('computePool'));
     document.getElementById('wbOpenBridgeBtn')?.addEventListener('click', () => document.getElementById('openBridgeBtn')?.click());
 
-    // Workbench GPT & Flow dual-section listeners are wired in the v0.16.73 workbench block above.
+    // Workbench GPT & Flow dual-section listeners are wired in the v0.16.82 workbench block above.
     try { renderFlowPresetChips(); } catch (_) {}
 
     document.getElementById('cpTabUnifiedBtn')?.addEventListener('click', () => {
@@ -15090,13 +16133,18 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       showToast(merged > 0 ? `🔗 已将 ${merged} 组同邮箱谷歌账号合并为三站共用母号（ChatGPT / Flow / ElevenLabs 共享登录态）` : '✅ 已将所有 Gmail 槽位升级为三站共用谷歌母号', 4500);
     });
 
-    window.markGoogleMasterBanned = (slotOrEmail, platform, reason = '') => {
-      if (!Array.isArray(state?.googlePublicPool) || !platform) return;
+    const findGoogleMasterRecord = (slotOrEmail) => {
+      if (!Array.isArray(state?.googlePublicPool)) return null;
       const em = typeof slotOrEmail === 'string'
         ? slotOrEmail.trim().toLowerCase()
         : String(slotOrEmail?.email || cpVaultState?.metaMap?.[slotOrEmail?.id]?.email || '').trim().toLowerCase();
       const srcId = typeof slotOrEmail === 'object' ? slotOrEmail?.sourceGoogleId : '';
-      const master = state.googlePublicPool.find((g) => (srcId && g.id === srcId) || (em && String(g.email || cpVaultState?.metaMap?.[g.id]?.email || '').trim().toLowerCase() === em));
+      return state.googlePublicPool.find((g) => (srcId && g.id === srcId) || (em && String(g.email || cpVaultState?.metaMap?.[g.id]?.email || '').trim().toLowerCase() === em)) || null;
+    };
+
+    window.markGoogleMasterBanned = (slotOrEmail, platform, reason = '') => {
+      if (!platform) return;
+      const master = findGoogleMasterRecord(slotOrEmail);
       if (master) {
         if (!master.bannedIn || typeof master.bannedIn !== 'object') master.bannedIn = {};
         master.bannedIn[platform] = true;
@@ -15104,10 +16152,24 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       }
     };
 
+    window.markGoogleMasterCooling = (slotOrEmail, platform, untilMs = 0, reason = '', extra = {}) => {
+      if (!platform) return;
+      const master = findGoogleMasterRecord(slotOrEmail);
+      if (master) {
+        if (!master.coolingIn || typeof master.coolingIn !== 'object') master.coolingIn = {};
+        const targetUntil = Number(untilMs) > Date.now() ? Number(untilMs) : (Date.now() + 24 * 3600 * 1000);
+        master.coolingIn[platform] = targetUntil;
+        if (extra && Number.isFinite(Number(extra.flowCredits))) master.flowCredits = Number(extra.flowCredits);
+        if (extra && Number.isFinite(Number(extra.elevenRemainingChars))) master.elevenRemainingChars = Number(extra.elevenRemainingChars);
+        if (reason) master.loginNote = `${platform}冷却：${String(reason).slice(0, 60)}`;
+      }
+    };
+
     window.pullAccountFromGooglePublicPool = async (platform) => {
       if (!Array.isArray(state.googlePublicPool)) state.googlePublicPool = [];
       if (!Array.isArray(state.elevenlabsPool)) state.elevenlabsPool = [];
       await refreshVaultStateUI();
+      const now = Date.now();
       const metaMap = cpVaultState?.metaMap || {};
       const targetPool = platform === 'flow'
         ? (state.flowBridge.pool = state.flowBridge.pool || [])
@@ -15119,8 +16181,17 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         if (!em || existingEmails.has(em)) return false;
         if (g.disabled || g.status === 'banned') return false;
         if (g.bannedIn && g.bannedIn[platform]) return false;
+        if (g.coolingIn && Number(g.coolingIn[platform] || 0) > now) return false;
+        if (platform === 'flow' && g.flowCredits !== undefined && g.flowCredits !== null && Number.isFinite(Number(g.flowCredits)) && Number(g.flowCredits) < 10) return false;
+        if (platform === 'elevenlabs' && g.elevenRemainingChars !== undefined && g.elevenRemainingChars !== null && Number.isFinite(Number(g.elevenRemainingChars)) && Number(g.elevenRemainingChars) <= 0) return false;
         return true;
-      }).sort((a, b) => Number(Boolean(metaMap[b.id]?.hasPassword)) - Number(Boolean(metaMap[a.id]?.hasPassword)));
+      }).sort((a, b) => {
+        const pwDiff = Number(Boolean(metaMap[b.id]?.hasPassword)) - Number(Boolean(metaMap[a.id]?.hasPassword));
+        if (pwDiff !== 0) return pwDiff;
+        const tA = Number(a.lastPulledAt?.[platform] || a.lastPulledAt?.any || 0);
+        const tB = Number(b.lastPulledAt?.[platform] || b.lastPulledAt?.any || 0);
+        return tA - tB;
+      });
 
       const cand = candidates[0];
       if (!cand) {
@@ -15142,6 +16213,9 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
           email: credRes.cred.email, password: credRes.cred.password, twoFactorSecret: credRes.cred.twoFactorSecret || ''
         });
       }
+      if (!cand.lastPulledAt || typeof cand.lastPulledAt !== 'object') cand.lastPulledAt = {};
+      cand.lastPulledAt[platform] = Date.now();
+      cand.lastPulledAt.any = Date.now();
       targetPool.push(newSlot);
       await persist();
       await refreshVaultStateUI();
@@ -15272,6 +16346,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
             const resetMs = Number(res.nextRefreshAt || 0) > Date.now() ? Number(res.nextRefreshAt) : (Number(res.nextResetUnix || 0) * 1000);
             p.cooldownUntil = resetMs > Date.now() ? resetMs : (Date.now() + 24 * 3600 * 1000);
             p.loginNote = res.reason || '额度已用完（冷却中）';
+            if (typeof window.markGoogleMasterCooling === 'function') window.markGoogleMasterCooling(p, platform, p.cooldownUntil, p.loginNote, { flowCredits: p.flowCredits, elevenRemainingChars: p.elevenRemainingChars });
             coolCnt += 1;
           } else if (res && (res.code === 'banned' || res.isBanned)) {
             p.status = 'banned';
@@ -15801,7 +16876,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         card.innerHTML = `
           <div><b>当前加密模式：</b>${isPw ? '<span style="color:#86efac;">🔒 主密码强加密（PBKDF2-SHA256 600,000 次 + AES-256-GCM）</span>' : '<span style="color:#fde68a;">🛡️ 自动解锁本地加密（系统 safeStorage + AES-256-GCM）</span>'}</div>
           <div><b>锁库状态：</b>${isLocked ? '<span style="color:#fca5a5;">已锁定（需输入主密码解锁后才可自动登录或导出）</span>' : '<span style="color:#4ade80;">已解锁就绪</span>'} · 已加密存储 <b>${cpVaultState.count || 0}</b> 条账号凭证</div>
-          <div class="muted" style="font-size:11px;">隔离策略：账密独立存放于加密库文件，与 MCP / 本地 HTTP / 手机远控完全物理隔离。</div>`;
+          <div class="muted" style="font-size:11px;">隔离策略：账密独立存放于本地加密库文件，与 MCP / 本地 HTTP 接口完全物理隔离。</div>`;
       }
       const unlockPane = document.getElementById('vsUnlockPane');
       if (unlockPane) {
@@ -16685,7 +17760,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     return added;
   }
 
-  window.runVeloBatchMobileAction = async (payload = {}) => {
+  window.runVeloBatchScheduledAction = async (payload = {}) => {
     const act = String(payload.action || '');
     if (act === 'syncCloud') {
       await syncFromTable(false);
@@ -17128,4309 +18203,8 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
 })();
 
 /* ============================================================================
- * 📱 Velo X v0.16.24: 隐秘移动端 H5 控制台开关与快捷访问管理
- * ============================================================================ */
-(function initV1624MobileStealthControl() {
-  let latestLcCfg = null;
-
-  function renderMobileUrlInfo(cfg) {
-    latestLcCfg = cfg;
-    const tag = document.getElementById('lcMobileStateTag');
-    const box = document.getElementById('lcMobileUrlBox');
-    const enChk = document.getElementById('lcMobileEnabledToggle');
-    const lanChk = document.getElementById('lcMobileLanBindToggle');
-    const slugInp = document.getElementById('lcMobileSlugInput');
-    if (!cfg) return;
-
-    if (enChk) enChk.checked = Boolean(cfg.mobileEnabled);
-    if (lanChk) lanChk.checked = Boolean(cfg.allowLanBind);
-    if (slugInp) slugInp.value = cfg.mobileSecretSlug || '';
-    if (tag) {
-      tag.textContent = cfg.mobileEnabled ? '🟢 已开启' : '已关闭';
-      tag.style.color = cfg.mobileEnabled ? '#4ade80' : '#94a3b8';
-    }
-    if (!box) return;
-    if (!cfg.mobileEnabled) {
-      box.innerHTML = '当前移动端入口处于<b>关闭隐身状态</b>（外部请求返回 404）。勾选上方开关并保存即可生成专属隐秘访问链接。';
-      return;
-    }
-
-    const hints = cfg.networkHints || {};
-    const tsUrls = Array.isArray(hints.tailscaleDirectUrls) ? hints.tailscaleDirectUrls : [];
-    const lanUrls = Array.isArray(hints.lanDirectUrls) ? hints.lanDirectUrls : [];
-    let lines = [];
-    lines.push(`<div>• <b>本机测试地址：</b><code>${escapeHtml(hints.localUrl || '')}</code></div>`);
-    if (cfg.allowLanBind && tsUrls.length > 0) {
-      lines.push(`<div>• <b>Tailscale 加密内网直连：</b><code style="color:#4ade80;">${escapeHtml(tsUrls[0])}</code></div>`);
-    } else if (tsUrls.length > 0) {
-      lines.push(`<div>• <b>检测到 Tailscale IP (${escapeHtml(hints.tailscaleIps[0])})：</b>勾选「允许 Tailscale / 局域网 IP 直连」或执行 <code>${escapeHtml(hints.tailscaleServeCmd)}</code> 即可手机访问</div>`);
-    }
-    if (cfg.allowLanBind && lanUrls.length > 0) {
-      lines.push(`<div>• <b>同 Wi-Fi 局域网地址：</b><code>${escapeHtml(lanUrls[0])}</code></div>`);
-    }
-    lines.push(`<div class="muted" style="margin-top:4px;">穿透方式：① Tailscale 运行 <code>${escapeHtml(hints.tailscaleServeCmd || '')}</code> 后访问 <code>https://你的机器名.ts.net/m/${escapeHtml(cfg.mobileSecretSlug)}</code>；② 或运行 <code>${escapeHtml(hints.cloudflareCmd || '')}</code> 后在生成域名后拼接 <code>/m/${escapeHtml(cfg.mobileSecretSlug)}</code>。</div>`);
-    box.innerHTML = lines.join('');
-  }
-
-  async function syncMobileStealthCfg() {
-    if (!window.deskAPI?.localControlGetConfig) return null;
-    const cfg = await window.deskAPI.localControlGetConfig();
-    if (cfg && cfg.ok) renderMobileUrlInfo(cfg);
-    return cfg;
-  }
-
-  async function openStealthMobilePanel() {
-    document.getElementById('openLocalControlBtn')?.click();
-    await syncMobileStealthCfg();
-    const det = document.getElementById('lcMobileStealthDetails');
-    if (det) {
-      det.open = true;
-      det.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  }
-
-  function wireV1624() {
-    // 1. 隐秘手势：双击左上角 Velo X 品牌 Logo/版本号 直达移动端控制台配置
-    document.getElementById('veloBrandStealthTrigger')?.addEventListener('dblclick', () => {
-      openStealthMobilePanel();
-    });
-
-    // 2. 隐秘快捷键：Alt + Shift + M 直达移动端控制台配置
-    window.addEventListener('keydown', (e) => {
-      if (e.altKey && e.shiftKey && (e.key === 'M' || e.key === 'm')) {
-        e.preventDefault();
-        openStealthMobilePanel();
-      }
-    });
-
-    // 3. 展开高级折叠区时刷新最新状态
-    document.getElementById('lcMobileStealthDetails')?.addEventListener('toggle', (e) => {
-      if (e.target && e.target.open) syncMobileStealthCfg();
-    });
-
-    document.getElementById('lcMobileSaveBtn')?.addEventListener('click', async () => {
-      if (!window.deskAPI?.localControlUpdateConfig) return;
-      const res = await window.deskAPI.localControlUpdateConfig({
-        mobileEnabled: Boolean(document.getElementById('lcMobileEnabledToggle')?.checked),
-        allowLanBind: Boolean(document.getElementById('lcMobileLanBindToggle')?.checked),
-        mobileSecretSlug: (document.getElementById('lcMobileSlugInput')?.value || '').trim()
-      });
-      if (res && res.ok) {
-        renderMobileUrlInfo(res);
-        if (typeof showToast === 'function') showToast('✅ 移动端隐秘通道设置已生效');
-      }
-    });
-
-    document.getElementById('lcMobileNewSlugBtn')?.addEventListener('click', async () => {
-      if (!window.deskAPI?.localControlUpdateConfig) return;
-      const res = await window.deskAPI.localControlUpdateConfig({ regenerateMobileSlug: true });
-      if (res && res.ok) {
-        renderMobileUrlInfo(res);
-        if (typeof showToast === 'function') showToast('🎲 已更换新的隐秘访问路径');
-      }
-    });
-
-    document.getElementById('lcMobileCopyMagicBtn')?.addEventListener('click', async () => {
-      const cfg = latestLcCfg || (await syncMobileStealthCfg());
-      if (!cfg) return;
-      const hints = cfg.networkHints || {};
-      const baseUrl = (cfg.allowLanBind && hints.tailscaleDirectUrls?.[0])
-        || (cfg.allowLanBind && hints.lanDirectUrls?.[0])
-        || hints.localUrl
-        || `http://127.0.0.1:${cfg.port}/m/${cfg.mobileSecretSlug}`;
-      const magic = `${baseUrl}?token=${encodeURIComponent(cfg.token)}`;
-      try {
-        await navigator.clipboard.writeText(magic);
-        if (typeof showToast === 'function') showToast('🔗 已复制带密钥的手机快捷链接（若走公网隧道请替换前面域名）', 4000);
-      } catch (_) {}
-    });
-
-    document.getElementById('lcMobileCopyTsCmdBtn')?.addEventListener('click', async () => {
-      const cfg = latestLcCfg || (await syncMobileStealthCfg());
-      const cmd = cfg?.networkHints?.tailscaleServeCmd || 'tailscale serve --bg 17890';
-      try {
-        await navigator.clipboard.writeText(cmd);
-        if (typeof showToast === 'function') showToast(`📋 已复制：${cmd}`);
-      } catch (_) {}
-    });
-
-    document.getElementById('lcMobileCopyCfCmdBtn')?.addEventListener('click', async () => {
-      const cfg = latestLcCfg || (await syncMobileStealthCfg());
-      const cmd = cfg?.networkHints?.cloudflareCmd || 'cloudflared tunnel --url http://127.0.0.1:17890';
-      try {
-        await navigator.clipboard.writeText(cmd);
-        if (typeof showToast === 'function') showToast(`📋 已复制：${cmd}`);
-      } catch (_) {}
-    });
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => setTimeout(wireV1624, 1650));
-  } else {
-    setTimeout(wireV1624, 1650);
-  }
-})();
-
-// ===== 🎬 智能压制工作台 · 全宽表格版（修复压制校验 + 表头文件夹批量/随机填充 + 云端表格自动下载 + 搜索分类预设库 v0.16.34） =====
-(function initSmartWorkbenchTableV1634() {
-  const DEFAULT_SITE = 'https://vn-subtitle-cloud.fb-muse-dad32d.workers.dev/';
-  const $ = (id) => document.getElementById(id);
-  const toast = (msg, ms = 3000) => {
-    if (typeof showToast === 'function') showToast(msg, ms);
-  };
-
-  let tableState = {
-    rows: [],
-    favorites: [],
-    activeRowId: '',
-    defaultNameMode: 'zh30',
-    defaultDurationSec: 8,
-    subtitleFontOverride: 'auto',
-    bgmAutoRandom: true,
-    bgmDir: '',
-    outputDir: '',
-    autoWatchTable: false,
-    autoWatchSec: 60,
-    aspectRatio: '9:16',
-    quality: 'medium',
-    motion: 'none',
-    autoCropFill: true,
-    antiDup: { mirror: false, speed: false, color: false },
-    bgmDucking: true,
-    bgmFade: true,
-    voiceVolume: 1.0,
-    importTargetDriveUrl: '',
-    wmCustomTr: '',
-    wmCustomBl: '',
-    wmImgEnable: false,
-    wmImgPath: '',
-    wmImgPos: 'top-right',
-    bgVolume: 0.30,
-    bgmVolume: 0.20,
-    selectedSite: DEFAULT_SITE,
-    importMode: 'excel',
-    importExcelPath: '',
-    importSheetUrl: '',
-    importTabName: '',
-    lastFolderByKind: { video: '', audio: '', text: '', bgm: '' }
-  };
-  let rowJobMap = new Map();
-  let pmActiveCategory = 'all';
-  let editingFavId = '';
-  let savingSourceRow = null;
-  let lockedBgmFiles = [];
-  let lockedBgmDeck = [];
-  let tuningSlotCtx = null; // { row, prefix }
-
-  function pickNextUniqueLockedBgm() {
-    if (!Array.isArray(lockedBgmFiles) || lockedBgmFiles.length === 0) return '';
-    if (lockedBgmDeck.length === 0) {
-      lockedBgmDeck = [...lockedBgmFiles];
-      for (let i = lockedBgmDeck.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [lockedBgmDeck[i], lockedBgmDeck[j]] = [lockedBgmDeck[j], lockedBgmDeck[i]];
-      }
-    }
-    const picked = lockedBgmDeck.shift();
-    return picked?.path || '';
-  }
-
-  function updateLockedBgmBadgeUI() {
-    const badge = $('swBgmLockedCountBadge');
-    if (!badge) return;
-    if (tableState.bgmDir && lockedBgmFiles.length > 0) {
-      badge.textContent = `🔒 已固定 (${lockedBgmFiles.length}首)`;
-      badge.title = `已固定背景音乐文件夹：${tableState.bgmDir}（共 ${lockedBgmFiles.length} 首，所有新增任务自动随机分配不同曲目）`;
-      badge.classList.remove('hidden');
-    } else if (tableState.bgmDir) {
-      badge.textContent = '🔒 已固定';
-      badge.classList.remove('hidden');
-    } else {
-      badge.classList.add('hidden');
-    }
-  }
-
-  async function lockAndLoadBgmFolder(dirPath = '', assignExisting = false) {
-    if (!window.deskAPI?.cloudListFolderFiles) return false;
-    const res = await window.deskAPI.cloudListFolderFiles({ dirPath, kind: 'bgm' });
-    if (!res || !res.ok) {
-      if (!res?.canceled && assignExisting) toast(`⚠️ ${res?.error || '读取音乐文件夹失败'}`);
-      return false;
-    }
-    const files = Array.isArray(res.files) ? res.files : [];
-    if (files.length === 0) {
-      if (assignExisting) toast('⚠️ 所选文件夹里没有找到音频文件 (.mp3/.wav/.m4a 等)');
-      return false;
-    }
-    tableState.bgmDir = res.dirPath;
-    if (!tableState.lastFolderByKind) tableState.lastFolderByKind = {};
-    tableState.lastFolderByKind.bgm = res.dirPath;
-    lockedBgmFiles = files;
-    lockedBgmDeck = [];
-    if ($('studioBgmDirInput')) {
-      $('studioBgmDirInput').value = res.dirPath;
-      $('studioBgmDirInput').dispatchEvent(new Event('change'));
-    }
-    updateLockedBgmBadgeUI();
-
-    if (assignExisting) {
-      const targets = tableState.rows.filter((r) => r.bgmMode !== 'none');
-      targets.forEach((r) => {
-        const song = pickNextUniqueLockedBgm();
-        if (song) {
-          r.bgmMode = 'custom';
-          r.bgmPath = song;
-        }
-      });
-      saveState();
-      renderTable();
-      toast(`🔒 已固定音乐库「${shortBase(res.dirPath)}」（共 ${files.length} 首），已为当前任务分配不同音乐，后续新增任务也会自动随机分配`, 4200);
-    }
-    return true;
-  }
-
-  function getDroppedFilePath(file) {
-    if (!file) return '';
-    try {
-      if (window.deskAPI && typeof window.deskAPI.getPathForFile === 'function') {
-        const p = window.deskAPI.getPathForFile(file);
-        if (p) return p;
-      }
-    } catch (_) {}
-    return file.path ? String(file.path) : '';
-  }
-
-  function isCloudUrl(val) {
-    return /^https?:\/\//i.test(String(val || '').trim());
-  }
-
-  function createEmptyRow(partial = {}) {
-    let autoAssignedBgmMode = 'auto';
-    let autoAssignedBgmPath = '';
-    const autoRndOn = $('swBgmAutoRandomChk') ? Boolean($('swBgmAutoRandomChk').checked) : (tableState.bgmAutoRandom !== false);
-    if (!partial.bgmPath && partial.bgmMode !== 'none' && autoRndOn && lockedBgmFiles.length > 0) {
-      const nextSong = pickNextUniqueLockedBgm();
-      if (nextSong) {
-        autoAssignedBgmMode = 'custom';
-        autoAssignedBgmPath = nextSong;
-      }
-    }
-    return {
-      id: `row_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      checked: true,
-      videoPath: '',
-      bgPath: '',
-      bgClipPool: [],
-      clipPoolOrder: 'sequential',
-      clipDefaultSec: 10,
-      clipTransition: 'fade',
-      keepVideoAudio: true,
-      preflightIssues: [],
-      audioPath: '',
-      srtPath: '',
-      zhScriptText: '',
-      scriptText: '',
-      subtitleCode: '',
-      subtitleUrl: '',
-      subtitleTag: '',
-      subtitleAdj: null,
-      particleCode: '',
-      particleUrl: '',
-      particleTag: '',
-      particleAdj: null,
-      borderCode: '',
-      borderUrl: '',
-      borderTag: '',
-      borderAdj: null,
-      elementCode: '',
-      elementUrl: '',
-      elementTag: '',
-      elementAdj: null,
-      bgmMode: autoAssignedBgmMode,
-      bgmPath: autoAssignedBgmPath,
-      bgmVolume: 0.16,
-      watermarkLang: 'auto',
-      nameMode: tableState.defaultNameMode || 'zh30',
-      durationSec: '',
-      outputName: '',
-      outputPath: '',
-      statusText: '待压制',
-      ...partial
-    };
-  }
-
-  function shortBase(p) {
-    if (!p) return '';
-    const s = String(p).trim();
-    if (isCloudUrl(s)) {
-      const m = s.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
-      if (m) return `云端文件_${m[1].slice(0, 6)}`;
-      try {
-        const seg = new URL(s).pathname.split('/').filter(Boolean).pop();
-        return seg ? decodeURIComponent(seg) : '云端链接';
-      } catch (_) {
-        return '云端链接';
-      }
-    }
-    const norm = s.replace(/\\/g, '/');
-    return norm.split('/').pop() || norm;
-  }
-
-  function stemOfPath(p) {
-    return shortBase(p).replace(/\.[^.]+$/, '').trim();
-  }
-
-  // 长文件名智能中间省略，保留开头和扩展名，防止撑宽挤压右侧列（完整名称放 title 悬停查看）
-  function compactDisplayName(p, maxLen = 15) {
-    const base = shortBase(p);
-    if (!base) return '';
-    const chars = Array.from(base);
-    if (chars.length <= maxLen) return base;
-    const dotIdx = base.lastIndexOf('.');
-    const ext = dotIdx > 0 && base.length - dotIdx <= 6 ? base.slice(dotIdx) : '';
-    const stemChars = Array.from(ext ? base.slice(0, dotIdx) : base);
-    const keepHead = Math.max(4, Math.min(8, maxLen - ext.length - 4));
-    const keepTail = Math.max(2, Math.min(4, maxLen - ext.length - keepHead - 1));
-    if (stemChars.length <= keepHead + keepTail + 1) return base;
-    return `${stemChars.slice(0, keepHead).join('')}…${stemChars.slice(-keepTail).join('')}${ext}`;
-  }
-
-  function cleanFileNamePart(str) {
-    return String(str || '')
-      .replace(/[\\/:*?"<>|\r\n\t]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .replace(/^[.\s]+|[.\s]+$/g, '');
-  }
-
-  function scriptFirstN(text, maxChars = 30) {
-    const cleaned = cleanFileNamePart(text);
-    if (!cleaned || isCloudUrl(cleaned)) return '';
-    return Array.from(cleaned).slice(0, maxChars).join('').trim();
-  }
-
-  function computeRowOutputName(row, idx) {
-    let mode = row.nameMode || tableState.defaultNameMode || 'zh30';
-    if (mode === 'script20') mode = 'zh30';
-    const fromZh30 = scriptFirstN(row.zhScriptText || '', 30);
-    const fromForeign30 = scriptFirstN(row.scriptText || '', 30);
-    const fromMedia = cleanFileNamePart(stemOfPath(row.videoPath || row.bgPath || ''));
-    const fromAudio = cleanFileNamePart(stemOfPath(row.audioPath || ''));
-    const fromCustom = cleanFileNamePart(row.outputName || '');
-    const fallback = `任务_${idx + 1}`;
-
-    if (mode === 'custom') return fromCustom || fromZh30 || fromMedia || fromForeign30 || fromAudio || fallback;
-    if (mode === 'media') return fromMedia || fromZh30 || fromForeign30 || fromAudio || fromCustom || fallback;
-    if (mode === 'audio') return fromAudio || fromMedia || fromZh30 || fromForeign30 || fromCustom || fallback;
-    if (mode === 'script30') return fromForeign30 || fromZh30 || fromMedia || fromAudio || fromCustom || fallback;
-    // 默认：中文文案前30字；无中文文案则看外语文案前30字；都没有文案默认取视频/背景文件名
-    return fromZh30 || fromForeign30 || fromMedia || fromAudio || fromCustom || fallback;
-  }
-
-  function inferHostTag(url) {
-    const s = String(url || '').toLowerCase();
-    if (s.includes('vn-subtitle')) return 'VN';
-    if (s.includes('mmreels')) return 'MM';
-    if (s.includes('reels-tl')) return 'TL5';
-    if (s.includes('tl-subtitle')) return 'TL';
-    return '云';
-  }
-
-  function updateQuickParamsBadge() {
-    const b = $('swQuickParamsBadge');
-    if (!b) return;
-    const ar = $('swAspectRatioSelect')?.value || tableState.aspectRatio || '9:16';
-    const qMap = { low: '极速', medium: '标准', high: '高清' };
-    const qLbl = qMap[$('swQualitySelect')?.value || tableState.quality || 'medium'] || '标准';
-    const bgmPct = $('swMixBgmVolRange') ? $('swMixBgmVolRange').value : Math.round((tableState.bgmVolume ?? 0.2) * 100);
-    const duck = ($('swBgmDuckingChk') ? $('swBgmDuckingChk').checked : tableState.bgmDucking) ? ' · 闪避' : '';
-    const mot = ($('swImageMotionSelect')?.value || tableState.motion || 'none') !== 'none' ? ' · 运镜' : '';
-    b.textContent = `${ar} · ${qLbl} · BGM ${bgmPct}%${duck}${mot}`;
-  }
-
-  async function saveState() {
-    tableState.wmCustomTr = $('swWmCustomTr')?.value || '';
-    tableState.wmCustomBl = $('swWmCustomBl')?.value || '';
-    tableState.wmImgEnable = Boolean($('swWmImgEnableChk')?.checked);
-    tableState.wmImgPath = $('swWmImgPathInput')?.value || '';
-    tableState.wmImgPos = $('swWmImgPosSelect')?.value || 'top-right';
-    tableState.bgVolume = $('swMixBgVolRange') ? (Number($('swMixBgVolRange').value) / 100) : (parseFloat($('swBgVolInput')?.value || '0.3') || 0);
-    tableState.voiceVolume = $('swMixVoiceVolRange') ? (Number($('swMixVoiceVolRange').value) / 100) : 1.0;
-    tableState.bgmVolume = $('swMixBgmVolRange') ? (Number($('swMixBgmVolRange').value) / 100) : (parseFloat($('swBgmVolInput')?.value || '0.2') || 0.2);
-    tableState.aspectRatio = $('swAspectRatioSelect')?.value || tableState.aspectRatio || '9:16';
-    tableState.quality = $('swQualitySelect')?.value || tableState.quality || 'medium';
-    tableState.motion = $('swImageMotionSelect')?.value || tableState.motion || 'none';
-    tableState.autoCropFill = $('swAutoCropFillChk') ? Boolean($('swAutoCropFillChk').checked) : true;
-    tableState.bgmDucking = $('swBgmDuckingChk') ? Boolean($('swBgmDuckingChk').checked) : true;
-    tableState.bgmFade = $('swBgmFadeChk') ? Boolean($('swBgmFadeChk').checked) : true;
-    tableState.antiDup = {
-      mirror: Boolean($('swAntiDupMirrorChk')?.checked),
-      speed: Boolean($('swAntiDupSpeedChk')?.checked),
-      color: Boolean($('swAntiDupColorChk')?.checked)
-    };
-    updateQuickParamsBadge();
-    tableState.selectedSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
-    tableState.defaultNameMode = $('swDefaultNameModeSelect')?.value || tableState.defaultNameMode || 'script20';
-    const dVal = parseFloat($('swDefaultDurationInput')?.value || '8');
-    tableState.defaultDurationSec = (Number.isFinite(dVal) && dVal >= 1 && dVal <= 600) ? dVal : 8;
-    tableState.subtitleFontOverride = $('swSubtitleFontSelect')?.value || 'auto';
-    tableState.bgmAutoRandom = $('swBgmAutoRandomChk') ? Boolean($('swBgmAutoRandomChk').checked) : true;
-    if ($('studioBgmDirInput') && $('studioBgmDirInput').value.trim()) tableState.bgmDir = $('studioBgmDirInput').value.trim();
-    if ($('studioOutputDirInput')) tableState.outputDir = $('studioOutputDirInput').value.trim();
-    tableState.autoWatchTable = Boolean($('swTiAutoWatchChk')?.checked);
-    tableState.autoWatchSec = Number($('swTiAutoWatchSecSel')?.value) || 60;
-    tableState.importTargetDriveUrl = ($('swTiTargetDriveInput')?.value || tableState.importTargetDriveUrl || '').trim();
-    try {
-      await window.deskAPI?.cloudSaveWorkbenchState?.(tableState);
-    } catch (_) {}
-  }
-
-  function updateSummary() {
-    const el = $('swTableSummaryText');
-    const checkedCnt = tableState.rows.filter((r) => r.checked).length;
-    if (el) el.textContent = `共 ${tableState.rows.length} 行 · 已勾选 ${checkedCnt} 行`;
-    const batchBtn = $('swBatchRenderCheckedBtn');
-    if (batchBtn) batchBtn.textContent = `🚀 一键全部压制 (${checkedCnt})`;
-    const allChk = $('swCheckAllRows');
-    if (allChk && tableState.rows.length > 0) {
-      allChk.checked = checkedCnt === tableState.rows.length;
-      allChk.indeterminate = checkedCnt > 0 && checkedCnt < tableState.rows.length;
-    }
-  }
-
-  function getSyncTargetRows() {
-    const checkedRows = tableState.rows.filter((r) => r.checked);
-    if (checkedRows.length >= 1) return checkedRows;
-    const activeRow = tableState.rows.find((r) => r.id === tableState.activeRowId);
-    return activeRow ? [activeRow] : (tableState.rows[0] ? [tableState.rows[0]] : []);
-  }
-
-  function bindDropZone(el, onFiles) {
-    el.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      el.style.outline = '1.5px dashed #38bdf8';
-      el.style.background = 'rgba(56,189,248,0.12)';
-    });
-    el.addEventListener('dragleave', () => {
-      el.style.outline = '';
-      el.style.background = '';
-    });
-    el.addEventListener('drop', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      el.style.outline = '';
-      el.style.background = '';
-      const files = Array.from(e.dataTransfer?.files || []);
-      if (files.length > 0) onFiles(files);
-    });
-  }
-
-  // ===== 📚 可扩展收藏预设库（快捷下拉 + 独立搜索分组管理弹窗） =====
-  function getSortedFavorites() {
-    const favs = Array.isArray(tableState.favorites) ? [...tableState.favorites] : [];
-    return favs.sort((a, b) => {
-      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
-      return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
-    });
-  }
-
-  function applyFavoriteToTargets(fav) {
-    if (!fav) return;
-    const targets = getSyncTargetRows();
-    if (!targets.length) return toast('⚠️ 请先新增任务行');
-    const isFull = Boolean(fav.fullRecipe);
-    if (isFull && fav.fullRecipe) {
-      const fr = fav.fullRecipe;
-      if (fr.defaultDurationSec && $('swDefaultDurationInput')) {
-        tableState.defaultDurationSec = Number(fr.defaultDurationSec) || 8;
-        $('swDefaultDurationInput').value = String(tableState.defaultDurationSec);
-      }
-      if (fr.subtitleFontOverride && $('swSubtitleFontSelect')) {
-        tableState.subtitleFontOverride = fr.subtitleFontOverride;
-        $('swSubtitleFontSelect').value = fr.subtitleFontOverride;
-      }
-      if (fr.defaultNameMode && $('swDefaultNameModeSelect')) {
-        tableState.defaultNameMode = fr.defaultNameMode;
-        $('swDefaultNameModeSelect').value = fr.defaultNameMode;
-      }
-      if (fr.aspectRatio && $('swAspectRatioSelect')) $('swAspectRatioSelect').value = fr.aspectRatio;
-      if (fr.quality && $('swQualitySelect')) $('swQualitySelect').value = fr.quality;
-      if (fr.motion && $('swImageMotionSelect')) $('swImageMotionSelect').value = fr.motion;
-      if (fr.autoCropFill !== undefined && $('swAutoCropFillChk')) $('swAutoCropFillChk').checked = Boolean(fr.autoCropFill);
-      if (fr.bgmDucking !== undefined && $('swBgmDuckingChk')) $('swBgmDuckingChk').checked = Boolean(fr.bgmDucking);
-      if (fr.bgmFade !== undefined && $('swBgmFadeChk')) $('swBgmFadeChk').checked = Boolean(fr.bgmFade);
-      if (fr.antiDup) {
-        if ($('swAntiDupMirrorChk')) $('swAntiDupMirrorChk').checked = Boolean(fr.antiDup.mirror);
-        if ($('swAntiDupSpeedChk')) $('swAntiDupSpeedChk').checked = Boolean(fr.antiDup.speed);
-        if ($('swAntiDupColorChk')) $('swAntiDupColorChk').checked = Boolean(fr.antiDup.color);
-      }
-      if (fr.bgVolume !== undefined && $('swMixBgVolRange')) {
-        const p = Math.round(Number(fr.bgVolume) * 100);
-        $('swMixBgVolRange').value = String(p);
-        if ($('swMixBgVolVal')) $('swMixBgVolVal').textContent = `${p}%`;
-      }
-      if (fr.voiceVolume !== undefined && $('swMixVoiceVolRange')) {
-        const p = Math.round(Number(fr.voiceVolume) * 100);
-        $('swMixVoiceVolRange').value = String(p);
-        if ($('swMixVoiceVolVal')) $('swMixVoiceVolVal').textContent = `${p}%`;
-      }
-      if (fr.bgmVolume !== undefined && $('swMixBgmVolRange')) {
-        const p = Math.round(Number(fr.bgmVolume) * 100);
-        $('swMixBgmVolRange').value = String(p);
-        if ($('swMixBgmVolVal')) $('swMixBgmVolVal').textContent = `${p}%`;
-      }
-      if (fr.bgmDir && $('studioBgmDirInput')) $('studioBgmDirInput').value = fr.bgmDir;
-    }
-    targets.forEach((r) => {
-      ['subtitle', 'particle', 'border', 'element'].forEach((p) => {
-        r[`${p}Code`] = fav[`${p}Code`] || '';
-        r[`${p}Url`] = fav[`${p}Url`] || '';
-        r[`${p}Tag`] = fav[`${p}Tag`] || '';
-        r[`${p}Adj`] = fav[`${p}Adj`] ? { ...fav[`${p}Adj`] } : null;
-      });
-      if (isFull && fav.fullRecipe) {
-        if (fav.fullRecipe.watermarkLang) r.watermarkLang = fav.fullRecipe.watermarkLang;
-        if (fav.fullRecipe.defaultNameMode) r.nameMode = fav.fullRecipe.defaultNameMode;
-        if (fav.fullRecipe.bgmMode) r.bgmMode = fav.fullRecipe.bgmMode;
-      }
-    });
-    saveState();
-    renderTable();
-    toast(`⭐ 已将${isFull ? '整套出片方案' : '样式预设'}「${fav.name}」套用到 ${targets.length} 个任务行`);
-  }
-
-  function renderFavoritesQuickControls() {
-    const favs = getSortedFavorites();
-    const sel = $('swFavQuickSelect');
-    const mgrBtn = $('swOpenPresetMgrBtn');
-    const pmBadge = $('swPmCountBadge');
-    if (mgrBtn) mgrBtn.textContent = `📚 预设库 (${favs.length})`;
-    if (pmBadge) pmBadge.textContent = `${favs.length} 个预设`;
-    if (sel) {
-      sel.innerHTML = `<option value="">⭐ 快速套用预设 (${favs.length})...</option>`;
-      favs.forEach((f) => {
-        const opt = document.createElement('option');
-        opt.value = f.id;
-        const pin = f.pinned ? '📌 ' : '';
-        const grp = f.group ? `[${f.group}] ` : '';
-        const codes = [f.subtitleCode, f.particleCode, f.borderCode, f.elementCode].filter(Boolean).join('+');
-        opt.textContent = `${pin}${grp}${f.name}${codes ? ' (' + codes + ')' : ''}`;
-        sel.appendChild(opt);
-      });
-    }
-  }
-
-  function renderPresetManagerModal() {
-    const favs = getSortedFavorites();
-    const catsWrap = $('swPmCategoryTabs');
-    const listEl = $('swPmList');
-    const kw = ($('swPmSearchInput')?.value || '').trim().toLowerCase();
-    if (!catsWrap || !listEl) return;
-
-    const groupSet = new Set();
-    favs.forEach((f) => { if (f.group) groupSet.add(f.group); });
-    const tabs = [
-      { key: 'all', label: `全部 (${favs.length})` },
-      { key: '__pinned__', label: `📌 置顶 (${favs.filter((f) => f.pinned).length})` },
-      ...Array.from(groupSet).map((g) => ({ key: g, label: `${g} (${favs.filter((f) => f.group === g).length})` }))
-    ];
-    if (!tabs.some((t) => t.key === pmActiveCategory)) pmActiveCategory = 'all';
-
-    catsWrap.innerHTML = '';
-    tabs.forEach((t) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = t.key === pmActiveCategory ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
-      b.textContent = t.label;
-      b.addEventListener('click', () => {
-        pmActiveCategory = t.key;
-        renderPresetManagerModal();
-      });
-      catsWrap.appendChild(b);
-    });
-
-    const filtered = favs.filter((f) => {
-      if (pmActiveCategory === '__pinned__' && !f.pinned) return false;
-      if (pmActiveCategory !== 'all' && pmActiveCategory !== '__pinned__' && (f.group || '') !== pmActiveCategory) return false;
-      if (kw) {
-        const hay = [f.name, f.group, f.subtitleCode, f.particleCode, f.borderCode, f.elementCode].join(' ').toLowerCase();
-        if (!hay.includes(kw)) return false;
-      }
-      return true;
-    });
-
-    if (filtered.length === 0) {
-      listEl.innerHTML = '<div class="muted" style="text-align:center;padding:28px;font-size:12px;">暂无匹配的收藏预设。在表格行末尾点「⭐ 存预设」即可添加。</div>';
-      return;
-    }
-
-    listEl.innerHTML = '';
-    filtered.forEach((f) => {
-      const card = document.createElement('div');
-      card.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:9px;background:rgba(30,41,59,0.62);border:1px solid rgba(148,163,184,0.2);flex-wrap:wrap;';
-      const pills = [
-        f.subtitleCode ? `<span class="badge" style="font-size:10.5px;">💬 ${escapeHtml(f.subtitleCode)}</span>` : '',
-        f.particleCode ? `<span class="badge" style="font-size:10.5px;">✨ ${escapeHtml(f.particleCode)}</span>` : '',
-        f.borderCode ? `<span class="badge" style="font-size:10.5px;">🖼️ ${escapeHtml(f.borderCode)}</span>` : '',
-        f.elementCode ? `<span class="badge" style="font-size:10.5px;">🎀 ${escapeHtml(f.elementCode)}</span>` : ''
-      ].filter(Boolean).join(' ');
-
-      card.innerHTML = `
-        <div style="flex:1;min-width:240px;">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            ${f.pinned ? '<span style="color:#fbbf24;">📌</span>' : ''}
-            <strong style="font-size:13px;">${escapeHtml(f.name)}</strong>
-            ${f.group ? `<span class="badge" style="font-size:10px;color:#7dd3fc;background:rgba(56,189,248,0.14);">${escapeHtml(f.group)}</span>` : ''}
-          </div>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:5px;">${pills || '<span class="muted">无样式编号</span>'}</div>
-        </div>
-        <div style="display:flex;gap:5px;flex-wrap:wrap;">
-          <button type="button" class="btn-primary xs-btn pm-apply">⚡ 套用到勾选行</button>
-          <button type="button" class="btn-ghost xs-btn pm-pin">${f.pinned ? '取消置顶' : '📌 置顶'}</button>
-          <button type="button" class="btn-secondary xs-btn pm-edit">✏️ 改名/分组</button>
-          <button type="button" class="btn-ghost xs-btn pm-del" style="color:#fca5a5;">🗑</button>
-        </div>
-      `;
-
-      card.querySelector('.pm-apply')?.addEventListener('click', () => {
-        applyFavoriteToTargets(f);
-        $('swPresetManagerModal')?.classList.add('hidden');
-      });
-      card.querySelector('.pm-pin')?.addEventListener('click', () => {
-        f.pinned = !f.pinned;
-        saveState();
-        renderFavoritesQuickControls();
-        renderPresetManagerModal();
-      });
-      card.querySelector('.pm-edit')?.addEventListener('click', () => openSaveFavModal(null, f));
-      card.querySelector('.pm-del')?.addEventListener('click', () => {
-        tableState.favorites = (tableState.favorites || []).filter((x) => x.id !== f.id);
-        saveState();
-        renderFavoritesQuickControls();
-        renderPresetManagerModal();
-      });
-      listEl.appendChild(card);
-    });
-  }
-
-  function openSaveFavModal(row, existingFav = null) {
-    savingSourceRow = row || null;
-    editingFavId = existingFav ? existingFav.id : '';
-    const src = existingFav || row;
-    if (!src) return;
-    const parts = [src.subtitleCode, src.particleCode, src.borderCode, src.elementCode].filter(Boolean);
-    if (!existingFav && parts.length === 0) {
-      parts.push('自定义出片方案');
-    }
-    if ($('swSfTitle')) $('swSfTitle').textContent = existingFav ? '✏️ 编辑收藏预设' : '⭐ 保存为收藏预设';
-    if ($('swSfPreviewCodes')) $('swSfPreviewCodes').textContent = `包含样式：${parts.join(' · ') || '无'}`;
-    if ($('swSfNameInput')) $('swSfNameInput').value = existingFav ? existingFav.name : parts.join(' + ');
-    if ($('swSfGroupInput')) $('swSfGroupInput').value = existingFav ? (existingFav.group || '') : '通用';
-    if ($('swSfPinChk')) $('swSfPinChk').checked = Boolean(existingFav?.pinned);
-    $('swSaveFavModal')?.classList.remove('hidden');
-    setTimeout(() => $('swSfNameInput')?.focus(), 40);
-  }
-
-  // ===== 📁 表头文件夹批量/随机填充引擎（询问用户打开/扩充多少行 v0.16.36） =====
-  let pendingFolderBatch = null;
-
-  function openFolderBatchModal(kind, dirPath, files, defaultOrder = 'seq') {
-    const kindLabels = { video: '背景素材(视频/图片)', audio: '人声配音', text: '文案/字幕(.txt/.srt)', bgm: 'BGM 背景音乐' };
-    const checkedCnt = tableState.rows.filter((r) => r.checked).length;
-    const folderShort = shortBase(dirPath) || dirPath;
-    pendingFolderBatch = { kind, dirPath, files };
-
-    if ($('swFbTitle')) $('swFbTitle').textContent = `📁 批量导入${kindLabels[kind] || '素材'}`;
-    if ($('swFbSummary')) {
-      $('swFbSummary').innerHTML =
-        `已选文件夹：<b>${escapeHtml(folderShort)}</b><br/>` +
-        `共扫描到 <b style="color:#38bdf8;">${files.length}</b> 个可用文件 · 当前表格共 <b>${tableState.rows.length}</b> 行（已勾选 <b>${checkedCnt}</b> 行）`;
-    }
-    if ($('swFbRowCountInput')) {
-      $('swFbRowCountInput').value = String(Math.max(1, files.length));
-    }
-    if ($('swFbCheckedLabel')) {
-      $('swFbCheckedLabel').textContent = `仅填充当前已勾选的 ${checkedCnt > 0 ? checkedCnt : tableState.rows.length} 行（不新增行）`;
-    }
-    // 默认：若文件数 > 1 且当前表格较少（或导入背景素材），默认选中「打开/扩充多行」；BGM 若已有多行勾选则也可自由切换
-    const preferExpand = kind === 'video' || tableState.rows.length <= 1 || checkedCnt < files.length;
-    if ($('swFbScopeExpandRadio')) $('swFbScopeExpandRadio').checked = preferExpand;
-    if ($('swFbScopeCheckedRadio')) $('swFbScopeCheckedRadio').checked = !preferExpand;
-
-    if ($('swFbOrderSeqRadio')) $('swFbOrderSeqRadio').checked = defaultOrder !== 'rnd';
-    if ($('swFbOrderRndRadio')) $('swFbOrderRndRadio').checked = defaultOrder === 'rnd';
-
-    const matchWrap = $('swFbMatchStemWrap');
-    if (matchWrap) {
-      const showMatch = kind === 'audio' || kind === 'text';
-      matchWrap.classList.toggle('hidden', !showMatch);
-      if ($('swFbMatchStemChk')) $('swFbMatchStemChk').checked = showMatch && defaultOrder !== 'rnd';
-    }
-
-    $('swFolderBatchModal')?.classList.remove('hidden');
-  }
-
-  function applyPendingFolderBatch() {
-    if (!pendingFolderBatch) return;
-    const { kind, files } = pendingFolderBatch;
-    const scope = $('swFbScopeCheckedRadio')?.checked ? 'checked' : 'expand';
-    const desiredRows = Math.max(1, Math.min(500, parseInt($('swFbRowCountInput')?.value || String(files.length), 10) || files.length));
-    const orderMode = $('swFbOrderRndRadio')?.checked ? 'rnd' : 'seq';
-    const matchStem = Boolean($('swFbMatchStemChk')?.checked) && (kind === 'audio' || kind === 'text') && orderMode === 'seq';
-
-    const tpl = tableState.rows.find((r) => r.checked) || tableState.rows[0] || createEmptyRow();
-    const copyStyleFromTpl = (extra = {}) => createEmptyRow({
-      subtitleCode: tpl.subtitleCode, subtitleUrl: tpl.subtitleUrl, subtitleTag: tpl.subtitleTag,
-      particleCode: tpl.particleCode, particleUrl: tpl.particleUrl, particleTag: tpl.particleTag,
-      borderCode: tpl.borderCode, borderUrl: tpl.borderUrl, borderTag: tpl.borderTag,
-      elementCode: tpl.elementCode, elementUrl: tpl.elementUrl, elementTag: tpl.elementTag,
-      watermarkLang: tpl.watermarkLang || 'auto',
-      ...extra
-    });
-
-    let targets = [];
-    if (scope === 'expand') {
-      const allBlank = tableState.rows.every((r) => !r.videoPath && !r.bgPath && !r.audioPath && !r.scriptText && !r.srtPath && !r.bgmPath);
-      if (allBlank) {
-        tableState.rows = Array.from({ length: desiredRows }, () => copyStyleFromTpl());
-        tableState.activeRowId = tableState.rows[0]?.id || '';
-        targets = tableState.rows;
-      } else {
-        targets = tableState.rows.filter((r) => r.checked);
-        if (targets.length === 0) targets = [...tableState.rows];
-        while (targets.length < desiredRows) {
-          const nr = copyStyleFromTpl();
-          tableState.rows.push(nr);
-          targets.push(nr);
-        }
-        targets = targets.slice(0, desiredRows);
-      }
-    } else {
-      targets = tableState.rows.filter((r) => r.checked);
-      if (targets.length === 0) targets = tableState.rows;
-      if (targets.length === 0) {
-        const nr = copyStyleFromTpl();
-        tableState.rows.push(nr);
-        targets = [nr];
-      }
-    }
-
-    const makeShuffled = (arr) => {
-      const copy = [...arr];
-      for (let i = copy.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [copy[i], copy[j]] = [copy[j], copy[i]];
-      }
-      return copy;
-    };
-
-    if (kind === 'bgm') {
-      const pool = orderMode === 'rnd' ? makeShuffled(files) : files;
-      targets.forEach((r, i) => {
-        const f = pool[i % pool.length];
-        r.bgmMode = 'custom';
-        r.bgmPath = f.path;
-      });
-      toast(`🎵 已${orderMode === 'rnd' ? '随机' : '按顺序'}为 ${targets.length} 行分配背景音乐`);
-    } else if (kind === 'video') {
-      const pool = orderMode === 'rnd' ? makeShuffled(files) : files;
-      targets.forEach((r, i) => {
-        const f = pool[i % pool.length];
-        r.videoPath = f.isImage ? '' : f.path;
-        r.bgPath = f.isImage ? f.path : '';
-      });
-      toast(`🎬 已${orderMode === 'rnd' ? '随机' : '按顺序'}为 ${targets.length} 行填充背景素材`);
-    } else if (kind === 'audio' || kind === 'text') {
-      const byStem = new Map(files.map((f) => [f.stem.toLowerCase(), f]));
-      const usedPaths = new Set();
-      let matched = 0;
-
-      if (matchStem) {
-        targets.forEach((r) => {
-          const refStem = stemOfPath(r.videoPath || r.bgPath || r.audioPath || '').toLowerCase();
-          if (refStem && byStem.has(refStem)) {
-            const f = byStem.get(refStem);
-            if (kind === 'audio') r.audioPath = f.path;
-            else if (f.isSrt) r.srtPath = f.path;
-            else r.scriptText = f.textContent || '';
-            usedPaths.add(f.path);
-            matched++;
-          }
-        });
-      }
-
-      const pool = orderMode === 'rnd'
-        ? makeShuffled(files)
-        : (matchStem ? files.filter((f) => !usedPaths.has(f.path)) : files);
-      let idx = 0;
-      targets.forEach((r) => {
-        if (matchStem) {
-          const already = kind === 'audio' ? Boolean(r.audioPath) : Boolean(r.srtPath || r.scriptText);
-          if (already) return;
-        }
-        if (pool.length === 0) return;
-        const f = pool[idx % pool.length];
-        idx++;
-        if (kind === 'audio') r.audioPath = f.path;
-        else if (f.isSrt) r.srtPath = f.path;
-        else r.scriptText = f.textContent || '';
-      });
-
-      const label = kind === 'audio' ? '人声配音' : '文案/字幕';
-      toast(`✅ 已批量填充 ${label} 到 ${targets.length} 行${matched > 0 ? `（含 ${matched} 条同名精准匹配）` : ''}`);
-    }
-
-    pendingFolderBatch = null;
-    $('swFolderBatchModal')?.classList.add('hidden');
-    saveState();
-    renderTable();
-  }
-
-  async function batchFillColumnFromFolder(kind, mode = 'seq') {
-    if (!window.deskAPI?.cloudListFolderFiles) return;
-    let initialDir = '';
-    if (mode === 'rnd') {
-      if (kind === 'bgm') {
-        initialDir = ($('studioBgmDirInput')?.value || tableState.lastFolderByKind?.bgm || '').trim();
-      } else {
-        initialDir = (tableState.lastFolderByKind?.[kind] || '').trim();
-      }
-    }
-
-    const res = await window.deskAPI.cloudListFolderFiles({ dirPath: initialDir, kind });
-    if (!res || !res.ok) {
-      if (!res?.canceled) toast(`⚠️ ${res?.error || '读取文件夹失败'}`);
-      return;
-    }
-    const files = Array.isArray(res.files) ? res.files : [];
-    if (files.length === 0) {
-      return toast(`⚠️ 所选文件夹里没有对应的${{ video: '视频/图片', audio: '人声音频', text: '文案/SRT', bgm: 'BGM音乐' }[kind]}文件`);
-    }
-
-    if (!tableState.lastFolderByKind) tableState.lastFolderByKind = {};
-    tableState.lastFolderByKind[kind] = res.dirPath;
-    if (kind === 'bgm' && $('studioBgmDirInput') && !$('studioBgmDirInput').value.trim()) {
-      $('studioBgmDirInput').value = res.dirPath;
-    }
-
-    // 弹出友好确认窗，询问用户要打开/扩充多少行以及顺序/随机方式
-    openFolderBatchModal(kind, res.dirPath, files, mode);
-  }
-
-  function openSlotTuneModal(row, prefix) {
-    tuningSlotCtx = { row, prefix };
-    const labels = {
-      subtitle: '💬 字幕字体大小与位置微调',
-      particle: '✨ 粒子特效位置 / 大小 / 透明度微调',
-      border: '🖼️ 动态边框位置 / 大小 / 透明度微调',
-      element: '🎀 动画元素位置 / 大小 / 透明度微调'
-    };
-    const isSub = prefix === 'subtitle';
-    const cur = row[`${prefix}Adj`] || {};
-    const scalePct = Math.round((Number(cur.scale) > 0 ? Number(cur.scale) : 1) * 100);
-    const dx = Math.round(Number(cur.dx) || 0);
-    const dy = Math.round(Number(cur.dy) || 0);
-    const opPct = Math.round((cur.opacity !== undefined ? Number(cur.opacity) : 1) * 100);
-
-    if ($('swStTitle')) $('swStTitle').textContent = labels[prefix] || '⚙ 样式微调';
-    if ($('swStCodeBadge')) $('swStCodeBadge').textContent = row[`${prefix}Code`] || '默认样式';
-    if ($('swStScaleLabel')) $('swStScaleLabel').textContent = isSub ? '🔤 字体大小缩放（%）' : '📏 特效大小缩放（%）';
-    if ($('swStScaleRange')) {
-      $('swStScaleRange').min = isSub ? '50' : '20';
-      $('swStScaleRange').max = isSub ? '180' : '200';
-      $('swStScaleRange').value = String(scalePct);
-    }
-    if ($('swStScaleVal')) $('swStScaleVal').textContent = `${scalePct}%`;
-    if ($('swStDxRange')) $('swStDxRange').value = String(dx);
-    if ($('swStDxVal')) $('swStDxVal').textContent = `${dx} px`;
-    if ($('swStDyRange')) $('swStDyRange').value = String(dy);
-    if ($('swStDyVal')) $('swStDyVal').textContent = `${dy} px`;
-    if ($('swStOpacityWrap')) { $('swStOpacityWrap').classList.toggle('hidden', isSub); $('swStOpacityWrap').style.display = isSub ? 'none' : 'flex'; }
-    if ($('swStOpacityRange')) $('swStOpacityRange').value = String(opPct);
-    if ($('swStOpacityVal')) $('swStOpacityVal').textContent = `${opPct}%`;
-    if ($('swStBlendWrap')) $('swStBlendWrap').classList.toggle('hidden', isSub);
-    if ($('swStBlendSelect')) $('swStBlendSelect').value = cur.blendMode || 'source-over';
-
-    $('swSlotTuneModal')?.classList.remove('hidden');
-  }
-
-  function readSlotTuneModalValues() {
-    const isSub = tuningSlotCtx?.prefix === 'subtitle';
-    const scale = Math.max(0.2, Math.min(2.2, (parseFloat($('swStScaleRange')?.value || '100') || 100) / 100));
-    const dx = parseInt($('swStDxRange')?.value || '0', 10) || 0;
-    const dy = parseInt($('swStDyRange')?.value || '0', 10) || 0;
-    const opacity = isSub ? 1 : Math.max(0.05, Math.min(1, (parseFloat($('swStOpacityRange')?.value || '100') || 100) / 100));
-    const blendMode = isSub ? 'source-over' : ($('swStBlendSelect')?.value || 'source-over');
-    if (dx === 0 && dy === 0 && Math.abs(scale - 1) < 0.01 && Math.abs(opacity - 1) < 0.01 && blendMode === 'source-over') {
-      return null;
-    }
-    return isSub ? { dx, dy, scale } : { dx, dy, scale, opacity, blendMode };
-  }
-
-  function renderStyleCell(row, prefix, placeholder) {
-    const code = row[`${prefix}Code`] || '';
-    const tag = row[`${prefix}Tag`] || '';
-    const td = document.createElement('td');
-    td.style.cssText = 'padding:6px 5px;vertical-align:middle;';
-    const wrap = document.createElement('div');
-    wrap.style.cssText = code
-      ? 'display:flex;align-items:center;gap:3px;background:rgba(14,165,233,0.14);border:1px solid rgba(56,189,248,0.55);border-radius:6px;padding:3px 5px;'
-      : 'display:flex;align-items:center;gap:3px;background:rgba(15,23,42,0.55);border:1px dashed rgba(148,163,184,0.22);border-radius:6px;padding:3px 5px;';
-
-    const inp = document.createElement('input');
-    inp.type = 'text';
-    inp.value = code;
-    inp.placeholder = placeholder;
-    inp.title = code ? `已选样式：${code}（来源：${row[`${prefix}Url`] || tag || '默认站'}）` : '未选样式：点上方「打开选款窗」选款自动回填，或手动输入编号';
-    inp.style.cssText = `width:56px;min-width:0;flex:1;background:transparent;border:none;color:${code ? '#f8fafc' : '#94a3b8'};font-weight:${code ? '600' : '400'};font-size:11.5px;outline:none;`;
-    inp.addEventListener('change', () => {
-      const v = inp.value.trim().toUpperCase();
-      row[`${prefix}Code`] = v;
-      if (v && !row[`${prefix}Url`]) {
-        const curSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
-        row[`${prefix}Url`] = curSite;
-        row[`${prefix}Tag`] = inferHostTag(curSite);
-      }
-      if (!v) {
-        row[`${prefix}Url`] = '';
-        row[`${prefix}Tag`] = '';
-      }
-      saveState();
-      renderTable();
-    });
-    wrap.appendChild(inp);
-
-    if (code && tag) {
-      const pill = document.createElement('span');
-      pill.textContent = tag;
-      pill.title = `来源站点：${row[`${prefix}Url`] || tag}`;
-      pill.style.cssText = 'font-size:9.5px;padding:1px 4px;border-radius:4px;background:rgba(56,189,248,0.2);color:#7dd3fc;flex-shrink:0;';
-      wrap.appendChild(pill);
-    }
-
-    const adjObj = row[`${prefix}Adj`];
-    const hasCustomAdj = Boolean(
-      adjObj && (
-        (Number(adjObj.dx) || 0) !== 0 ||
-        (Number(adjObj.dy) || 0) !== 0 ||
-        (Number(adjObj.scale) && Math.abs(Number(adjObj.scale) - 1) > 0.01) ||
-        (adjObj.opacity !== undefined && Math.abs(Number(adjObj.opacity) - 1) > 0.01)
-      )
-    );
-    if (code || prefix === 'subtitle') {
-      const tuneBtn = document.createElement('button');
-      tuneBtn.type = 'button';
-      tuneBtn.textContent = '⚙';
-      tuneBtn.title = prefix === 'subtitle'
-        ? (hasCustomAdj ? `已微调字幕 (缩放${Math.round((adjObj.scale || 1) * 100)}% X:${adjObj.dx || 0} Y:${adjObj.dy || 0})` : '微调字体大小与位置')
-        : (hasCustomAdj ? `已微调特效 (缩放${Math.round((adjObj.scale || 1) * 100)}% 透明${Math.round((adjObj.opacity ?? 1) * 100)}% X:${adjObj.dx || 0} Y:${adjObj.dy || 0})` : '微调位置 / 大小 / 透明度');
-      tuneBtn.style.cssText = `background:none;border:none;color:${hasCustomAdj ? '#38bdf8' : '#94a3b8'};cursor:pointer;font-size:12px;padding:0 2px;line-height:1;flex-shrink:0;`;
-      tuneBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const rIdx = Math.max(0, tableState.rows.findIndex((x) => x.id === row.id));
-        openSingleFramePreviewForRow(row, rIdx, prefix);
-      });
-      wrap.appendChild(tuneBtn);
-    }
-
-    if (code) {
-      const clr = document.createElement('button');
-      clr.type = 'button';
-      clr.textContent = '×';
-      clr.title = '清空此样式';
-      clr.style.cssText = 'background:none;border:none;color:#94a3b8;cursor:pointer;font-size:12px;padding:0 2px;line-height:1;flex-shrink:0;';
-      clr.addEventListener('click', (e) => {
-        e.stopPropagation();
-        row[`${prefix}Code`] = '';
-        row[`${prefix}Url`] = '';
-        row[`${prefix}Tag`] = '';
-        row[`${prefix}Adj`] = null;
-        saveState();
-        renderTable();
-      });
-      wrap.appendChild(clr);
-    }
-
-    td.appendChild(wrap);
-    return td;
-  }
-
-  function renderTable() {
-    const tbody = $('swTableBody');
-    if (!tbody) return;
-    tbody.innerHTML = '';
-
-    tableState.rows.forEach((row, idx) => {
-      const isActive = row.id === tableState.activeRowId;
-      const hasErrRow = Array.isArray(row.preflightIssues) && row.preflightIssues.length > 0;
-      const tr = document.createElement('tr');
-      tr.style.cssText = hasErrRow
-        ? `background:rgba(239,68,68,0.12);outline:1.5px solid rgba(248,113,113,0.75);border-radius:8px;`
-        : `background:${isActive ? 'rgba(56,189,248,0.11)' : 'rgba(30,41,59,0.55)'};outline:${isActive ? '1px solid rgba(56,189,248,0.5)' : '1px solid rgba(148,163,184,0.12)'};border-radius:8px;`;
-      tr.addEventListener('click', () => {
-        if (tableState.activeRowId !== row.id) {
-          tableState.activeRowId = row.id;
-          renderTable();
-        }
-      });
-
-      // 1) Checkbox
-      const tdChk = document.createElement('td');
-      tdChk.style.cssText = 'padding:6px;text-align:center;';
-      const chk = document.createElement('input');
-      chk.type = 'checkbox';
-      chk.checked = row.checked !== false;
-      chk.addEventListener('click', (e) => e.stopPropagation());
-      chk.addEventListener('change', () => {
-        row.checked = chk.checked;
-        updateSummary();
-        saveState();
-      });
-      tdChk.appendChild(chk);
-      tr.appendChild(tdChk);
-
-      // 2) Index
-      const tdIdx = document.createElement('td');
-      tdIdx.style.cssText = 'padding:4px;font-weight:600;color:#94a3b8;';
-      tdIdx.textContent = String(idx + 1);
-      tr.appendChild(tdIdx);
-
-      // 3) Prominent Render + Actions
-      const tdAct = document.createElement('td');
-      tdAct.style.cssText = 'padding:6px;white-space:nowrap;';
-      const revealBtnHtml = row.outputPath
-        ? `<button type="button" class="btn-secondary xs-btn sw-act-open" title="在文件夹中显示成品视频" style="padding:3px 5px;">📂</button>`
-        : '';
-      tdAct.innerHTML = `
-        <div style="display:flex;align-items:center;gap:2px;">
-          <button type="button" class="btn-primary xs-btn sw-act-run" title="立即压制这一行" style="padding:3px 6px;background:linear-gradient(135deg,#10b981,#059669);font-weight:600;">🎬</button>
-          <button type="button" class="btn-secondary xs-btn sw-act-preview" title="👁 压制前单帧即时预览（1秒看排版/红框/水印）" style="padding:3px 5px;">👁</button>
-          ${revealBtnHtml}
-          <button type="button" class="btn-ghost xs-btn sw-act-dup" title="复制一行" style="padding:2px 3px;">📋</button>
-          <button type="button" class="btn-ghost xs-btn sw-act-del" title="删除此行" style="padding:2px 3px;color:#f87171;">✕</button>
-        </div>
-      `;
-      tdAct.querySelector('.sw-act-run')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        enqueueSingleRow(row, idx);
-      });
-      tdAct.querySelector('.sw-act-preview')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openSingleFramePreviewForRow(row, idx);
-      });
-      tdAct.querySelector('.sw-act-open')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (row.outputPath) window.deskAPI?.updaterRevealFile?.(row.outputPath);
-      });
-      tdAct.querySelector('.sw-act-dup')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const clone = createEmptyRow({ ...row, id: undefined, outputPath: '', statusText: '待压制' });
-        tableState.rows.splice(idx + 1, 0, clone);
-        tableState.activeRowId = clone.id;
-        saveState();
-        renderTable();
-      });
-      tdAct.querySelector('.sw-act-del')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        tableState.rows = tableState.rows.filter((x) => x.id !== row.id);
-        if (tableState.activeRowId === row.id) tableState.activeRowId = tableState.rows[0]?.id || '';
-        saveState();
-        renderTable();
-      });
-      tr.appendChild(tdAct);
-
-      // 4) Background Video / Image (local OR cloud URL, compact name + single-item × clear button)
-      const tdMedia = document.createElement('td');
-      tdMedia.style.cssText = 'padding:5px;overflow:hidden;';
-      const clipPool = Array.isArray(row.bgClipPool)
-        ? row.bgClipPool.map((c) => (typeof c === 'string' ? { path: c, durationSec: row.clipDefaultSec || 10 } : c)).filter((c) => c && c.path)
-        : [];
-      const firstClipPath = clipPool[0]?.path || '';
-      const mediaPath = row.videoPath || row.bgPath || firstClipPath || '';
-      const mediaCloud = isCloudUrl(mediaPath);
-      const transNames = { fade: '交叉叠化', hblur: '模糊叠化', fadewhite: '加亮叠化', none: '无转场' };
-      const orderLbl = row.clipPoolOrder === 'sequential' ? '按次序' : '随机轮播';
-      const mediaBox = document.createElement('div');
-      mediaBox.style.cssText = 'display:flex;align-items:center;gap:5px;width:100%;min-width:0;padding:3px 5px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.28);cursor:pointer;overflow:hidden;';
-      mediaBox.removeAttribute('title');
-
-      if (mediaPath && !mediaCloud) {
-        const isImgThumb = /\.(jpg|jpeg|png|webp|bmp)$/i.test(mediaPath);
-        const fileSrc = 'file://' + encodeURI(String(mediaPath).replace(/\\/g, '/').replace(/^([a-zA-Z]:)/, '/$1'));
-        const thumbWrap = document.createElement('div');
-        thumbWrap.style.cssText = 'width:32px;height:32px;border-radius:5px;overflow:hidden;background:#020617;border:1px solid rgba(148,163,184,0.3);flex-shrink:0;display:flex;align-items:center;justify-content:center;position:relative;';
-        if (isImgThumb) {
-          const im = document.createElement('img');
-          im.src = fileSrc;
-          im.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
-          thumbWrap.appendChild(im);
-        } else {
-          const vd = document.createElement('video');
-          vd.src = `${fileSrc}#t=0.1`;
-          vd.muted = true;
-          vd.preload = 'metadata';
-          vd.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
-          thumbWrap.appendChild(vd);
-        }
-        const showHover = (ev) => {
-          if (typeof window.__veloxShowHoverMediaPreview === 'function') {
-            window.__veloxShowHoverMediaPreview({ src: fileSrc, isImg: isImgThumb, title: shortBase(mediaPath), x: ev.clientX, y: ev.clientY });
-          }
-        };
-        const hideHover = () => {
-          if (typeof window.__veloxHideHoverMediaPreview === 'function') window.__veloxHideHoverMediaPreview();
-        };
-        thumbWrap.addEventListener('mouseenter', showHover);
-        thumbWrap.addEventListener('mousemove', showHover);
-        thumbWrap.addEventListener('mouseleave', hideHover);
-        mediaBox.appendChild(thumbWrap);
-      }
-
-      const mediaSpan = document.createElement('span');
-      mediaSpan.style.cssText = `display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:${clipPool.length >= 2 ? '#a7f3d0' : (mediaPath ? (mediaCloud ? '#7dd3fc' : '#e2e8f0') : '#64748b')};`;
-      mediaSpan.textContent = clipPool.length >= 2
-        ? `🎞️(${clipPool.length}) ${compactDisplayName(firstClipPath, 8)}`
-        : (mediaPath ? `${mediaCloud ? '☁️ ' : ''}${compactDisplayName(mediaPath, 13)}` : '+ 选视频/图');
-      mediaBox.appendChild(mediaSpan);
-
-      const poolBtn = document.createElement('button');
-      poolBtn.type = 'button';
-      poolBtn.textContent = clipPool.length >= 2 ? `${clipPool.length}段` : '+轮';
-      poolBtn.title = '打开多段背景素材轮播编排（自定义先后次序、单素材时长默认10秒、交叉/模糊/加亮叠化转场）';
-      poolBtn.style.cssText = 'background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.32);border-radius:4px;color:#7dd3fc;cursor:pointer;font-size:10px;padding:1px 4px;line-height:1.1;flex-shrink:0;';
-      poolBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openClipPoolModal(row);
-      });
-      mediaBox.appendChild(poolBtn);
-      if (row.videoPath) {
-        const keepOn = row.keepVideoAudio !== false;
-        const sndBtn = document.createElement('button');
-        sndBtn.type = 'button';
-        sndBtn.textContent = keepOn ? '🔊' : '🔇';
-        sndBtn.title = keepOn ? '视频素材原声：已开启（点击关闭原声）' : '视频素材原声：已关闭（点击开启原声）';
-        sndBtn.style.cssText = `background:none;border:none;cursor:pointer;font-size:12px;padding:0 2px;line-height:1;flex-shrink:0;opacity:${keepOn ? '1' : '0.55'};`;
-        sndBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          row.keepVideoAudio = !(row.keepVideoAudio !== false);
-          saveState();
-          renderTable();
-          toast(row.keepVideoAudio ? '🔊 已开启该视频素材原声' : '🔇 已关闭该视频素材原声');
-        });
-        mediaBox.appendChild(sndBtn);
-      }
-      if (mediaPath) {
-        const clrMediaBtn = document.createElement('button');
-        clrMediaBtn.type = 'button';
-        clrMediaBtn.textContent = '×';
-        clrMediaBtn.title = '删掉本行背景素材';
-        clrMediaBtn.style.cssText = 'background:none;border:none;color:#f87171;cursor:pointer;font-size:13px;padding:0 2px;line-height:1;flex-shrink:0;';
-        clrMediaBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          row.videoPath = '';
-          row.bgPath = '';
-          row.bgClipPool = [];
-          saveState();
-          renderTable();
-        });
-        mediaBox.appendChild(clrMediaBtn);
-      }
-      mediaBox.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'video', title: '选择背景视频或图片' });
-        if (res && res.ok && res.filePath) {
-          if (/\.(jpg|jpeg|png|webp|bmp)$/i.test(res.filePath)) {
-            row.bgPath = res.filePath;
-            row.videoPath = '';
-          } else {
-            row.videoPath = res.filePath;
-            row.bgPath = '';
-          }
-          saveState();
-          renderTable();
-        }
-      });
-      mediaBox.addEventListener('contextmenu', async (e) => {
-        e.preventDefault();
-        if (!window.showV166Prompt) return;
-        const url = await window.showV166Prompt('粘贴云端图片/视频链接（自动下载压制）', mediaCloud ? mediaPath : '', 'https://drive.google.com/file/d/...');
-        if (url !== null) {
-          const v = url.trim();
-          const isImg = /\.(jpg|jpeg|png|webp|bmp)(?:[?#]|$)/i.test(v);
-          row.videoPath = isImg ? '' : v;
-          row.bgPath = isImg ? v : '';
-          saveState();
-          renderTable();
-        }
-      });
-      bindDropZone(mediaBox, (files) => {
-        const rawPaths = files.map((f) => getDroppedFilePath(f)).filter(Boolean);
-        if (rawPaths.length === 0) return toast('⚠️ 未读取到拖入文件路径，请点击格子选择文件');
-        const sortedPaths = [...rawPaths].sort((a, b) => shortBase(a).localeCompare(shortBase(b), undefined, { numeric: true, sensitivity: 'base' }));
-        const defSec = Number(row.clipDefaultSec) || 10;
-        if (sortedPaths.length > 1) {
-          const existing = Array.isArray(row.bgClipPool) && row.bgClipPool.length > 0
-            ? row.bgClipPool.map((c) => (typeof c === 'string' ? { path: c, durationSec: defSec } : { path: c.path, durationSec: Number(c.durationSec) || defSec }))
-            : ((row.videoPath || row.bgPath) ? [{ path: row.videoPath || row.bgPath, durationSec: defSec }] : []);
-          const merged = [...existing, ...sortedPaths.map((p) => ({ path: p, durationSec: defSec }))];
-          row.bgClipPool = merged;
-          row.clipPoolOrder = 'sequential';
-          row.clipDefaultSec = defSec;
-          row.videoPath = '';
-          row.bgPath = merged[0].path;
-          toast(`🎞️ 已将 ${sortedPaths.length} 个素材按文件名顺序加入本行轮播池（共 ${merged.length} 段，按人声时长循环）`, 4200);
-        } else {
-          const fp0 = sortedPaths[0];
-          row.bgClipPool = [];
-          if (/\.(jpg|jpeg|png|webp|bmp)$/i.test(fp0)) { row.bgPath = fp0; row.videoPath = ''; }
-          else { row.videoPath = fp0; row.bgPath = ''; }
-        }
-        saveState();
-        renderTable();
-      });
-      tdMedia.appendChild(mediaBox);
-      tr.appendChild(tdMedia);
-
-      // 5) Voiceover Audio (local OR cloud URL, compact name + single-item × clear button)
-      const tdVoice = document.createElement('td');
-      tdVoice.style.cssText = 'padding:5px;overflow:hidden;';
-      const audioCloud = isCloudUrl(row.audioPath);
-      const voiceBox = document.createElement('div');
-      voiceBox.style.cssText = 'display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.25);cursor:pointer;overflow:hidden;';
-      voiceBox.title = (row.audioPath ? `${shortBase(row.audioPath)}\n${row.audioPath}` : '点击或拖入人声 .mp3 / .wav（留空则保留视频原声）') + '\n右键可粘贴云端链接';
-      const voiceSpan = document.createElement('span');
-      voiceSpan.style.cssText = `display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:${row.audioPath ? (audioCloud ? '#7dd3fc' : '#a7f3d0') : '#64748b'};`;
-      voiceSpan.textContent = row.audioPath ? `${audioCloud ? '☁️ ' : '🎙️ '}${compactDisplayName(row.audioPath, 14)}` : '+ 选人声(可选)';
-      voiceBox.appendChild(voiceSpan);
-      const quickTtsBtn = document.createElement('button');
-      quickTtsBtn.type = 'button';
-      quickTtsBtn.textContent = '🎙️';
-      quickTtsBtn.title = '用 ElevenLabs 当前预设为本行外语字幕一键生成配音并自动填入逐字时间戳';
-      quickTtsBtn.style.cssText = 'background:rgba(167,139,250,0.16);border:1px solid rgba(167,139,250,0.35);border-radius:4px;color:#c4b5fd;cursor:pointer;font-size:10.5px;padding:1px 4px;line-height:1.1;flex-shrink:0;';
-      quickTtsBtn.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        if (!row.scriptText && !row.zhScriptText) return toast('⚠️ 本行暂无外语字幕文案，无法生成配音');
-        if (typeof window.__veloxGenerateElevenLabsForPressRow === 'function') {
-          await window.__veloxGenerateElevenLabsForPressRow(row);
-        } else {
-          toast('⚠️ ElevenLabs 配音模块尚未初始化');
-        }
-      });
-      voiceBox.appendChild(quickTtsBtn);
-      if (row.audioPath) {
-        const clrVoiceBtn = document.createElement('button');
-        clrVoiceBtn.type = 'button';
-        clrVoiceBtn.textContent = '×';
-        clrVoiceBtn.title = '删掉本行人声配音';
-        clrVoiceBtn.style.cssText = 'background:none;border:none;color:#f87171;cursor:pointer;font-size:13px;padding:0 2px;line-height:1;flex-shrink:0;';
-        clrVoiceBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          row.audioPath = '';
-          saveState();
-          renderTable();
-        });
-        voiceBox.appendChild(clrVoiceBtn);
-      }
-      voiceBox.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'audio', title: '选择人声配音文件' });
-        if (res && res.ok && res.filePath) {
-          row.audioPath = res.filePath;
-          saveState();
-          renderTable();
-        }
-      });
-      voiceBox.addEventListener('contextmenu', async (e) => {
-        e.preventDefault();
-        if (!window.showV166Prompt) return;
-        const url = await window.showV166Prompt('粘贴云端人声链接（留空清空）', audioCloud ? row.audioPath : '', 'https://drive.google.com/file/d/...');
-        if (url !== null) {
-          row.audioPath = url.trim();
-          saveState();
-          renderTable();
-        }
-      });
-      bindDropZone(voiceBox, (files) => {
-        const fp = getDroppedFilePath(files[0]);
-        if (fp) {
-          row.audioPath = fp;
-          saveState();
-          renderTable();
-        }
-      });
-      tdVoice.appendChild(voiceBox);
-      tr.appendChild(tdVoice);
-
-      // 6a) 🇨🇳 中文文案列（仅用于人工对照与默认前30字输出命名，绝不压制上屏）
-      const tdZh = document.createElement('td');
-      tdZh.style.cssText = 'padding:5px;overflow:hidden;';
-      const zhWrap = document.createElement('div');
-      zhWrap.style.cssText = 'display:flex;align-items:stretch;gap:3px;width:100%;min-width:0;';
-      const zhTa = document.createElement('textarea');
-      zhTa.rows = 2;
-      zhTa.value = row.zhScriptText || '';
-      zhTa.placeholder = '🇨🇳 中文文案（仅命名/对照，不上屏）';
-      zhTa.title = row.zhScriptText || '仅用于人工对照和默认取前30字作为输出文件名，绝不会被压成字幕';
-      zhTa.style.cssText = 'width:100%;font-size:11px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.72);color:#fde68a;border:1px solid rgba(251,191,36,0.25);resize:vertical;line-height:1.3;';
-      zhTa.addEventListener('click', (e) => e.stopPropagation());
-      zhTa.addEventListener('change', () => {
-        row.zhScriptText = zhTa.value.trim();
-        saveState();
-        const m = row.nameMode || tableState.defaultNameMode || 'zh30';
-        if (m === 'zh30' || m === 'script20') renderTable();
-      });
-      zhWrap.appendChild(zhTa);
-      if (row.zhScriptText) {
-        const clrZhBtn = document.createElement('button');
-        clrZhBtn.type = 'button';
-        clrZhBtn.textContent = '×';
-        clrZhBtn.title = '清空本行中文文案';
-        clrZhBtn.style.cssText = 'background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.22);border-radius:4px;color:#f87171;cursor:pointer;font-size:12px;padding:1px 4px;line-height:1;align-self:flex-start;flex-shrink:0;';
-        clrZhBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          row.zhScriptText = '';
-          saveState();
-          renderTable();
-        });
-        zhWrap.appendChild(clrZhBtn);
-      }
-      tdZh.appendChild(zhWrap);
-      tr.appendChild(tdZh);
-
-      // 6b) 🌐 外语字幕列（唯一用于压制上屏的字幕内容，支持粘贴外语文案或拖入 .srt/.txt）
-      const tdScript = document.createElement('td');
-      tdScript.style.cssText = 'padding:5px;overflow:hidden;';
-      const scriptCol = document.createElement('div');
-      scriptCol.style.cssText = 'display:flex;align-items:stretch;gap:3px;width:100%;min-width:0;';
-
-      const ta = document.createElement('textarea');
-      ta.rows = 2;
-      ta.value = row.scriptText || '';
-      ta.placeholder = row.srtPath ? `已绑定外语字幕: ${shortBase(row.srtPath)}` : '🌐 外语字幕（上屏字幕 · 留空不加字幕，可拖入.srt）';
-      ta.title = row.srtPath ? `已绑定外语 SRT：${row.srtPath}` : '此列外语内容将作为压制上屏字幕（留空则不加字幕）';
-      ta.style.cssText = 'width:100%;font-size:11px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.82);color:#e2e8f0;border:1px solid rgba(56,189,248,0.28);resize:vertical;line-height:1.3;';
-      ta.addEventListener('click', (e) => e.stopPropagation());
-      ta.addEventListener('change', () => {
-        row.scriptText = ta.value;
-        saveState();
-        const m = row.nameMode || tableState.defaultNameMode || 'zh30';
-        if (m === 'zh30' || m === 'script30' || m === 'script20') renderTable();
-      });
-      bindDropZone(ta, (files) => {
-        const f = files[0];
-        if (!f) return;
-        const fp = getDroppedFilePath(f);
-        if (fp && /\.srt$/i.test(fp)) {
-          row.srtPath = fp;
-          toast(`✅ 已绑定外语 SRT：${shortBase(fp)}`);
-          saveState();
-          renderTable();
-        } else {
-          const reader = new FileReader();
-          reader.onload = () => {
-            row.scriptText = String(reader.result || '').trim();
-            saveState();
-            renderTable();
-          };
-          reader.readAsText(f);
-        }
-      });
-
-      scriptCol.appendChild(ta);
-
-      if (row.scriptText || row.srtPath) {
-        const btnCol = document.createElement('div');
-        btnCol.style.cssText = 'display:flex;flex-direction:column;gap:3px;flex-shrink:0;';
-
-        const clrScriptBtn = document.createElement('button');
-        clrScriptBtn.type = 'button';
-        clrScriptBtn.textContent = '×';
-        clrScriptBtn.title = '清空本行外语字幕';
-        clrScriptBtn.style.cssText = 'background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.22);border-radius:4px;color:#f87171;cursor:pointer;font-size:12px;padding:1px 4px;line-height:1;';
-        clrScriptBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          row.scriptText = '';
-          row.srtPath = '';
-          row.customSegments = null;
-          saveState();
-          renderTable();
-        });
-        btnCol.appendChild(clrScriptBtn);
-
-        const tlBtn = document.createElement('button');
-        tlBtn.type = 'button';
-        tlBtn.textContent = '⏱';
-        const hasCustomTl = Array.isArray(row.customSegments) && row.customSegments.length > 0;
-        tlBtn.title = hasCustomTl ? '已微调外语字幕时间轴（点击继续编辑）' : '⏱ 预览与微调外语字幕时间轴';
-        tlBtn.style.cssText = hasCustomTl
-          ? 'background:rgba(56,189,248,0.22);border:1px solid rgba(56,189,248,0.65);border-radius:4px;color:#38bdf8;cursor:pointer;font-size:11px;padding:1px 4px;line-height:1;'
-          : 'background:rgba(15,23,42,0.85);border:1px solid rgba(148,163,184,0.22);border-radius:4px;color:#cbd5e1;cursor:pointer;font-size:11px;padding:1px 4px;line-height:1;';
-        tlBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          openTimelineEditorForRow(row);
-        });
-        btnCol.appendChild(tlBtn);
-        scriptCol.appendChild(btnCol);
-      }
-      if (row.alignBadge) {
-        const ab = document.createElement('div');
-        ab.style.cssText = 'font-size:10px;color:#4ade80;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
-        ab.textContent = row.alignBadge;
-        ab.title = row.alignBadge;
-        tdScript.appendChild(scriptCol);
-        tdScript.appendChild(ab);
-      } else {
-        tdScript.appendChild(scriptCol);
-      }
-      tr.appendChild(tdScript);
-
-      // 7) Subtitle Style Cell
-      tr.appendChild(renderStyleCell(row, 'subtitle', '未选'));
-
-      // 8) Merged 「✨ 视觉特效」 Column (粒子 / 边框 / 动画元素 compact colored pills + click to open unified drawer)
-      const tdFx = document.createElement('td');
-      tdFx.style.cssText = 'padding:5px;vertical-align:middle;overflow:hidden;';
-      const fxBox = document.createElement('div');
-      fxBox.style.cssText = 'display:flex;align-items:center;gap:3px;flex-wrap:wrap;min-height:28px;padding:3px 5px;border-radius:6px;background:rgba(15,23,42,0.68);border:1px solid rgba(148,163,184,0.22);cursor:pointer;';
-      fxBox.title = '点击打开统一「✨ 视觉特效参数抽屉」（配置粒子/边框/动画元素并调位置大小透明度）';
-
-      const fxItems = [
-        { key: 'particle', ico: '✨', bg: 'rgba(251,191,36,0.16)', bd: 'rgba(251,191,36,0.45)', fg: '#fde68a' },
-        { key: 'border', ico: '🖼️', bg: 'rgba(56,189,248,0.16)', bd: 'rgba(56,189,248,0.45)', fg: '#7dd3fc' },
-        { key: 'element', ico: '🎀', bg: 'rgba(244,114,182,0.16)', bd: 'rgba(244,114,182,0.45)', fg: '#f9a8d4' }
-      ];
-      let anyFx = false;
-      fxItems.forEach((fx) => {
-        const codeVal = row[`${fx.key}Code`];
-        if (!codeVal) return;
-        anyFx = true;
-        const pill = document.createElement('span');
-        pill.style.cssText = `display:inline-flex;align-items:center;gap:2px;padding:1px 5px;border-radius:999px;font-size:10.5px;font-weight:600;background:${fx.bg};border:1px solid ${fx.bd};color:${fx.fg};`;
-        const adjDot = row[`${fx.key}Adj`] ? '·⚙' : '';
-        pill.innerHTML = `<span>${fx.ico}${escapeHtml(codeVal)}${adjDot}</span>`;
-        const xBtn = document.createElement('button');
-        xBtn.type = 'button';
-        xBtn.textContent = '×';
-        xBtn.title = `清空 ${codeVal}`;
-        xBtn.style.cssText = 'background:none;border:none;color:inherit;cursor:pointer;font-size:11px;padding:0 1px;line-height:1;opacity:0.8;';
-        xBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          row[`${fx.key}Code`] = '';
-          row[`${fx.key}Url`] = '';
-          row[`${fx.key}Tag`] = '';
-          row[`${fx.key}Adj`] = null;
-          saveState();
-          renderTable();
-        });
-        pill.appendChild(xBtn);
-        fxBox.appendChild(pill);
-      });
-      if (!anyFx) {
-        const emptyHint = document.createElement('span');
-        emptyHint.style.cssText = 'font-size:11px;color:#64748b;flex:1;';
-        emptyHint.textContent = '+ 选粒子/边框/元素';
-        fxBox.appendChild(emptyHint);
-      }
-      const userCovCount = Array.isArray(row.customOverlays) ? row.customOverlays.length : 0;
-      if (userCovCount > 0) {
-        const covTag = document.createElement('span');
-        covTag.className = 'badge';
-        covTag.style.cssText = 'font-size:10px;color:#f9a8d4;background:rgba(244,114,182,0.16);border:1px solid rgba(244,114,182,0.42);padding:1px 5px;flex-shrink:0;';
-        covTag.textContent = `🧩×${userCovCount}`;
-        covTag.title = `已叠加 ${userCovCount} 个自定义上传元素：\n${row.customOverlays.map((x) => x.name || shortBase(x.path)).join('\n')}`;
-        fxBox.appendChild(covTag);
-      }
-      const fxGear = document.createElement('button');
-      fxGear.type = 'button';
-      fxGear.textContent = '⚙';
-      fxGear.title = '打开视觉特效参数抽屉';
-      fxGear.style.cssText = 'margin-left:auto;background:none;border:none;color:#94a3b8;cursor:pointer;font-size:12px;padding:0 2px;flex-shrink:0;';
-      fxBox.appendChild(fxGear);
-      fxBox.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openEffectsDrawerForRow(row);
-      });
-      tdFx.appendChild(fxBox);
-      tr.appendChild(tdFx);
-
-      // 11) BGM Cell (compact name + dedicated single-row × delete music button)
-      const tdBgm = document.createElement('td');
-      tdBgm.style.cssText = 'padding:5px;overflow:hidden;';
-      const bgmCloud = isCloudUrl(row.bgmPath);
-      const bgmBox = document.createElement('div');
-      bgmBox.style.cssText = 'display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.75);border:1px dashed rgba(148,163,184,0.22);cursor:pointer;overflow:hidden;';
-      const bgmLabel = row.bgmMode === 'none'
-        ? '🔇 无 BGM'
-        : (row.bgmPath ? `${bgmCloud ? '☁️ ' : '🎵 '}${compactDisplayName(row.bgmPath, 13)}` : '🎲 自动抽曲');
-      const bgmSpan = document.createElement('span');
-      bgmSpan.style.cssText = `display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:${row.bgmMode === 'none' ? '#64748b' : (row.bgmPath ? (bgmCloud ? '#7dd3fc' : '#fde68a') : '#cbd5e1')};`;
-      bgmSpan.textContent = bgmLabel;
-      bgmBox.appendChild(bgmSpan);
-      if (row.bgmPath || row.bgmMode !== 'none') {
-        const clrBgmBtn = document.createElement('button');
-        clrBgmBtn.type = 'button';
-        clrBgmBtn.textContent = '×';
-        clrBgmBtn.title = row.bgmPath ? '删掉本行音乐（设为无BGM；右键可恢复自动抽曲）' : '关闭本行BGM（设为无BGM）';
-        clrBgmBtn.style.cssText = 'background:none;border:none;color:#f87171;cursor:pointer;font-size:13px;padding:0 2px;line-height:1;flex-shrink:0;';
-        clrBgmBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          row.bgmPath = '';
-          row.bgmMode = 'none';
-          saveState();
-          renderTable();
-        });
-        bgmBox.appendChild(clrBgmBtn);
-      }
-      bgmBox.title = (row.bgmPath ? `${shortBase(row.bgmPath)}\n${row.bgmPath}` : '点击选择指定 BGM，或拖入音乐文件') + '\n点 × 删掉单行音乐；右键切换自动抽曲/无BGM';
-      bgmBox.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const res = await window.deskAPI?.cloudPickAnyFile?.({ kind: 'audio', title: '选择指定背景音乐 BGM' });
-        if (res && res.ok && res.filePath) {
-          row.bgmMode = 'custom';
-          row.bgmPath = res.filePath;
-          saveState();
-          renderTable();
-        }
-      });
-      bgmBox.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        row.bgmPath = '';
-        row.bgmMode = row.bgmMode === 'auto' ? 'none' : 'auto';
-        saveState();
-        renderTable();
-      });
-      bindDropZone(bgmBox, (files) => {
-        const fp = getDroppedFilePath(files[0]);
-        if (fp) {
-          row.bgmMode = 'custom';
-          row.bgmPath = fp;
-          saveState();
-          renderTable();
-        }
-      });
-      tdBgm.appendChild(bgmBox);
-      tr.appendChild(tdBgm);
-
-      // 12) Watermark dropdown
-      const tdWm = document.createElement('td');
-      tdWm.style.cssText = 'padding:6px;';
-      const wmSel = document.createElement('select');
-      wmSel.style.cssText = 'width:100%;font-size:11px;padding:4px;border-radius:6px;background:rgba(15,23,42,0.85);color:#e2e8f0;border:1px solid rgba(148,163,184,0.22);';
-      wmSel.innerHTML = `
-        <option value="auto" ${row.watermarkLang === 'auto' ? 'selected' : ''}>自动识别</option>
-        <option value="uk" ${row.watermarkLang === 'uk' ? 'selected' : ''}>🇺🇦 乌语</option>
-        <option value="ru" ${row.watermarkLang === 'ru' ? 'selected' : ''}>🇷🇺 俄语</option>
-        ${Object.entries(tableState.customLangWatermarks || {}).map(([code, obj]) => `<option value="${escapeHtml(code)}" ${row.watermarkLang === code ? 'selected' : ''}>${escapeHtml(obj?.label || code.toUpperCase())}</option>`).join('')}
-        <option value="custom" ${row.watermarkLang === 'custom' ? 'selected' : ''}>✏️ 自定义</option>
-        <option value="none" ${row.watermarkLang === 'none' ? 'selected' : ''}>关闭水印</option>
-      `;
-      wmSel.addEventListener('change', () => {
-        row.watermarkLang = wmSel.value;
-        saveState();
-      });
-      tdWm.appendChild(wmSel);
-      tr.appendChild(tdWm);
-
-      // 13) Output name rule + Editable output name + Status + "⭐ 存预设"
-      const tdOut = document.createElement('td');
-      tdOut.style.cssText = 'padding:6px;';
-      let curMode = row.nameMode || tableState.defaultNameMode || 'zh30';
-      if (curMode === 'script20') curMode = 'zh30';
-      const resolvedName = computeRowOutputName(row, idx);
-
-      const topLine = document.createElement('div');
-      topLine.style.cssText = 'display:flex;gap:4px;align-items:center;margin-bottom:4px;';
-      const modeSel = document.createElement('select');
-      modeSel.style.cssText = 'flex:1;min-width:0;font-size:10.5px;padding:2px 4px;border-radius:5px;background:rgba(15,23,42,0.88);color:#cbd5e1;border:1px solid rgba(148,163,184,0.22);';
-      modeSel.innerHTML = `
-        <option value="zh30" ${curMode === 'zh30' ? 'selected' : ''}>中文前30字</option>
-        <option value="script30" ${curMode === 'script30' ? 'selected' : ''}>外语前30字</option>
-        <option value="media" ${curMode === 'media' ? 'selected' : ''}>视频文件名</option>
-        <option value="audio" ${curMode === 'audio' ? 'selected' : ''}>人声配音名</option>
-        <option value="custom" ${curMode === 'custom' ? 'selected' : ''}>自己输入</option>
-      `;
-      modeSel.addEventListener('click', (e) => e.stopPropagation());
-      modeSel.addEventListener('change', () => {
-        row.nameMode = modeSel.value;
-        if (row.nameMode === 'custom' && !row.outputName) row.outputName = resolvedName;
-        saveState();
-        renderTable();
-      });
-
-      const favBtn = document.createElement('button');
-      favBtn.type = 'button';
-      favBtn.className = 'btn-ghost xs-btn';
-      favBtn.textContent = '⭐ 存预设';
-      favBtn.title = '保存此行云端样式到「预设库」';
-      favBtn.style.cssText = 'padding:2px 6px;font-size:10.5px;color:#fbbf24;border:1px solid rgba(251,191,36,0.32);white-space:nowrap;';
-      favBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openSaveFavModal(row, null);
-      });
-
-      topLine.appendChild(modeSel);
-      topLine.appendChild(favBtn);
-
-      const outInp = document.createElement('input');
-      outInp.type = 'text';
-      outInp.value = curMode === 'custom' ? (row.outputName || '') : resolvedName;
-      outInp.placeholder = resolvedName;
-      outInp.style.cssText = 'width:100%;font-size:11px;padding:3px 5px;border-radius:5px;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.2);';
-      outInp.addEventListener('click', (e) => e.stopPropagation());
-      outInp.addEventListener('change', () => {
-        const val = outInp.value.trim();
-        row.outputName = val;
-        if (val) row.nameMode = 'custom';
-        saveState();
-        renderTable();
-      });
-
-      const botLine = document.createElement('div');
-      botLine.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:5px;margin-top:4px;';
-
-      const stDiv = document.createElement('div');
-      stDiv.style.cssText = 'font-size:10.5px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;';
-      if (hasErrRow) {
-        stDiv.style.color = '#fca5a5';
-        stDiv.textContent = `⚠️ ${row.preflightIssues[0]}`;
-        stDiv.title = row.preflightIssues.join('\n');
-      } else {
-        stDiv.textContent = row.statusText || '待压制';
-      }
-      stDiv.title = row.statusText || '待压制';
-
-      const durWrap = document.createElement('label');
-      durWrap.style.cssText = 'display:inline-flex;align-items:center;gap:2px;font-size:10.5px;color:#7dd3fc;flex-shrink:0;';
-      const defSec = Number(tableState.defaultDurationSec) || 8;
-      const autoHint = row.audioPath ? '跟人声' : (row.videoPath ? '跟视频' : `默认${defSec}s`);
-      durWrap.title = '留空按自动规则（有人声跟人声，无人声按默认秒数）；填数字可单独覆盖本行时长';
-      const durInp = document.createElement('input');
-      durInp.type = 'number';
-      durInp.min = '1';
-      durInp.max = '600';
-      durInp.step = '0.5';
-      durInp.value = row.durationSec !== '' && row.durationSec !== undefined && row.durationSec !== null ? String(row.durationSec) : '';
-      durInp.placeholder = autoHint;
-      durInp.style.cssText = 'width:58px;font-size:10.5px;padding:1px 4px;border-radius:4px;background:rgba(15,23,42,0.82);color:#7dd3fc;border:1px solid rgba(56,189,248,0.28);text-align:center;';
-      durInp.addEventListener('click', (e) => e.stopPropagation());
-      durInp.addEventListener('change', () => {
-        const raw = durInp.value.trim();
-        if (!raw) {
-          row.durationSec = '';
-        } else {
-          const n = parseFloat(raw);
-          row.durationSec = (Number.isFinite(n) && n >= 1 && n <= 600) ? n : '';
-        }
-        saveState();
-        renderTable();
-      });
-      const durUnit = document.createElement('span');
-      durUnit.textContent = '秒';
-      durUnit.style.cssText = 'opacity:0.75;';
-      durWrap.appendChild(durInp);
-      durWrap.appendChild(durUnit);
-
-      botLine.appendChild(stDiv);
-      botLine.appendChild(durWrap);
-
-      tdOut.appendChild(topLine);
-      tdOut.appendChild(outInp);
-      tdOut.appendChild(botLine);
-      tr.appendChild(tdOut);
-
-      tbody.appendChild(tr);
-    });
-
-    updateSummary();
-  }
-
-  function handleCloudStylePicked(info) {
-    if (!info || !info.code) return;
-    if (!tableState.rows.length) {
-      const first = createEmptyRow();
-      tableState.rows.push(first);
-      tableState.activeRowId = first.id;
-    }
-    const targets = getSyncTargetRows();
-    if (!targets.length) return;
-
-    const originUrl = info.baseUrl || $('swCloudSiteSelect')?.value || DEFAULT_SITE;
-    const hostTag = info.hostTag || inferHostTag(originUrl);
-    const slotPrefixMap = { subtitle: 'subtitle', scroll: 'subtitle', particle: 'particle', border: 'border', element: 'element' };
-    const prefix = slotPrefixMap[info.slotType] || (info.code.startsWith('E-') ? 'element' : 'subtitle');
-
-    targets.forEach((r) => {
-      if (info.slotType === 'plan') {
-        const list = Array.isArray(info.resolvedItems) && info.resolvedItems.length > 0
-          ? info.resolvedItems
-          : (Array.isArray(info.codes) ? info.codes.map((c) => ({ code: c, slotType: c.startsWith('P-') ? 'particle' : (c.startsWith('R-') ? 'border' : (/^[EM]-/i.test(c) ? 'element' : 'subtitle')) })) : []);
-        list.forEach((it) => {
-          const pKey = slotPrefixMap[it.slotType] || (it.code.startsWith('E-') ? 'element' : 'subtitle');
-          r[`${pKey}Code`] = it.code;
-          r[`${pKey}Url`] = originUrl;
-          r[`${pKey}Tag`] = hostTag;
-        });
-      } else {
-        r[`${prefix}Code`] = info.code;
-        r[`${prefix}Url`] = originUrl;
-        r[`${prefix}Tag`] = hostTag;
-      }
-    });
-
-    const colLabel = { subtitle: '💬 字幕', particle: '✨ 粒子', border: '🖼️ 边框', element: '🎀 元素' }[prefix] || '样式';
-    const badge = $('swPickStatusBadge');
-    const msg = targets.length > 1
-      ? `⚡ 已同步到全部 ${targets.length} 个勾选行 [${colLabel}]：${info.code} (${hostTag})`
-      : `⚡ 已回填到第 ${tableState.rows.findIndex((r) => r.id === targets[0].id) + 1} 行 [${colLabel}]：${info.code} (${hostTag})`;
-    if (badge) badge.textContent = msg;
-    toast(msg);
-    saveState();
-    renderTable();
-  }
-
-  let previewTargetRow = null;
-  let previewTargetIdx = -1;
-  let previewActiveLayer = 'subtitle';
-  let previewCustomIdx = 0;
-  let previewCanvasDim = { w: 1080, h: 1920 };
-  let previewRenderInFlight = false;
-  let previewRenderQueued = false;
-  let fxDrawerRow = null;
-  let clipPoolModalRow = null;
-  let clipPoolDraft = [];
-  let pendingDropFiles = { media: [], audio: [] };
-  let pendingPreflightValidRows = [];
-  let timelineTargetRow = null;
-  let timelineEditingSegs = [];
-
-  function renderClipPoolDraftList() {
-    const listEl = $('swCpList');
-    if ($('swCpCountBadge')) $('swCpCountBadge').textContent = `${clipPoolDraft.length} 个素材`;
-    if (!listEl) return;
-    if (clipPoolDraft.length === 0) {
-      listEl.innerHTML = '<div class="muted" style="text-align:center;padding:24px;">暂无轮播素材，直接将多个视频/图片拖进此窗口，或点上方「＋ 添加视频/图片」</div>';
-      return;
-    }
-    listEl.innerHTML = '';
-    let dragSrcIdx = -1;
-    clipPoolDraft.forEach((item, idx) => {
-      const isImg = /\.(jpg|jpeg|png|webp|bmp)(?:[?#]|$)/i.test(item.path);
-      const isFull = Boolean(item.useFullDuration) || Number(item.durationSec) === 0;
-      const div = document.createElement('div');
-      div.draggable = true;
-      div.style.cssText = 'display:flex;align-items:center;gap:7px;padding:6px 9px;border-radius:8px;background:rgba(30,41,59,0.62);border:1px solid rgba(148,163,184,0.22);cursor:grab;transition:border-color .15s,background .15s;';
-      div.innerHTML = `
-        <span style="opacity:0.65;font-size:13px;cursor:grab;" title="按住上下拖拽排序">☰</span>
-        <span class="badge" style="font-size:10.5px;min-width:26px;text-align:center;color:${idx === 0 ? '#4ade80' : '#7dd3fc'};">#${idx + 1}</span>
-        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${isImg ? '🖼️' : '🎬'} ${escapeHtml(shortBase(item.path))}</span>
-        ${!isImg ? `<label class="switch-label" style="font-size:11px;white-space:nowrap;color:#86efac;"><input type="checkbox" class="cp-full-chk" ${isFull ? 'checked' : ''} /> <span>全部时长</span></label>` : ''}
-        <label style="display:inline-flex;align-items:center;gap:3px;font-size:11px;white-space:nowrap;opacity:${isFull ? '0.45' : '1'};">
-          <span>时长</span>
-          <input type="number" class="cp-sec-inp" min="1" max="300" step="0.5" value="${Number(item.durationSec) > 0 ? Number(item.durationSec) : 10}" ${isFull ? 'disabled' : ''} style="width:50px;font-size:11px;padding:2px 4px;text-align:center;color:#38bdf8;" />
-          <span>秒</span>
-        </label>
-        <div style="display:flex;gap:3px;">
-          <button type="button" class="btn-ghost xs-btn cp-up-btn" ${idx === 0 ? 'disabled' : ''}>↑</button>
-          <button type="button" class="btn-ghost xs-btn cp-dn-btn" ${idx === clipPoolDraft.length - 1 ? 'disabled' : ''}>↓</button>
-          <button type="button" class="btn-ghost xs-btn cp-del-btn" style="color:#f87171;">×</button>
-        </div>`;
-
-      div.addEventListener('dragstart', (e) => {
-        dragSrcIdx = idx;
-        div.style.opacity = '0.5';
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', String(idx));
-      });
-      div.addEventListener('dragend', () => { div.style.opacity = '1'; dragSrcIdx = -1; });
-      div.addEventListener('dragover', (e) => {
-        if (dragSrcIdx < 0) return;
-        e.preventDefault();
-        e.stopPropagation();
-        div.style.borderColor = '#38bdf8';
-        div.style.background = 'rgba(56,189,248,0.16)';
-      });
-      div.addEventListener('dragleave', () => {
-        div.style.borderColor = 'rgba(148,163,184,0.22)';
-        div.style.background = 'rgba(30,41,59,0.62)';
-      });
-      div.addEventListener('drop', (e) => {
-        if (dragSrcIdx < 0 || dragSrcIdx === idx) return;
-        e.preventDefault();
-        e.stopPropagation();
-        const [moved] = clipPoolDraft.splice(dragSrcIdx, 1);
-        clipPoolDraft.splice(idx, 0, moved);
-        dragSrcIdx = -1;
-        renderClipPoolDraftList();
-      });
-
-      div.querySelector('.cp-full-chk')?.addEventListener('change', (e) => {
-        item.useFullDuration = Boolean(e.target.checked);
-        renderClipPoolDraftList();
-      });
-      div.querySelector('.cp-sec-inp')?.addEventListener('change', (e) => {
-        item.durationSec = Math.max(1, Math.min(300, parseFloat(e.target.value) || 10));
-      });
-      div.querySelector('.cp-up-btn')?.addEventListener('click', () => {
-        if (idx > 0) { [clipPoolDraft[idx - 1], clipPoolDraft[idx]] = [clipPoolDraft[idx], clipPoolDraft[idx - 1]]; renderClipPoolDraftList(); }
-      });
-      div.querySelector('.cp-dn-btn')?.addEventListener('click', () => {
-        if (idx < clipPoolDraft.length - 1) { [clipPoolDraft[idx + 1], clipPoolDraft[idx]] = [clipPoolDraft[idx], clipPoolDraft[idx + 1]]; renderClipPoolDraftList(); }
-      });
-      div.querySelector('.cp-del-btn')?.addEventListener('click', () => {
-        clipPoolDraft.splice(idx, 1);
-        renderClipPoolDraftList();
-      });
-      listEl.appendChild(div);
-    });
-  }
-
-  function openClipPoolModal(row) {
-    clipPoolModalRow = row;
-    const defSec = Number(row.clipDefaultSec) || 10;
-    const existing = Array.isArray(row.bgClipPool) && row.bgClipPool.length > 0
-      ? row.bgClipPool.map((c) => (typeof c === 'string' ? { path: c, durationSec: defSec, useFullDuration: false } : { path: c.path, durationSec: Number(c.durationSec) || defSec, useFullDuration: Boolean(c.useFullDuration) })).filter((c) => c.path)
-      : ((row.videoPath || row.bgPath) ? [{ path: row.videoPath || row.bgPath, durationSec: defSec }] : []);
-    clipPoolDraft = existing;
-    if ($('swCpOrderSelect')) $('swCpOrderSelect').value = row.clipPoolOrder || 'sequential';
-    if ($('swCpDefaultSecInput')) $('swCpDefaultSecInput').value = String(defSec);
-    if ($('swCpTransitionSelect')) $('swCpTransitionSelect').value = row.clipTransition || 'fade';
-    renderClipPoolDraftList();
-    $('swClipPoolModal')?.classList.remove('hidden');
-  }
-
-  function renderFxDrawerCustomChips() {
-    const box = $('swFxCustomElemChips');
-    if (!box || !fxDrawerRow) return;
-    const lib = Array.isArray(tableState.customElementsLib) ? tableState.customElementsLib : [];
-    const curList = Array.isArray(fxDrawerRow.customOverlays) ? fxDrawerRow.customOverlays : [];
-    if (curList.length === 0 && lib.length === 0) {
-      box.innerHTML = '<div class="muted" style="font-size:11px;">尚未上传自定义元素，点右上角「＋ 上传元素」可添加任意图/GIF/黑底视频并可视化拖拽位置</div>';
-      return;
-    }
-    const activePaths = new Set(curList.map((x) => x.path));
-    const displayItems = lib.length > 0 ? lib : curList;
-    box.innerHTML = displayItems.map((it, idx) => {
-      const on = activePaths.has(it.path);
-      return `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 7px;border-radius:6px;background:rgba(15,23,42,0.72);border:1px solid ${on ? 'rgba(244,114,182,0.55)' : 'rgba(148,163,184,0.16)'};font-size:11px;">
-        <label style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;cursor:pointer;">
-          <input type="checkbox" data-fxc-toggle="${idx}" ${on ? 'checked' : ''} />
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🧩 ${escapeHtml(it.name || shortBase(it.path))}</span>
-          <span class="muted" style="font-size:10px;flex-shrink:0;">(${Math.round(it.x || 0)},${Math.round(it.y || 0)} · ${Math.round((it.scale || 1) * 100)}%${it.removeBlack ? ' · 去黑底' : ''})</span>
-        </label>
-        ${on ? `<button type="button" class="btn-ghost xs-btn" style="color:#f9a8d4;font-size:10.5px;" data-fxc-tune="${escapeHtml(it.path)}">👁 拖位置</button>` : ''}
-      </div>`;
-    }).join('');
-    box.querySelectorAll('[data-fxc-toggle]').forEach((chk) => {
-      chk.addEventListener('change', () => {
-        const it = displayItems[Number(chk.getAttribute('data-fxc-toggle'))];
-        if (!it || !fxDrawerRow) return;
-        if (!Array.isArray(fxDrawerRow.customOverlays)) fxDrawerRow.customOverlays = [];
-        if (chk.checked) {
-          if (!fxDrawerRow.customOverlays.some((x) => x.path === it.path)) fxDrawerRow.customOverlays.push({ ...it });
-        } else {
-          fxDrawerRow.customOverlays = fxDrawerRow.customOverlays.filter((x) => x.path !== it.path);
-        }
-        saveState();
-        renderTable();
-        renderFxDrawerCustomChips();
-      });
-    });
-    box.querySelectorAll('[data-fxc-tune]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const p = b.getAttribute('data-fxc-tune');
-        const r = fxDrawerRow;
-        const cIdx = (r.customOverlays || []).findIndex((x) => x.path === p);
-        $('swEffectsDrawerModal')?.classList.add('hidden');
-        openSingleFramePreviewForRow(r, tableState.rows.indexOf(r), 'custom', Math.max(0, cIdx));
-      });
-    });
-  }
-
-  function openEffectsDrawerForRow(row) {
-    fxDrawerRow = row;
-    if ($('swFxParticleInput')) $('swFxParticleInput').value = row.particleCode || '';
-    if ($('swFxBorderInput')) $('swFxBorderInput').value = row.borderCode || '';
-    if ($('swFxElementInput')) $('swFxElementInput').value = row.elementCode || '';
-    renderFxDrawerCustomChips();
-    $('swEffectsDrawerModal')?.classList.remove('hidden');
-  }
-
-  function syncPreviewStageGeometry() {
-    const stage = $('swFpStage');
-    if (!stage) return;
-    const ar = $('swAspectRatioSelect')?.value || tableState.aspectRatio || '9:16';
-    const stageMap = {
-      '9:16': { sw: 300, sh: 533, cw: 1080, ch: 1920 },
-      '4:5': { sw: 320, sh: 400, cw: 1080, ch: 1350 },
-      '1:1': { sw: 340, sh: 340, cw: 1080, ch: 1080 },
-      '16:9': { sw: 360, sh: 202, cw: 1920, ch: 1080 }
-    };
-    const m = stageMap[ar] || stageMap['9:16'];
-    previewCanvasDim = { w: m.cw, h: m.ch };
-    stage.style.width = `${m.sw}px`;
-    stage.style.height = `${m.sh}px`;
-  }
-
-  function updatePreviewLayerControlsAndBox() {
-    if (!previewTargetRow) return;
-    const layer = previewActiveLayer;
-    const isCustom = layer === 'custom';
-    const isSub = layer === 'subtitle';
-    const cw = previewCanvasDim.w || 1080;
-    const ch = previewCanvasDim.h || 1920;
-    const cList = Array.isArray(previewTargetRow.customOverlays) ? previewTargetRow.customOverlays : [];
-    const cWrap = $('swFpCustomPickWrap');
-    if (cWrap) cWrap.classList.toggle('hidden', !isCustom);
-    let curCo = null;
-    if (isCustom) {
-      if (previewCustomIdx >= cList.length) previewCustomIdx = Math.max(0, cList.length - 1);
-      curCo = cList[previewCustomIdx] || null;
-      const cSel = $('swFpCustomIdxSelect');
-      if (cSel) {
-        cSel.innerHTML = cList.length > 0
-          ? cList.map((x, k) => `<option value="${k}" ${k === previewCustomIdx ? 'selected' : ''}>#${k + 1} ${escapeHtml(x.name || shortBase(x.path))}</option>`).join('')
-          : '<option value="0">本行暂无自定义元素</option>';
-      }
-      if ($('swFpCustomRemoveBlackChk')) $('swFpCustomRemoveBlackChk').checked = Boolean(curCo?.removeBlack);
-    }
-    const adj = isCustom
-      ? (curCo ? {
-          scale: Number(curCo.scale) || 1,
-          dx: Math.round((Number(curCo.x) || 0) + (Number(curCo.w) || 420) / 2 - cw / 2),
-          dy: Math.round((Number(curCo.y) || 0) + (Number(curCo.h) || 420) / 2 - ch / 2),
-          opacity: (curCo.opacity !== undefined ? Number(curCo.opacity) : 100) / 100,
-          blendMode: curCo.removeBlack ? 'screen' : 'source-over'
-        } : {})
-      : (previewTargetRow[`${layer}Adj`] || {});
-    const scalePct = Math.round((Number(adj.scale) > 0 ? Number(adj.scale) : 1) * 100);
-    const dx = Math.round(Number(adj.dx) || 0);
-    const dy = Math.round(Number(adj.dy) || 0);
-    const opPct = Math.round((adj.opacity !== undefined ? Number(adj.opacity) : 1) * 100);
-
-    document.querySelectorAll('#swFpLayerTabs [data-fp-layer]').forEach((b) => {
-      b.className = b.getAttribute('data-fp-layer') === layer ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
-    });
-
-    const lblMap = { subtitle: '💬 字幕', particle: '✨ 粒子', border: '🖼️ 边框', element: '🎀 元素', custom: '🧩 自定义元素' };
-    const codeVal = isCustom ? (curCo ? (curCo.name || shortBase(curCo.path)) : '本行未叠加') : (previewTargetRow[`${layer}Code`] || (isSub ? '默认样式' : '未选'));
-    if ($('swFpLayerCodeInfo')) $('swFpLayerCodeInfo').textContent = `当前图层：${lblMap[layer]} (${codeVal})`;
-    if ($('swFpScaleLabel')) $('swFpScaleLabel').textContent = isSub ? '🔤 文字大小缩放' : '📏 特效大小缩放';
-    if ($('swFpScaleRange')) {
-      $('swFpScaleRange').min = isSub ? '40' : '20';
-      $('swFpScaleRange').max = isSub ? '200' : '200';
-      $('swFpScaleRange').value = String(scalePct);
-    }
-    if ($('swFpScaleVal')) $('swFpScaleVal').textContent = `${scalePct}%`;
-    if ($('swFpFontQuickPills')) {
-      $('swFpFontQuickPills').style.display = isSub ? 'flex' : 'none';
-    }
-    if ($('swFpDxRange')) $('swFpDxRange').value = String(dx);
-    if ($('swFpDxVal')) $('swFpDxVal').textContent = `${dx} px`;
-    if ($('swFpDyRange')) $('swFpDyRange').value = String(dy);
-    if ($('swFpDyVal')) $('swFpDyVal').textContent = `${dy} px`;
-    if ($('swFpOpacityWrap')) {
-      $('swFpOpacityWrap').classList.toggle('hidden', isSub);
-      $('swFpOpacityWrap').style.display = isSub ? 'none' : '';
-    }
-    if ($('swFpOpacityRange')) $('swFpOpacityRange').value = String(opPct);
-    if ($('swFpOpacityVal')) $('swFpOpacityVal').textContent = `${opPct}%`;
-    if ($('swFpBlendWrap')) {
-      $('swFpBlendWrap').classList.toggle('hidden', isSub);
-      $('swFpBlendWrap').style.display = isSub ? 'none' : '';
-    }
-    if ($('swFpBlendSelect')) $('swFpBlendSelect').value = adj.blendMode || 'source-over';
-    if ($('swFpLiveCoordBadge')) {
-      $('swFpLiveCoordBadge').textContent = `${lblMap[layer]} · X:${dx} · Y:${dy} · ${scalePct}%`;
-    }
-  }
-
-  function writePreviewAdjFromSliders() {
-    if (!previewTargetRow) return;
-    const layer = previewActiveLayer;
-    const isSub = layer === 'subtitle';
-    const scale = Math.max(0.2, Math.min(2.2, (parseFloat($('swFpScaleRange')?.value || '100') || 100) / 100));
-    const dx = parseInt($('swFpDxRange')?.value || '0', 10) || 0;
-    const dy = parseInt($('swFpDyRange')?.value || '0', 10) || 0;
-    const opacity = isSub ? 1 : Math.max(0.05, Math.min(1, (parseFloat($('swFpOpacityRange')?.value || '100') || 100) / 100));
-    const blendMode = isSub ? 'source-over' : ($('swFpBlendSelect')?.value || 'source-over');
-    if (layer === 'custom') {
-      const cList = Array.isArray(previewTargetRow.customOverlays) ? previewTargetRow.customOverlays : [];
-      const co = cList[previewCustomIdx];
-      if (co) {
-        const cw = previewCanvasDim.w || 1080;
-        const ch = previewCanvasDim.h || 1920;
-        const ow = Number(co.w) || 420;
-        const oh = Number(co.h) || ow;
-        co.scale = scale;
-        co.x = Math.round(cw / 2 + dx - ow / 2);
-        co.y = Math.round(ch / 2 + dy - oh / 2);
-        co.opacity = Math.round(opacity * 100);
-        co.removeBlack = Boolean($('swFpCustomRemoveBlackChk')?.checked) || blendMode === 'screen';
-      }
-    } else if (dx === 0 && dy === 0 && Math.abs(scale - 1) < 0.01 && Math.abs(opacity - 1) < 0.01 && blendMode === 'source-over') {
-      previewTargetRow[`${layer}Adj`] = null;
-    } else {
-      previewTargetRow[`${layer}Adj`] = isSub ? { dx, dy, scale } : { dx, dy, scale, opacity, blendMode };
-    }
-    updatePreviewLayerControlsAndBox();
-    saveState();
-    renderTable();
-  }
-
-  // 后台静默单帧渲染（无遮罩不挡图，自动排队防冲突）
-  async function renderTrueSingleFrameInModal() {
-    if (!previewTargetRow) return;
-    if (previewRenderInFlight) {
-      previewRenderQueued = true;
-      return;
-    }
-    previewRenderInFlight = true;
-    previewRenderQueued = false;
-
-    const row = previewTargetRow;
-    const img = $('swFpImg');
-    const initPh = $('swFpInitialPlaceholder');
-    const badge = $('swFpEngineBadge');
-    syncPreviewStageGeometry();
-    updatePreviewLayerControlsAndBox();
-    if (badge) badge.textContent = '⟳ 更新中';
-
-    try {
-      const enableTextWm = Boolean($('v16WatermarkEnableChk')?.checked) && row.watermarkLang !== 'none';
-      const res = await window.deskAPI?.cloudPreviewSingleFrame?.({
-        baseUrl: $('swCloudSiteSelect')?.value || DEFAULT_SITE,
-        aspectRatio: $('swAspectRatioSelect')?.value || tableState.aspectRatio || '9:16',
-        autoCropFill: $('swAutoCropFillChk') ? Boolean($('swAutoCropFillChk').checked) : true,
-        antiDup: {
-          mirror: Boolean($('swAntiDupMirrorChk')?.checked),
-          color: Boolean($('swAntiDupColorChk')?.checked)
-        },
-        recipe: {
-          subtitleCode: row.subtitleCode, subtitleUrl: row.subtitleUrl, subtitleAdj: row.subtitleAdj || null,
-          particleCode: row.particleCode, particleUrl: row.particleUrl, particleAdj: row.particleAdj || null,
-          borderCode: row.borderCode, borderUrl: row.borderUrl, borderAdj: row.borderAdj || null,
-          elementCode: row.elementCode, elementUrl: row.elementUrl, elementAdj: row.elementAdj || null
-        },
-        media: {
-          videoPath: row.videoPath,
-          bgPath: row.bgPath,
-          bgClipPool: Array.isArray(row.bgClipPool) ? row.bgClipPool : [],
-          audioPath: row.audioPath,
-          srtPath: row.srtPath
-        },
-        scriptText: row.scriptText || '',
-        customSegments: Array.isArray(row.customSegments) ? row.customSegments : null,
-        subtitleFontOverride: ($('swSubtitleFontSelect')?.value || tableState.subtitleFontOverride || 'auto'),
-        customOverlays: Array.isArray(row.customOverlays) ? row.customOverlays : [],
-        watermark: {
-          enableText: enableTextWm,
-          lang: row.watermarkLang || 'auto',
-          enableImage: Boolean($('swWmImgEnableChk')?.checked) && row.watermarkLang !== 'none',
-          imagePath: ($('swWmImgPathInput')?.value || '').trim(),
-          imagePos: $('swWmImgPosSelect')?.value || 'top-right'
-        }
-      });
-
-      if (res && res.ok && res.dataUrl) {
-        const engMap = { 'advent-native': '🔥 原生 Advent', 'vk-kernel-native': '🔥 原生 VK', 'fallback-canvas': '⚠️ 离线兜底', 'no-subtitle': '纯画面/特效' };
-        if (badge) badge.textContent = engMap[res.engineUsed] || res.engineUsed || '就绪';
-        if (img) {
-          img.src = res.dataUrl;
-          img.classList.remove('hidden');
-        }
-        initPh?.classList.add('hidden');
-      } else {
-        if (badge) badge.textContent = '❌ 预览失败';
-        if (initPh && (!img || img.classList.contains('hidden'))) {
-          initPh.textContent = `❌ ${res?.error || '预览合成失败'}`;
-        }
-      }
-    } finally {
-      previewRenderInFlight = false;
-      if (previewRenderQueued && previewTargetRow && !$('swFramePreviewModal')?.classList.contains('hidden')) {
-        previewRenderQueued = false;
-        renderTrueSingleFrameInModal();
-      }
-    }
-  }
-
-  let previewAutoRefreshTimer = null;
-  function scheduleAutoPreviewRefresh(delayMs = 320) {
-    clearTimeout(previewAutoRefreshTimer);
-    previewAutoRefreshTimer = setTimeout(() => {
-      if (previewTargetRow && !$('swFramePreviewModal')?.classList.contains('hidden')) {
-        renderTrueSingleFrameInModal();
-      }
-    }, delayMs);
-  }
-
-  async function openSingleFramePreviewForRow(row, idx, initialLayer = 'subtitle', customIdx = 0) {
-    previewTargetRow = row;
-    previewTargetIdx = idx;
-    previewActiveLayer = initialLayer || 'subtitle';
-    previewCustomIdx = Math.max(0, Number(customIdx) || 0);
-    const img = $('swFpImg');
-    const initPh = $('swFpInitialPlaceholder');
-    if (img) { img.src = ''; img.classList.add('hidden'); }
-    if (initPh) { initPh.textContent = '正在准备预览画面...'; initPh.classList.remove('hidden'); }
-    $('swFramePreviewModal')?.classList.remove('hidden');
-    await renderTrueSingleFrameInModal();
-  }
-
-  function renderTimelineModalRows() {
-    const listEl = $('swTlRowsList');
-    if (!listEl) return;
-    if (!timelineEditingSegs.length) {
-      listEl.innerHTML = '<div class="muted" style="text-align:center;padding:24px;">暂无字幕分段</div>';
-      return;
-    }
-    listEl.innerHTML = '';
-    timelineEditingSegs.forEach((seg, i) => {
-      const div = document.createElement('div');
-      div.style.cssText = 'display:grid;grid-template-columns:30px 76px 76px 1fr;gap:6px;align-items:center;padding:6px 8px;border-radius:7px;background:rgba(30,41,59,0.58);border:1px solid rgba(148,163,184,0.18);';
-      div.innerHTML = `
-        <span class="muted" style="font-size:11px;text-align:center;">#${i + 1}</span>
-        <input type="number" step="0.05" min="0" value="${Number(seg.start).toFixed(2)}" class="tl-start" style="font-size:11.5px;padding:3px 5px;text-align:center;" title="开始秒数" />
-        <input type="number" step="0.05" min="0.1" value="${Number(seg.end).toFixed(2)}" class="tl-end" style="font-size:11.5px;padding:3px 5px;text-align:center;" title="结束秒数" />
-        <input type="text" value="${escapeHtml(seg.text || '')}" class="tl-text" style="font-size:12px;padding:3px 7px;" />
-      `;
-      div.querySelector('.tl-start')?.addEventListener('change', (e) => { seg.start = Math.max(0, parseFloat(e.target.value) || 0); });
-      div.querySelector('.tl-end')?.addEventListener('change', (e) => { seg.end = Math.max(seg.start + 0.1, parseFloat(e.target.value) || (seg.start + 1)); });
-      div.querySelector('.tl-text')?.addEventListener('change', (e) => { seg.text = e.target.value; });
-      listEl.appendChild(div);
-    });
-  }
-
-  async function openTimelineEditorForRow(row, forceRealign = false) {
-    timelineTargetRow = row;
-    $('swTimelineModal')?.classList.remove('hidden');
-    if (!forceRealign && Array.isArray(row.customSegments) && row.customSegments.length > 0) {
-      timelineEditingSegs = row.customSegments.map((s) => ({ ...s }));
-      if ($('swTlMethodBadge')) $('swTlMethodBadge').textContent = '已保存的微调时间轴';
-      renderTimelineModalRows();
-      return;
-    }
-    if ($('swTlRowsList')) $('swTlRowsList').innerHTML = '<div class="muted" style="text-align:center;padding:24px;">⏳ 正在智能分析人声停顿 / Whisper 时间轴...</div>';
-    const res = await window.deskAPI?.cloudPreviewAlignedSegments?.({
-      scriptText: row.scriptText || '',
-      srtPath: row.srtPath || '',
-      audioPath: row.audioPath || '',
-      videoPath: row.videoPath || '',
-      bgClipPool: Array.isArray(row.bgClipPool) ? row.bgClipPool : [],
-      durationSec: Number(row.durationSec) || Number($('swDefaultDurationInput')?.value) || 8
-    });
-    if (res && res.ok && Array.isArray(res.segments)) {
-      timelineEditingSegs = res.segments.map((s) => ({ start: Number(s.start) || 0, end: Number(s.end) || 1, text: String(s.text || '') }));
-      if ($('swTlMethodBadge')) $('swTlMethodBadge').textContent = `对齐引擎：${res.method || 'auto'}`;
-      renderTimelineModalRows();
-    } else if ($('swTlRowsList')) {
-      $('swTlRowsList').innerHTML = `<div style="color:#fca5a5;text-align:center;padding:20px;">❌ ${escapeHtml(res?.error || '对齐失败')}</div>`;
-    }
-  }
-
-  async function enqueueSingleRow(row, rowIndex = -1) {
-    const clipPool = Array.isArray(row.bgClipPool) ? row.bgClipPool.filter(Boolean) : [];
-    if (!row.videoPath && !row.bgPath && clipPool.length === 0) {
-      toast('⚠️ 请先为该行拖入/选择背景视频或图片（或填写云端链接）');
-      return false;
-    }
-    const idx = rowIndex >= 0 ? rowIndex : Math.max(0, tableState.rows.findIndex((x) => x.id === row.id));
-    const finalTitle = computeRowOutputName(row, idx);
-
-    const outputDir = ($('studioOutputDirInput')?.value || '').trim();
-    const bgmDir = ($('studioBgmDirInput')?.value || '').trim();
-    const assetRoot = ($('studioAssetRootInput')?.value || '').trim();
-    const dateSubfolder = Boolean($('v165DateSubfolderChk')?.checked);
-    const antiOverwrite = Boolean($('v165AntiOverwriteChk')?.checked);
-    const autoLoudnessCheck = Boolean($('studioLoudnessChk')?.checked);
-    const bgVolume = $('swMixBgVolRange') ? (Number($('swMixBgVolRange').value) / 100) : (parseFloat($('swBgVolInput')?.value || '0.3') || 0);
-    const voiceVolume = $('swMixVoiceVolRange') ? (Number($('swMixVoiceVolRange').value) / 100) : 1.0;
-    const bgmVolume = $('swMixBgmVolRange') ? (Number($('swMixBgmVolRange').value) / 100) : (parseFloat($('swBgmVolInput')?.value || '0.2') || 0.2);
-
-    const enableTextWm = Boolean($('v16WatermarkEnableChk')?.checked) && row.watermarkLang !== 'none';
-    const watermark = {
-      enableText: enableTextWm,
-      lang: row.watermarkLang || 'auto',
-      ukTr: $('v16WmUkTr')?.value || '',
-      ukBl: $('v16WmUkBl')?.value || '',
-      ruTr: $('v16WmRuTr')?.value || '',
-      ruBl: $('v16WmRuBl')?.value || '',
-      customTr: $('swWmCustomTr')?.value || '',
-      customBl: $('swWmCustomBl')?.value || '',
-      customLangs: (tableState.customLangWatermarks && typeof tableState.customLangWatermarks === 'object') ? tableState.customLangWatermarks : {},
-      enableImage: Boolean($('swWmImgEnableChk')?.checked) && row.watermarkLang !== 'none',
-      imagePath: ($('swWmImgPathInput')?.value || '').trim(),
-      imagePos: $('swWmImgPosSelect')?.value || 'top-right',
-      imageOpacity: 0.88
-    };
-
-    const hasRemote = isCloudUrl(row.videoPath || row.bgPath) || isCloudUrl(row.audioPath) || isCloudUrl(row.bgmPath);
-    row.statusText = hasRemote ? '☁️ 下载云端素材中...' : '⏳ 入队中...';
-    row.outputPath = '';
-    renderTable();
-
-    const res = await window.deskAPI?.cloudEnqueueSmartJob?.({
-      baseUrl: $('swCloudSiteSelect')?.value || DEFAULT_SITE,
-      title: finalTitle,
-      recipe: {
-        name: [row.subtitleCode, row.particleCode, row.borderCode, row.elementCode].filter(Boolean).join(' + ') || '默认样式',
-        subtitleCode: row.subtitleCode, subtitleUrl: row.subtitleUrl, subtitleAdj: row.subtitleAdj || null,
-        particleCode: row.particleCode, particleUrl: row.particleUrl, particleAdj: row.particleAdj || null,
-        borderCode: row.borderCode, borderUrl: row.borderUrl, borderAdj: row.borderAdj || null,
-        elementCode: row.elementCode, elementUrl: row.elementUrl, elementAdj: row.elementAdj || null
-      },
-      keepVideoAudio: row.keepVideoAudio !== false,
-      aspectRatio: $('swAspectRatioSelect')?.value || tableState.aspectRatio || '9:16',
-      quality: $('swQualitySelect')?.value || tableState.quality || 'medium',
-      motion: $('swImageMotionSelect')?.value || tableState.motion || 'none',
-      clipPoolOrder: row.clipPoolOrder || 'sequential',
-      customOverlays: Array.isArray(row.customOverlays) ? row.customOverlays : [],
-      clipDefaultSec: Number(row.clipDefaultSec) || 10,
-      clipTransition: row.clipTransition || 'fade',
-      autoCropFill: $('swAutoCropFillChk') ? Boolean($('swAutoCropFillChk').checked) : true,
-      antiDup: {
-        mirror: Boolean($('swAntiDupMirrorChk')?.checked),
-        speed: Boolean($('swAntiDupSpeedChk')?.checked),
-        color: Boolean($('swAntiDupColorChk')?.checked)
-      },
-      bgmDucking: $('swBgmDuckingChk') ? Boolean($('swBgmDuckingChk').checked) : true,
-      bgmFade: $('swBgmFadeChk') ? Boolean($('swBgmFadeChk').checked) : true,
-      media: {
-        videoPath: row.videoPath,
-        bgPath: row.bgPath,
-        bgClipPool: clipPool,
-        audioPath: row.audioPath,
-        srtPath: row.srtPath,
-        bgmPath: row.bgmMode === 'custom' ? row.bgmPath : ''
-      },
-      scriptText: row.scriptText || '',
-      outputDir,
-      bgmDir,
-      searchRoots: [assetRoot, bgmDir].filter(Boolean),
-      dateSubfolder,
-      antiOverwrite,
-      autoLoudnessCheck,
-      useAutoBgm: row.bgmMode === 'auto' && ($('swBgmAutoRandomChk') ? Boolean($('swBgmAutoRandomChk').checked) : true),
-      customSegments: Array.isArray(row.customSegments) && row.customSegments.length > 0 ? row.customSegments : null,
-      pressTableMeta: row.pressTableMeta || null,
-      durationSec: (row.durationSec !== '' && Number(row.durationSec) > 0) ? Number(row.durationSec) : 0,
-      defaultDurationSec: Math.max(1, Number($('swDefaultDurationInput')?.value || tableState.defaultDurationSec) || 8),
-      subtitleFontOverride: ($('swSubtitleFontSelect')?.value || tableState.subtitleFontOverride || 'auto'),
-      bgVolume,
-      voiceVolume,
-      bgmVolume,
-      watermark
-    });
-
-    if (res && res.ok) {
-      rowJobMap.set(res.jobId, row.id);
-      row.statusText = '🕒 排队中';
-      renderTable();
-      return true;
-    } else {
-      row.statusText = `❌ ${res?.error || '入队失败'}`;
-      renderTable();
-      toast(`⚠️ 入队失败：${res?.error || '未知错误'}`, 4500);
-      return false;
-    }
-  }
-
-  async function wireTableWorkbench() {
-    if (!$('swBatchTable')) return;
-
-    try {
-      const loaded = await window.deskAPI?.cloudLoadWorkbenchState?.();
-      if (loaded && loaded.ok && loaded.state) {
-        tableState = {
-          ...tableState,
-          ...loaded.state,
-          rows: Array.isArray(loaded.state.rows) ? loaded.state.rows : [],
-          favorites: Array.isArray(loaded.state.favorites) ? loaded.state.favorites : [],
-          lastFolderByKind: loaded.state.lastFolderByKind || { video: '', audio: '', text: '', bgm: '' },
-          defaultNameMode: (!loaded.state.defaultNameMode || loaded.state.defaultNameMode === 'script20') ? 'zh30' : loaded.state.defaultNameMode,
-          defaultDurationSec: (Number(loaded.state.defaultDurationSec) >= 1) ? Number(loaded.state.defaultDurationSec) : 8
-        };
-        if ($('swCloudSiteSelect') && tableState.selectedSite) $('swCloudSiteSelect').value = tableState.selectedSite;
-        if ($('swDefaultNameModeSelect')) $('swDefaultNameModeSelect').value = tableState.defaultNameMode || 'zh30';
-        if ($('swDefaultDurationInput')) $('swDefaultDurationInput').value = String(tableState.defaultDurationSec || 8);
-        if ($('swSubtitleFontSelect')) $('swSubtitleFontSelect').value = tableState.subtitleFontOverride || 'auto';
-        if ($('swWmCustomTr')) $('swWmCustomTr').value = tableState.wmCustomTr || '';
-        if ($('swWmCustomBl')) $('swWmCustomBl').value = tableState.wmCustomBl || '';
-        if ($('swWmImgEnableChk')) $('swWmImgEnableChk').checked = Boolean(tableState.wmImgEnable);
-        if ($('swWmImgPathInput')) $('swWmImgPathInput').value = tableState.wmImgPath || '';
-        if ($('swWmImgPosSelect')) $('swWmImgPosSelect').value = tableState.wmImgPos || 'top-right';
-        if ($('swBgVolInput')) $('swBgVolInput').value = String(tableState.bgVolume ?? 0.3);
-        if ($('swBgmVolInput')) $('swBgmVolInput').value = String(tableState.bgmVolume ?? 0.2);
-        if ($('swAspectRatioSelect')) $('swAspectRatioSelect').value = tableState.aspectRatio || '9:16';
-        if ($('swQualitySelect')) $('swQualitySelect').value = tableState.quality || 'medium';
-        if ($('swImageMotionSelect')) $('swImageMotionSelect').value = tableState.motion || 'none';
-        if ($('swAutoCropFillChk')) $('swAutoCropFillChk').checked = tableState.autoCropFill !== false;
-        if ($('swBgmDuckingChk')) $('swBgmDuckingChk').checked = tableState.bgmDucking !== false;
-        if ($('swBgmFadeChk')) $('swBgmFadeChk').checked = tableState.bgmFade !== false;
-        if ($('swAntiDupMirrorChk')) $('swAntiDupMirrorChk').checked = Boolean(tableState.antiDup?.mirror);
-        if ($('swAntiDupSpeedChk')) $('swAntiDupSpeedChk').checked = Boolean(tableState.antiDup?.speed);
-        if ($('swAntiDupColorChk')) $('swAntiDupColorChk').checked = Boolean(tableState.antiDup?.color);
-        if ($('swMixBgVolRange')) {
-          const p = Math.round((tableState.bgVolume ?? 0.3) * 100);
-          $('swMixBgVolRange').value = String(p);
-          if ($('swMixBgVolVal')) $('swMixBgVolVal').textContent = `${p}%`;
-        }
-        if ($('swMixVoiceVolRange')) {
-          const p = Math.round((tableState.voiceVolume ?? 1.0) * 100);
-          $('swMixVoiceVolRange').value = String(p);
-          if ($('swMixVoiceVolVal')) $('swMixVoiceVolVal').textContent = `${p}%`;
-        }
-        if ($('swMixBgmVolRange')) {
-          const p = Math.round((tableState.bgmVolume ?? 0.2) * 100);
-          $('swMixBgmVolRange').value = String(p);
-          if ($('swMixBgmVolVal')) $('swMixBgmVolVal').textContent = `${p}%`;
-        }
-        updateQuickParamsBadge();
-        if ($('swTiExcelPathInput')) $('swTiExcelPathInput').value = tableState.importExcelPath || '';
-        if ($('swTiSheetUrlInput')) $('swTiSheetUrlInput').value = tableState.importSheetUrl || '';
-        if ($('swTiTabNameInput')) $('swTiTabNameInput').value = tableState.importTabName || '';
-      }
-    } catch (_) {}
-
-    if (tableState.rows.length === 0) {
-      tableState.rows = [createEmptyRow(), createEmptyRow(), createEmptyRow()];
-      tableState.activeRowId = tableState.rows[0].id;
-    } else if (!tableState.activeRowId) {
-      tableState.activeRowId = tableState.rows[0].id;
-    }
-    renderFavoritesQuickControls();
-    renderTable();
-    const syncOutputDirQuickLabel = () => {
-      const val = ($('studioOutputDirInput')?.value || tableState.outputDir || '').trim();
-      if ($('studioOutputDirInput') && !val && tableState.outputDir) $('studioOutputDirInput').value = tableState.outputDir;
-      const btn = $('swQuickPickOutDirBtn');
-      if (btn) {
-        btn.textContent = val ? `📁 导出：${shortBase(val)}` : '📁 选择导出位置';
-        btn.title = val ? `当前成品导出目录：${val}（点击更换）` : '点击自行选择成品视频导出目录';
-      }
-    };
-    if (tableState.outputDir && $('studioOutputDirInput') && !$('studioOutputDirInput').value.trim()) {
-      $('studioOutputDirInput').value = tableState.outputDir;
-    }
-    syncOutputDirQuickLabel();
-    $('studioOutputDirInput')?.addEventListener('change', () => { saveState(); syncOutputDirQuickLabel(); });
-    $('swQuickPickOutDirBtn')?.addEventListener('click', async () => {
-      if (!window.deskAPI?.selectFolder) return;
-      const _sfRes = await window.deskAPI.selectFolder();
-      const dir = typeof _sfRes === 'string' ? _sfRes : (_sfRes && _sfRes.ok && _sfRes.dirPath ? _sfRes.dirPath : '');
-      if (dir) {
-        tableState.outputDir = dir;
-        if ($('studioOutputDirInput')) {
-          $('studioOutputDirInput').value = dir;
-          $('studioOutputDirInput').dispatchEvent(new Event('change'));
-        }
-        saveState();
-        syncOutputDirQuickLabel();
-        toast(`📁 成品导出位置已设为：${dir}`);
-      }
-    });
-
-        // 启动时静默恢复已固定的背景音乐文件夹（保证后续新增任务自动随机分配不同曲目）
-    const initBgmDir = (tableState.bgmDir || $('studioBgmDirInput')?.value || tableState.lastFolderByKind?.bgm || '').trim();
-    if (initBgmDir) {
-      if ($('studioBgmDirInput') && !$('studioBgmDirInput').value.trim()) $('studioBgmDirInput').value = initBgmDir;
-      lockAndLoadBgmFolder(initBgmDir, false).catch(() => {});
-    }
-
-    $('swOpenCloudSiteBtn')?.addEventListener('click', () => {
-      const url = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
-      const selOpt = $('swCloudSiteSelect')?.selectedOptions?.[0]?.textContent || '云端样式库';
-      window.deskAPI?.openInViewer?.({ url, title: `${selOpt} · 点复制编号自动填表` });
-    });
-
-    window.deskAPI?.onCloudStylePicked?.((payload) => handleCloudStylePicked(payload));
-
-    window.deskAPI?.onStudioQueueUpdate?.((payload) => {
-      const q = Array.isArray(payload?.queue) ? payload.queue : [];
-      let changed = false;
-      q.forEach((job) => {
-        const rid = rowJobMap.get(job.id);
-        if (!rid) return;
-        const row = tableState.rows.find((r) => r.id === rid);
-        if (!row) return;
-        const nextText = job.status === 'done'
-          ? '✅ 已完成'
-          : (job.status === 'error' ? `❌ ${String(job.error || '失败').slice(0, 26)}` : (job.status === 'running' ? `⚡ 压制中 ${job.progress || 0}%` : '🕒 排队中'));
-        if (row.statusText !== nextText) {
-          row.statusText = nextText;
-          changed = true;
-        }
-        if (job.status === 'done' && job.outputPath && row.outputPath !== job.outputPath) {
-          row.outputPath = job.outputPath;
-          changed = true;
-        }
-      });
-      if (changed) {
-        saveState();
-        renderTable();
-      }
-    });
-
-    // 表头 📁 / 🎲 文件夹一键批量填充按钮
-    $('swBatchFillMediaSeqBtn')?.addEventListener('click', () => batchFillColumnFromFolder('video', 'seq'));
-    $('swBatchFillMediaRndBtn')?.addEventListener('click', () => batchFillColumnFromFolder('video', 'rnd'));
-    $('swBatchFillAudioSeqBtn')?.addEventListener('click', () => batchFillColumnFromFolder('audio', 'seq'));
-    $('swBatchFillAudioRndBtn')?.addEventListener('click', () => batchFillColumnFromFolder('audio', 'rnd'));
-    // ➕ 批量导入中/外语文案（无文件夹按钮）
-    $('swBulkScriptHeaderBtn')?.addEventListener('click', () => $('swBulkScriptModalBtn')?.click());
-
-    // 🎵 BGM 文件夹导入即固定（绝不弹窗扩充 446 空行！后续所有新增任务自动随机分配不同音乐）
-    $('swBatchFillBgmSeqBtn')?.addEventListener('click', () => lockAndLoadBgmFolder('', true));
-    $('swBatchFillBgmRndBtn')?.addEventListener('click', async () => {
-      const dir = (tableState.bgmDir || $('studioBgmDirInput')?.value || '').trim();
-      if (!dir || lockedBgmFiles.length === 0) {
-        await lockAndLoadBgmFolder(dir, true);
-        return;
-      }
-      let targets = tableState.rows.filter((r) => r.checked);
-      if (!targets.length) targets = tableState.rows;
-      targets.forEach((r) => {
-        const song = pickNextUniqueLockedBgm();
-        if (song) { r.bgmMode = 'custom'; r.bgmPath = song; }
-      });
-      saveState();
-      renderTable();
-      toast(`🎲 已从已固定音乐库为 ${targets.length} 行重新随机分配不同背景音乐`);
-    });
-    // 监听底部「📁 导入固定」选完目录后自动锁定并加载歌单
-    $('studioBgmDirInput')?.addEventListener('change', () => {
-      const dir = ($('studioBgmDirInput')?.value || '').trim();
-      if (dir && dir !== tableState.bgmDir) {
-        lockAndLoadBgmFolder(dir, true);
-      }
-    });
-
-    // 📥 全窗口拖拽拦截：只要把视频/图片或音频拖入智能压制工作台任意位置，自动弹框询问「补全现有空行 / 全部新建行 / 合并轮播」
-    const viewStudioEl = $('viewStudio');
-    const closeDropActionModal = () => {
-      pendingDropFiles = { media: [], audio: [] };
-      $('swDropActionModal')?.classList.add('hidden');
-    };
-    const openDropActionModal = (mediaPaths, audioPaths) => {
-      pendingDropFiles = { media: mediaPaths, audio: audioPaths };
-      const parts = [];
-      if (mediaPaths.length > 0) parts.push(`🎬 视频 / 图片 <b>${mediaPaths.length}</b> 个`);
-      if (audioPaths.length > 0) parts.push(`🎙️ 音频文件 <b>${audioPaths.length}</b> 个`);
-      if ($('swDaSummary')) {
-        $('swDaSummary').innerHTML = `已检测到拖入：${parts.join('，')}。<br/><span class="muted">请选择导入到工作台的方式：</span>`;
-      }
-      if ($('swDaAudioRoleWrap')) {
-        $('swDaAudioRoleWrap').classList.toggle('hidden', audioPaths.length === 0);
-        $('swDaAudioRoleWrap').style.display = audioPaths.length > 0 ? 'flex' : 'none';
-      }
-      if ($('swDaMergePoolBtn')) {
-        $('swDaMergePoolBtn').classList.toggle('hidden', mediaPaths.length < 2);
-      }
-      $('swDropActionModal')?.classList.remove('hidden');
-    };
-
-    const makeInheritedRow = (overrides = {}) => {
-      const tpl = tableState.rows.find((r) => r.id === tableState.activeRowId) || tableState.rows.find((r) => r.checked) || tableState.rows[0] || {};
-      return createEmptyRow({
-        subtitleCode: tpl.subtitleCode || '', subtitleUrl: tpl.subtitleUrl || '', subtitleTag: tpl.subtitleTag || '', subtitleAdj: tpl.subtitleAdj ? { ...tpl.subtitleAdj } : null,
-        particleCode: tpl.particleCode || '', particleUrl: tpl.particleUrl || '', particleTag: tpl.particleTag || '', particleAdj: tpl.particleAdj ? { ...tpl.particleAdj } : null,
-        borderCode: tpl.borderCode || '', borderUrl: tpl.borderUrl || '', borderTag: tpl.borderTag || '', borderAdj: tpl.borderAdj ? { ...tpl.borderAdj } : null,
-        elementCode: tpl.elementCode || '', elementUrl: tpl.elementUrl || '', elementTag: tpl.elementTag || '', elementAdj: tpl.elementAdj ? { ...tpl.elementAdj } : null,
-        watermarkLang: tpl.watermarkLang || 'auto',
-        ...overrides
-      });
-    };
-
-    const applyDroppedFiles = (mode) => {
-      const { media, audio } = pendingDropFiles;
-      const audioRole = document.querySelector('input[name="swDaAudioRole"]:checked')?.value || 'audio';
-
-      if (mode === 'merge_pool' && media.length >= 2) {
-        let target = tableState.rows.find((r) => r.id === tableState.activeRowId) || tableState.rows.find((r) => r.checked) || tableState.rows[0];
-        if (!target) {
-          target = makeInheritedRow();
-          tableState.rows.push(target);
-        }
-        const defSec = Number(target.clipDefaultSec) || 10;
-        const exist = Array.isArray(target.bgClipPool) && target.bgClipPool.length > 0
-          ? target.bgClipPool.map((c) => (typeof c === 'string' ? { path: c, durationSec: defSec } : c))
-          : ((target.videoPath || target.bgPath) ? [{ path: target.videoPath || target.bgPath, durationSec: defSec }] : []);
-        const appended = media.map((p) => ({ path: p, durationSec: defSec }));
-        target.bgClipPool = [...exist, ...appended];
-        target.videoPath = '';
-        target.bgPath = target.bgClipPool[0]?.path || '';
-        target.clipPoolOrder = target.clipPoolOrder || 'random';
-        target.clipDefaultSec = defSec;
-        target.clipTransition = target.clipTransition || 'fade';
-        target.preflightIssues = [];
-        closeDropActionModal();
-        saveState();
-        renderTable();
-        toast(`🎞️ 已将 ${media.length} 个素材合并到当前行轮播（共 ${target.bgClipPool.length} 段）`);
-        return;
-      }
-
-      let filledCnt = 0;
-      let createdCnt = 0;
-
-      for (const fp of media) {
-        const isImg = /\.(jpg|jpeg|png|webp|bmp)$/i.test(fp);
-        if (mode === 'fill') {
-          const emptyRow = tableState.rows.find((r) => !r.videoPath && !r.bgPath && (!Array.isArray(r.bgClipPool) || r.bgClipPool.length === 0));
-          if (emptyRow) {
-            emptyRow.videoPath = isImg ? '' : fp;
-            emptyRow.bgPath = isImg ? fp : '';
-            emptyRow.preflightIssues = [];
-            filledCnt++;
-            continue;
-          }
-        }
-        tableState.rows.push(makeInheritedRow({ videoPath: isImg ? '' : fp, bgPath: isImg ? fp : '' }));
-        createdCnt++;
-      }
-
-      for (const ap of audio) {
-        const aStem = stemOfPath(ap).toLowerCase();
-        if (mode === 'fill') {
-          if (audioRole === 'audio') {
-            let targetRow = tableState.rows.find((r) => !r.audioPath && stemOfPath(r.videoPath || r.bgPath || '').toLowerCase() === aStem);
-            if (!targetRow) targetRow = tableState.rows.find((r) => !r.audioPath);
-            if (targetRow) {
-              targetRow.audioPath = ap;
-              filledCnt++;
-              continue;
-            }
-          } else {
-            const targetRow = tableState.rows.find((r) => r.bgmMode !== 'custom' || !r.bgmPath);
-            if (targetRow) {
-              targetRow.bgmMode = 'custom';
-              targetRow.bgmPath = ap;
-              filledCnt++;
-              continue;
-            }
-          }
-        }
-        if (audioRole === 'audio') {
-          tableState.rows.push(makeInheritedRow({ audioPath: ap }));
-        } else {
-          tableState.rows.push(makeInheritedRow({ bgmMode: 'custom', bgmPath: ap }));
-        }
-        createdCnt++;
-      }
-
-      tableState.activeRowId = tableState.rows[tableState.rows.length - 1]?.id || tableState.activeRowId;
-      closeDropActionModal();
-      saveState();
-      renderTable();
-      toast(`📥 导入完成：补全 ${filledCnt} 处，新建 ${createdCnt} 行`);
-    };
-
-    $('swDaCloseBtn')?.addEventListener('click', closeDropActionModal);
-    $('swDaCancelBtn')?.addEventListener('click', closeDropActionModal);
-    $('swDaFillEmptyBtn')?.addEventListener('click', () => applyDroppedFiles('fill'));
-    $('swDaNewRowsBtn')?.addEventListener('click', () => applyDroppedFiles('new'));
-    $('swDaMergePoolBtn')?.addEventListener('click', () => applyDroppedFiles('merge_pool'));
-
-    if (viewStudioEl) {
-      viewStudioEl.addEventListener('dragover', (e) => {
-        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
-        e.preventDefault();
-        viewStudioEl.style.outline = '2px dashed rgba(56,189,248,0.65)';
-        viewStudioEl.style.outlineOffset = '-4px';
-      });
-      viewStudioEl.addEventListener('dragleave', (e) => {
-        if (!viewStudioEl.contains(e.relatedTarget)) {
-          viewStudioEl.style.outline = '';
-        }
-      });
-      viewStudioEl.addEventListener('drop', (e) => {
-        if (!e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
-        e.preventDefault();
-        viewStudioEl.style.outline = '';
-        const sortByNameNatural = (arr) => [...arr].sort((a, b) => shortBase(a).localeCompare(shortBase(b), undefined, { numeric: true, sensitivity: 'base' }));
-        const paths = Array.from(e.dataTransfer.files).map((f) => getDroppedFilePath(f)).filter(Boolean);
-        const mediaPaths = sortByNameNatural(paths.filter((fp) => /\.(mp4|mov|mkv|m4v|webm|avi|jpg|jpeg|png|webp|bmp)$/i.test(fp)));
-        const audioPaths = sortByNameNatural(paths.filter((fp) => /\.(mp3|wav|m4a|aac|flac|ogg|opus)$/i.test(fp)));
-        if (mediaPaths.length === 0 && audioPaths.length === 0) return;
-        openDropActionModal(mediaPaths, audioPaths);
-      });
-    }
-
-    // 🎞️ 多段背景素材轮播弹窗 (#swClipPoolModal) 交互绑定
-    const closeCpModal = () => {
-      clipPoolModalRow = null;
-      $('swClipPoolModal')?.classList.add('hidden');
-    };
-    $('swCpCloseBtn')?.addEventListener('click', closeCpModal);
-    $('swCpCancelBtn')?.addEventListener('click', closeCpModal);
-    $('swCpClearAllBtn')?.addEventListener('click', () => {
-      clipPoolDraft = [];
-      renderClipPoolDraftList();
-    });
-    $('swCpUseFullAllBtn')?.addEventListener('click', () => {
-      clipPoolDraft.forEach((c) => { if (!/\.(jpg|jpeg|png|webp|bmp)$/i.test(c.path || '')) c.useFullDuration = true; });
-      renderClipPoolDraftList();
-      toast('⏱ 已为全部视频素材开启「使用全部时长」');
-    });
-    $('swCpApplySecAllBtn')?.addEventListener('click', () => {
-      const sec = Math.max(1, Math.min(300, parseFloat($('swCpDefaultSecInput')?.value || '10') || 10));
-      clipPoolDraft.forEach((c) => { c.durationSec = sec; });
-      renderClipPoolDraftList();
-      toast(`已将全部 ${clipPoolDraft.length} 个素材时长统一设为 ${sec} 秒`);
-    });
-    $('swCpAddFilesBtn')?.addEventListener('click', async () => {
-      const r = await window.deskAPI?.cloudPickMultipleFiles?.({ kind: 'video', title: '按住 Command/Ctrl 多选背景视频或图片加入轮播' });
-      if (r && r.ok && Array.isArray(r.filePaths) && r.filePaths.length > 0) {
-        const defSec = Math.max(1, Math.min(300, parseFloat($('swCpDefaultSecInput')?.value || '10') || 10));
-        const sortedPaths = [...r.filePaths].sort((a, b) => shortBase(a).localeCompare(shortBase(b), undefined, { numeric: true, sensitivity: 'base' }));
-        sortedPaths.forEach((fp) => clipPoolDraft.push({ path: fp, durationSec: defSec }));
-        renderClipPoolDraftList();
-      }
-    });
-    const cpModalBody = document.querySelector('#swClipPoolModal .modal-body');
-    if (cpModalBody) {
-      bindDropZone(cpModalBody, (files) => {
-        const mediaPaths = files
-          .map((f) => getDroppedFilePath(f))
-          .filter((fp) => fp && /\.(mp4|mov|mkv|m4v|webm|avi|jpg|jpeg|png|webp|bmp)$/i.test(fp))
-          .sort((a, b) => shortBase(a).localeCompare(shortBase(b), undefined, { numeric: true, sensitivity: 'base' }));
-        if (mediaPaths.length === 0) return toast('⚠️ 请拖入有效的视频或图片素材');
-        const defSec = Math.max(1, Math.min(300, parseFloat($('swCpDefaultSecInput')?.value || '10') || 10));
-        mediaPaths.forEach((fp) => clipPoolDraft.push({ path: fp, durationSec: defSec }));
-        renderClipPoolDraftList();
-        toast(`🎞️ 已按文件名顺序拖入 ${mediaPaths.length} 个素材到轮播池`);
-      });
-    }
-    $('swCpSaveBtn')?.addEventListener('click', () => {
-      if (!clipPoolModalRow) return;
-      const defSec = Math.max(1, Math.min(300, parseFloat($('swCpDefaultSecInput')?.value || '10') || 10));
-      clipPoolModalRow.clipPoolOrder = $('swCpOrderSelect')?.value || 'random';
-      clipPoolModalRow.clipDefaultSec = defSec;
-      clipPoolModalRow.clipTransition = $('swCpTransitionSelect')?.value || 'fade';
-      if (clipPoolDraft.length === 0) {
-        clipPoolModalRow.bgClipPool = [];
-        clipPoolModalRow.videoPath = '';
-        clipPoolModalRow.bgPath = '';
-      } else if (clipPoolDraft.length === 1) {
-        const fp = clipPoolDraft[0].path;
-        clipPoolModalRow.bgClipPool = [];
-        clipPoolModalRow.bgPath = /\.(jpg|jpeg|png|webp|bmp)(?:[?#]|$)/i.test(fp) ? fp : '';
-        clipPoolModalRow.videoPath = clipPoolModalRow.bgPath ? '' : fp;
-      } else {
-        clipPoolModalRow.bgClipPool = clipPoolDraft.map((c) => ({ path: c.path, durationSec: Math.max(1, Math.min(300, Number(c.durationSec) || defSec)) }));
-        clipPoolModalRow.videoPath = '';
-        clipPoolModalRow.bgPath = clipPoolModalRow.bgClipPool[0].path;
-      }
-      clipPoolModalRow.preflightIssues = [];
-      saveState();
-      renderTable();
-      closeCpModal();
-      toast(`🎞️ 已保存多段轮播配置（${clipPoolDraft.length} 个素材）`);
-    });
-
-    // ⚙ 样式与特效微调弹窗 (#swSlotTuneModal) 交互绑定
-    const closeStModal = () => {
-      tuningSlotCtx = null;
-      $('swSlotTuneModal')?.classList.add('hidden');
-    };
-    $('swStCloseBtn')?.addEventListener('click', closeStModal);
-    $('swStScaleRange')?.addEventListener('input', (e) => { if ($('swStScaleVal')) $('swStScaleVal').textContent = `${e.target.value}%`; });
-    $('swStDxRange')?.addEventListener('input', (e) => { if ($('swStDxVal')) $('swStDxVal').textContent = `${e.target.value} px`; });
-    $('swStDyRange')?.addEventListener('input', (e) => { if ($('swStDyVal')) $('swStDyVal').textContent = `${e.target.value} px`; });
-    $('swStOpacityRange')?.addEventListener('input', (e) => { if ($('swStOpacityVal')) $('swStOpacityVal').textContent = `${e.target.value}%`; });
-    $('swStResetBtn')?.addEventListener('click', () => {
-      if ($('swStScaleRange')) $('swStScaleRange').value = '100';
-      if ($('swStScaleVal')) $('swStScaleVal').textContent = '100%';
-      if ($('swStDxRange')) $('swStDxRange').value = '0';
-      if ($('swStDxVal')) $('swStDxVal').textContent = '0 px';
-      if ($('swStDyRange')) $('swStDyRange').value = '0';
-      if ($('swStDyVal')) $('swStDyVal').textContent = '0 px';
-      if ($('swStOpacityRange')) $('swStOpacityRange').value = '100';
-      if ($('swStOpacityVal')) $('swStOpacityVal').textContent = '100%';
-      if ($('swStBlendSelect')) $('swStBlendSelect').value = 'source-over';
-    });
-    $('swStSaveBtn')?.addEventListener('click', () => {
-      if (!tuningSlotCtx) return;
-      const { row, prefix } = tuningSlotCtx;
-      row[`${prefix}Adj`] = readSlotTuneModalValues();
-      saveState();
-      renderTable();
-      closeStModal();
-      toast('✅ 已保存样式位置/大小/透明度微调');
-    });
-    $('swStSyncCheckedBtn')?.addEventListener('click', () => {
-      if (!tuningSlotCtx) return;
-      const { row, prefix } = tuningSlotCtx;
-      const val = readSlotTuneModalValues();
-      row[`${prefix}Adj`] = val ? { ...val } : null;
-      let cnt = 0;
-      tableState.rows.forEach((r) => {
-        if (r.checked) {
-          r[`${prefix}Adj`] = val ? { ...val } : null;
-          cnt++;
-        }
-      });
-      saveState();
-      renderTable();
-      closeStModal();
-      toast(`✨ 已将该槽位微调参数同步到 ${cnt} 个勾选行`);
-    });
-    $('swStPreviewBtn')?.addEventListener('click', () => {
-      if (!tuningSlotCtx) return;
-      const { row, prefix } = tuningSlotCtx;
-      row[`${prefix}Adj`] = readSlotTuneModalValues();
-      saveState();
-      renderTable();
-      const idx = tableState.rows.findIndex((x) => x.id === row.id);
-      openSingleFramePreviewForRow(row, Math.max(0, idx));
-    });
-
-    const closeFbModal = () => {
-      pendingFolderBatch = null;
-      $('swFolderBatchModal')?.classList.add('hidden');
-    };
-    $('swFbCloseBtn')?.addEventListener('click', closeFbModal);
-    $('swFbCancelBtn')?.addEventListener('click', closeFbModal);
-    $('swFbConfirmBtn')?.addEventListener('click', applyPendingFolderBatch);
-    $('swFbRowCountInput')?.addEventListener('focus', () => {
-      if ($('swFbScopeExpandRadio')) $('swFbScopeExpandRadio').checked = true;
-    });
-
-    // 收藏预设快捷下拉 + 独立管理弹窗 + 保存弹窗
-    $('swFavQuickSelect')?.addEventListener('change', (e) => {
-      const id = e.target.value;
-      if (!id) return;
-      const fav = (tableState.favorites || []).find((x) => x.id === id);
-      if (fav) applyFavoriteToTargets(fav);
-      e.target.value = '';
-    });
-    $('swOpenPresetMgrBtn')?.addEventListener('click', () => {
-      renderPresetManagerModal();
-      $('swPresetManagerModal')?.classList.remove('hidden');
-      setTimeout(() => $('swPmSearchInput')?.focus(), 40);
-    });
-    $('swPmCloseBtn')?.addEventListener('click', () => $('swPresetManagerModal')?.classList.add('hidden'));
-    $('swPmSearchInput')?.addEventListener('input', renderPresetManagerModal);
-
-    const closeSfModal = () => $('swSaveFavModal')?.classList.add('hidden');
-    $('swSfCloseBtn')?.addEventListener('click', closeSfModal);
-    $('swSfCancelBtn')?.addEventListener('click', closeSfModal);
-    $('swSfConfirmBtn')?.addEventListener('click', () => {
-      const name = ($('swSfNameInput')?.value || '').trim();
-      const group = ($('swSfGroupInput')?.value || '').trim();
-      const pinned = Boolean($('swSfPinChk')?.checked);
-      if (!name) return toast('⚠️ 请输入预设名称');
-
-      if (!Array.isArray(tableState.favorites)) tableState.favorites = [];
-      const wantFull = Boolean($('swSfSaveFullRecipeChk')?.checked);
-      const buildFullRecipeObj = (srcRow) => wantFull ? {
-        watermarkLang: srcRow?.watermarkLang || 'auto',
-        defaultDurationSec: Number($('swDefaultDurationInput')?.value || tableState.defaultDurationSec) || 8,
-        subtitleFontOverride: $('swSubtitleFontSelect')?.value || tableState.subtitleFontOverride || 'auto',
-        defaultNameMode: $('swDefaultNameModeSelect')?.value || tableState.defaultNameMode || 'script20',
-        aspectRatio: $('swAspectRatioSelect')?.value || '9:16',
-        quality: $('swQualitySelect')?.value || 'medium',
-        motion: $('swImageMotionSelect')?.value || 'none',
-        autoCropFill: $('swAutoCropFillChk') ? Boolean($('swAutoCropFillChk').checked) : true,
-        bgmDucking: $('swBgmDuckingChk') ? Boolean($('swBgmDuckingChk').checked) : true,
-        bgmFade: $('swBgmFadeChk') ? Boolean($('swBgmFadeChk').checked) : true,
-        antiDup: {
-          mirror: Boolean($('swAntiDupMirrorChk')?.checked),
-          speed: Boolean($('swAntiDupSpeedChk')?.checked),
-          color: Boolean($('swAntiDupColorChk')?.checked)
-        },
-        bgmMode: srcRow?.bgmMode || 'auto',
-        bgVolume: $('swMixBgVolRange') ? (Number($('swMixBgVolRange').value) / 100) : 0.3,
-        voiceVolume: $('swMixVoiceVolRange') ? (Number($('swMixVoiceVolRange').value) / 100) : 1.0,
-        bgmVolume: $('swMixBgmVolRange') ? (Number($('swMixBgmVolRange').value) / 100) : 0.2,
-        bgmDir: ($('studioBgmDirInput')?.value || '').trim()
-      } : null;
-
-      if (editingFavId) {
-        const target = tableState.favorites.find((x) => x.id === editingFavId);
-        if (target) {
-          target.name = name;
-          target.group = group;
-          target.pinned = pinned;
-          if (!wantFull) delete target.fullRecipe;
-          else if (!target.fullRecipe) target.fullRecipe = buildFullRecipeObj(null);
-        }
-      } else if (savingSourceRow) {
-        tableState.favorites.unshift({
-          id: `fav_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          name,
-          group,
-          pinned,
-          ...(wantFull ? { fullRecipe: buildFullRecipeObj(savingSourceRow) } : {}),
-          subtitleCode: savingSourceRow.subtitleCode || '', subtitleUrl: savingSourceRow.subtitleUrl || '', subtitleTag: savingSourceRow.subtitleTag || '', subtitleAdj: savingSourceRow.subtitleAdj ? { ...savingSourceRow.subtitleAdj } : null,
-          particleCode: savingSourceRow.particleCode || '', particleUrl: savingSourceRow.particleUrl || '', particleTag: savingSourceRow.particleTag || '', particleAdj: savingSourceRow.particleAdj ? { ...savingSourceRow.particleAdj } : null,
-          borderCode: savingSourceRow.borderCode || '', borderUrl: savingSourceRow.borderUrl || '', borderTag: savingSourceRow.borderTag || '', borderAdj: savingSourceRow.borderAdj ? { ...savingSourceRow.borderAdj } : null,
-          elementCode: savingSourceRow.elementCode || '', elementUrl: savingSourceRow.elementUrl || '', elementTag: savingSourceRow.elementTag || '', elementAdj: savingSourceRow.elementAdj ? { ...savingSourceRow.elementAdj } : null,
-          createdAt: new Date().toISOString()
-        });
-      }
-      saveState();
-      renderFavoritesQuickControls();
-      if (!$('swPresetManagerModal')?.classList.contains('hidden')) renderPresetManagerModal();
-      closeSfModal();
-      toast(`⭐ 已保存预设「${name}」`);
-    });
-
-    // 📊 压制表格导入 / 一键建模板弹窗
-    const tiModal = $('swTableImportModal');
-    const applyTiMode = (m) => {
-      tableState.importMode = m;
-      const isExcel = m === 'excel';
-      if ($('swTiModeExcelBtn')) $('swTiModeExcelBtn').className = m === 'excel' ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
-      if ($('swTiModeSaBtn')) $('swTiModeSaBtn').className = m === 'gsheet_sa' ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
-      if ($('swTiModeCsvBtn')) $('swTiModeCsvBtn').className = m === 'csv' ? 'btn-primary xs-btn' : 'btn-ghost xs-btn';
-      if ($('swTiPaneExcel')) {
-        $('swTiPaneExcel').classList.toggle('hidden', !isExcel);
-        $('swTiPaneExcel').style.display = isExcel ? 'flex' : 'none';
-      }
-      if ($('swTiPaneSheet')) {
-        $('swTiPaneSheet').classList.toggle('hidden', isExcel);
-        $('swTiPaneSheet').style.display = isExcel ? 'none' : 'flex';
-      }
-    };
-    $('swOpenTableImportBtn')?.addEventListener('click', () => {
-      applyTiMode(tableState.importMode || 'excel');
-      tiModal?.classList.remove('hidden');
-    });
-    const closeTi = () => tiModal?.classList.add('hidden');
-    $('swTiCloseBtn')?.addEventListener('click', closeTi);
-    $('swTiCancelBtn')?.addEventListener('click', closeTi);
-    $('swTiModeExcelBtn')?.addEventListener('click', () => applyTiMode('excel'));
-    $('swTiModeSaBtn')?.addEventListener('click', () => applyTiMode('gsheet_sa'));
-    $('swTiModeCsvBtn')?.addEventListener('click', () => applyTiMode('csv'));
-
-    $('swTiPickExcelBtn')?.addEventListener('click', async () => {
-      const r = await window.deskAPI?.batchPickExcelFile?.();
-      if (r && r.ok && r.filePath) {
-        if ($('swTiExcelPathInput')) $('swTiExcelPathInput').value = r.filePath;
-        tableState.importExcelPath = r.filePath;
-        saveState();
-      }
-    });
-
-    $('swTiCreateTplBtn')?.addEventListener('click', async () => {
-      const r = await window.deskAPI?.cloudCreatePressTemplate?.();
-      if (r && r.ok && r.filePath) {
-        if ($('swTiExcelPathInput')) $('swTiExcelPathInput').value = r.filePath;
-        tableState.importExcelPath = r.filePath;
-        saveState();
-        window.deskAPI?.updaterRevealFile?.(r.filePath);
-        toast('📄 已生成压制工作台标准 Excel 模板并自动绑定', 4000);
-      } else if (r && !r.canceled) {
-        toast(`❌ ${r.error || '生成失败'}`);
-      }
-    });
-
-        function buildImportedRowWithPreset(it, curSite, curTag) {
-      let matchedFav = null;
-      const pName = String(it.presetName || '').trim();
-      if (pName && Array.isArray(tableState.favorites)) {
-        const low = pName.toLowerCase();
-        matchedFav = tableState.favorites.find((f) => String(f.name || '').trim().toLowerCase() === low)
-          || tableState.favorites.find((f) => String(f.name || '').trim().toLowerCase().includes(low));
-      }
-      const fr = matchedFav?.fullRecipe || null;
-      return createEmptyRow({
-        videoPath: it.videoPath || '',
-        bgPath: it.bgPath || '',
-        bgClipPool: Array.isArray(it.bgClipPool) ? it.bgClipPool : [],
-        clipPoolOrder: it.clipPoolOrder || 'random',
-        clipDefaultSec: Number(it.clipDefaultSec) || 10,
-        clipTransition: it.clipTransition || 'fade',
-        audioPath: it.audioPath || '',
-        zhScriptText: it.zhScriptText || '',
-        srtPath: it.srtPath || '',
-        scriptText: it.scriptText || '',
-        subtitleCode: it.subtitleCode || matchedFav?.subtitleCode || '',
-        subtitleUrl: it.subtitleCode ? curSite : (matchedFav?.subtitleUrl || ''),
-        subtitleTag: it.subtitleCode ? curTag : (matchedFav?.subtitleTag || ''),
-        subtitleAdj: matchedFav?.subtitleAdj ? { ...matchedFav.subtitleAdj } : null,
-        particleCode: it.particleCode || matchedFav?.particleCode || '',
-        particleUrl: it.particleCode ? curSite : (matchedFav?.particleUrl || ''),
-        particleTag: it.particleCode ? curTag : (matchedFav?.particleTag || ''),
-        particleAdj: matchedFav?.particleAdj ? { ...matchedFav.particleAdj } : null,
-        borderCode: it.borderCode || matchedFav?.borderCode || '',
-        borderUrl: it.borderCode ? curSite : (matchedFav?.borderUrl || ''),
-        borderTag: it.borderCode ? curTag : (matchedFav?.borderTag || ''),
-        borderAdj: matchedFav?.borderAdj ? { ...matchedFav.borderAdj } : null,
-        elementCode: it.elementCode || matchedFav?.elementCode || '',
-        elementUrl: it.elementCode ? curSite : (matchedFav?.elementUrl || ''),
-        elementTag: it.elementCode ? curTag : (matchedFav?.elementTag || ''),
-        elementAdj: matchedFav?.elementAdj ? { ...matchedFav.elementAdj } : null,
-        bgmMode: it.bgmMode || fr?.bgmMode || 'auto',
-        bgmPath: it.bgmPath || '',
-        watermarkLang: (it.watermarkLang && it.watermarkLang !== 'auto') ? it.watermarkLang : (fr?.watermarkLang || 'auto'),
-        durationSec: it.durationSec || '',
-        nameMode: it.nameMode || fr?.defaultNameMode || tableState.defaultNameMode || 'zh30',
-        outputName: it.outputName || '',
-        pressTableMeta: it.pressTableMeta || null
-      });
-    }
-
-    const autoWatchedPressKeys = new Set();
-    let pressAutoWatchTimer = null;
-    let pressAutoWatchBusy = false;
-
-    async function runPressTableScan({ autoPress = false, silent = false } = {}) {
-      if (pressAutoWatchBusy) return 0;
-      tableState.importExcelPath = ($('swTiExcelPathInput')?.value || tableState.importExcelPath || '').trim();
-      tableState.importSheetUrl = ($('swTiSheetUrlInput')?.value || tableState.importSheetUrl || '').trim();
-      tableState.importTabName = ($('swTiTabNameInput')?.value || tableState.importTabName || '').trim();
-      tableState.importTargetDriveUrl = ($('swTiTargetDriveInput')?.value || tableState.importTargetDriveUrl || '').trim();
-      const mode = tableState.importMode || 'excel';
-      if (mode === 'excel' && !tableState.importExcelPath) {
-        if (!silent && $('swTiStatusMsg')) $('swTiStatusMsg').textContent = '⚠️ 请先选择 Excel 任务表';
-        return 0;
-      }
-      if (mode !== 'excel' && !tableState.importSheetUrl) {
-        if (!silent && $('swTiStatusMsg')) $('swTiStatusMsg').textContent = '⚠️ 请先填写 Google 表格链接';
-        return 0;
-      }
-      pressAutoWatchBusy = true;
-      try {
-        if (!silent && $('swTiStatusMsg')) $('swTiStatusMsg').textContent = '⏳ 正在解析表格...';
-        const onlyPending = autoPress ? true : Boolean($('swTiOnlyPendingChk')?.checked);
-        const res = await window.deskAPI?.cloudImportPressTable?.({
-          sourceMode: mode,
-          excelFilePath: tableState.importExcelPath,
-          cloudSheetUrl: tableState.importSheetUrl,
-          sheetTabName: tableState.importTabName,
-          targetFolderUrl: tableState.importTargetDriveUrl,
-          onlyPending
-        });
-        if (!res || !res.ok) {
-          if (!silent && $('swTiStatusMsg')) $('swTiStatusMsg').innerHTML = `<span style="color:#fca5a5;">❌ ${escapeHtml(res?.error || '导入失败')}</span>`;
-          return 0;
-        }
-        const list = Array.isArray(res.tasks) ? res.tasks : [];
-        if (list.length === 0) {
-          if (!silent && $('swTiStatusMsg')) $('swTiStatusMsg').textContent = '⚠️ 表格中没有符合「待制作/待压制」条件的任务行';
-          return 0;
-        }
-        const curSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
-        const curTag = inferHostTag(curSite);
-
-        if (!autoPress) {
-          const imported = list.map((it) => buildImportedRowWithPreset(it, curSite, curTag));
-          const allBlank = tableState.rows.every((r) => !r.videoPath && !r.bgPath && (!Array.isArray(r.bgClipPool) || r.bgClipPool.length === 0) && !r.scriptText && !r.audioPath);
-          tableState.rows = allBlank ? imported : [...tableState.rows, ...imported];
-          tableState.activeRowId = tableState.rows[0]?.id || '';
-          saveState();
-          renderTable();
-          closeTi();
-          toast(`📊 已从表格导入 ${imported.length} 条压制任务（已自动匹配软件内收藏预设）`, 4200);
-          return imported.length;
-        }
-
-        let dispatched = 0;
-        for (const it of list) {
-          const hasMedia = Boolean(it.videoPath || it.bgPath || (Array.isArray(it.bgClipPool) && it.bgClipPool.length > 0));
-          if (!hasMedia) continue;
-          const rowNum = it.pressTableMeta?.rowNumber || 0;
-          const dedupeKey = `${mode}|${tableState.importExcelPath || tableState.importSheetUrl}|${rowNum}|${it.videoPath || it.bgPath}|${it.scriptText || ''}`;
-          if (autoWatchedPressKeys.has(dedupeKey)) continue;
-          autoWatchedPressKeys.add(dedupeKey);
-
-          const newRow = buildImportedRowWithPreset(it, curSite, curTag);
-          const allBlank = tableState.rows.every((r) => !r.videoPath && !r.bgPath && (!Array.isArray(r.bgClipPool) || r.bgClipPool.length === 0) && !r.scriptText && !r.audioPath);
-          tableState.rows = allBlank ? [newRow] : [...tableState.rows, newRow];
-          const idx = tableState.rows.length - 1;
-          saveState();
-          renderTable();
-          const ok = await enqueueSingleRow(newRow, idx);
-          if (ok) dispatched++;
-        }
-        if (dispatched > 0) {
-          toast(`🤖 表格自动监工已抓取并自动入队压制 ${dispatched} 条待制作任务`, 4500);
-        } else if (!silent) {
-          toast('🤖 扫描完成：暂无新的待制作压制任务');
-        }
-        return dispatched;
-      } finally {
-        pressAutoWatchBusy = false;
-      }
-    }
-
-    function syncPressAutoWatchTimer() {
-      if (pressAutoWatchTimer) { clearInterval(pressAutoWatchTimer); pressAutoWatchTimer = null; }
-      const on = Boolean($('swTiAutoWatchChk')?.checked);
-      const sec = Math.max(15, Number($('swTiAutoWatchSecSel')?.value) || 60);
-      $('swAutoWatchBadge')?.classList.toggle('hidden', !on);
-      if (on) {
-        if ($('swAutoWatchBadge')) $('swAutoWatchBadge').textContent = `🤖 表格自动监工 (${sec}s)`;
-        pressAutoWatchTimer = setInterval(() => {
-          runPressTableScan({ autoPress: true, silent: true }).catch(() => {});
-        }, sec * 1000);
-      }
-    }
-
-    if ($('swTiAutoWatchChk')) $('swTiAutoWatchChk').checked = Boolean(tableState.autoWatchTable);
-    if ($('swTiAutoWatchSecSel') && tableState.autoWatchSec) $('swTiAutoWatchSecSel').value = String(tableState.autoWatchSec);
-    syncPressAutoWatchTimer();
-
-    $('swTiAutoWatchChk')?.addEventListener('change', () => {
-      saveState();
-      syncPressAutoWatchTimer();
-      if ($('swTiAutoWatchChk')?.checked) {
-        toast('🤖 已开启表格自动监工：检测到「待制作/待压制」行将自动抓取并压制', 4200);
-        runPressTableScan({ autoPress: true, silent: false });
-      } else {
-        toast('已关闭表格自动监工');
-      }
-    });
-    $('swTiAutoWatchSecSel')?.addEventListener('change', () => { saveState(); syncPressAutoWatchTimer(); });
-    $('swTiConfirmBtn')?.addEventListener('click', () => runPressTableScan({ autoPress: false, silent: false }));
-    $('swTiScanAndPressNowBtn')?.addEventListener('click', async () => {
-      closeTi();
-      await runPressTableScan({ autoPress: true, silent: false });
-    });
-
-    // 基础行工具栏事件
-    $('swAddRowBtn')?.addEventListener('click', () => {
-      const r = createEmptyRow();
-      tableState.rows.push(r);
-      tableState.activeRowId = r.id;
-      saveState();
-      renderTable();
-    });
-
-    $('swCheckAllRows')?.addEventListener('change', (e) => {
-      const v = e.target.checked;
-      tableState.rows.forEach((r) => { r.checked = v; });
-      saveState();
-      renderTable();
-    });
-
-    $('swDefaultNameModeSelect')?.addEventListener('change', (e) => {
-      const mode = e.target.value || 'script20';
-      tableState.defaultNameMode = mode;
-      tableState.rows.forEach((r) => {
-        if (r.checked || r.nameMode !== 'custom') r.nameMode = mode;
-      });
-      saveState();
-      renderTable();
-      const labels = { zh30: '中文前30字', script30: '外语前30字', media: '背景素材名称', audio: '人声配音名称', custom: '自己输入' };
-      toast(`📝 已切换默认输出名规则为「${labels[mode] || mode}」`);
-    });
-
-    $('swApplyRowToCheckedBtn')?.addEventListener('click', () => {
-      const src = tableState.rows.find((r) => r.id === tableState.activeRowId);
-      if (!src) return toast('⚠️ 请先点击选中一行作为模板行');
-      let count = 0;
-      tableState.rows.forEach((r) => {
-        if (!r.checked || r.id === src.id) return;
-        ['subtitle', 'particle', 'border', 'element'].forEach((p) => {
-          r[`${p}Code`] = src[`${p}Code`];
-          r[`${p}Url`] = src[`${p}Url`];
-          r[`${p}Tag`] = src[`${p}Tag`];
-          r[`${p}Adj`] = src[`${p}Adj`] ? { ...src[`${p}Adj`] } : null;
-        });
-        count++;
-      });
-      saveState();
-      renderTable();
-      toast(`✨ 已将当前行云端样式批量应用到 ${count} 个勾选行`);
-    });
-
-    $('swClearTableBtn')?.addEventListener('click', () => {
-      tableState.rows = [createEmptyRow()];
-      tableState.activeRowId = tableState.rows[0].id;
-      saveState();
-      renderTable();
-    });
-
-    $('swImportDateFolderBtn')?.addEventListener('click', async () => {
-      let rootDir = ($('studioAssetRootInput')?.value || '').trim();
-      if (!rootDir) {
-        const picked = await window.deskAPI?.selectFolder?.();
-        if (picked && picked.ok && picked.folderPath) {
-          rootDir = picked.folderPath;
-          if ($('studioAssetRootInput')) $('studioAssetRootInput').value = rootDir;
-        }
-      }
-      if (!rootDir) return;
-      const scan = await window.deskAPI?.cloudScanDateFolders?.({ rootDir });
-      if (!scan || !scan.ok || !scan.folders?.length) return toast('⚠️ 未在所选目录中扫描到视频/图片素材');
-      const targetFolder = scan.folders[0];
-      const imported = (targetFolder.items || []).map((it) => createEmptyRow({
-        videoPath: it.videoPath || '',
-        bgPath: it.bgPath || '',
-        audioPath: it.audioPath || '',
-        srtPath: it.srtPath || '',
-        scriptText: it.scriptText || '',
-        nameMode: tableState.defaultNameMode || 'script20'
-      }));
-      if (!imported.length) return toast(`⚠️ 最新目录「${targetFolder.name}」内没有素材`);
-      const hasContent = tableState.rows.some((r) => r.videoPath || r.bgPath || r.scriptText);
-      tableState.rows = hasContent ? [...tableState.rows, ...imported] : imported;
-      tableState.activeRowId = tableState.rows[0].id;
-      saveState();
-      renderTable();
-      toast(`📁 已从「${targetFolder.name}」自动导入 ${imported.length} 条任务行`);
-    });
-
-    function parseSpreadsheetPaste(rawStr) {
-      const text = String(rawStr || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-      if (!text.trim()) return [];
-      const rows = [];
-      let curRow = [];
-      let curCell = '';
-      let inQuotes = false;
-      for (let i = 0; i < text.length; i += 1) {
-        const ch = text[i];
-        const next = text[i + 1];
-        if (inQuotes) {
-          if (ch === '"' && next === '"') {
-            curCell += '"';
-            i += 1;
-          } else if (ch === '"') {
-            inQuotes = false;
-          } else {
-            curCell += ch;
-          }
-        } else {
-          if (ch === '"' && curCell === '') {
-            inQuotes = true;
-          } else if (ch === '\t') {
-            curRow.push(curCell.trim());
-            curCell = '';
-          } else if (ch === '\n') {
-            curRow.push(curCell.trim());
-            if (curRow.some((c) => c !== '')) rows.push(curRow);
-            curRow = [];
-            curCell = '';
-          } else {
-            curCell += ch;
-          }
-        }
-      }
-      if (curCell !== '' || curRow.length > 0) {
-        curRow.push(curCell.trim());
-        if (curRow.some((c) => c !== '')) rows.push(curRow);
-      }
-      return rows;
-    }
-
-    function extractBulkScriptRows(rawZh, rawFr) {
-      const zhParsed = parseSpreadsheetPaste(rawZh);
-      const frParsed = parseSpreadsheetPaste(rawFr);
-      if (zhParsed.length > 0 && frParsed.length === 0 && zhParsed.some((r) => r.length >= 2)) {
-        return {
-          zhList: zhParsed.map((r) => r[0] || ''),
-          frList: zhParsed.map((r) => r[1] || '')
-        };
-      }
-      if (frParsed.length > 0 && zhParsed.length === 0 && frParsed.some((r) => r.length >= 2)) {
-        return {
-          zhList: frParsed.map((r) => r[0] || ''),
-          frList: frParsed.map((r) => r[1] || '')
-        };
-      }
-      return {
-        zhList: zhParsed.map((r) => r.join(' ').trim()),
-        frList: frParsed.map((r) => r.join(' ').trim())
-      };
-    }
-
-    const bulkModal = $('swBulkScriptModal');
-    const bulkZhTa = $('swBulkZhTextarea');
-    const bulkTa = $('swBulkScriptTextarea');
-    const updateBulkCountBadges = () => {
-      const { zhList, frList } = extractBulkScriptRows(bulkZhTa?.value || '', bulkTa?.value || '');
-      if ($('swBulkZhCountBadge')) $('swBulkZhCountBadge').textContent = `已识别 ${zhList.filter(Boolean).length} 行`;
-      if ($('swBulkFrCountBadge')) $('swBulkFrCountBadge').textContent = `已识别 ${frList.filter(Boolean).length} 行`;
-    };
-    bulkZhTa?.addEventListener('input', updateBulkCountBadges);
-    bulkTa?.addEventListener('input', updateBulkCountBadges);
-
-    const closeBulkModal = () => bulkModal?.classList.add('hidden');
-    $('swBulkScriptModalBtn')?.addEventListener('click', () => {
-      if (bulkZhTa) bulkZhTa.value = '';
-      if (bulkTa) bulkTa.value = '';
-      updateBulkCountBadges();
-      bulkModal?.classList.remove('hidden');
-      setTimeout(() => (bulkZhTa || bulkTa)?.focus(), 40);
-    });
-    $('swBulkScriptCloseBtn')?.addEventListener('click', closeBulkModal);
-    $('swBulkScriptCancelBtn')?.addEventListener('click', closeBulkModal);
-    $('swBulkScriptConfirmBtn')?.addEventListener('click', () => {
-      const { zhList, frList } = extractBulkScriptRows(bulkZhTa?.value || '', bulkTa?.value || '');
-      const total = Math.max(zhList.length, frList.length);
-      if (!total) return toast('⚠️ 请至少粘贴一段中文或外语文案');
-
-      const fillExisting = Boolean($('swBulkFillExistingChk')?.checked);
-      const tpl = tableState.rows.find((r) => r.checked) || tableState.rows[0] || {};
-      let targets = fillExisting ? tableState.rows.filter((r) => !r.scriptText && !r.zhScriptText) : [];
-      if (fillExisting && targets.length === 0) targets = tableState.rows.filter((r) => r.checked);
-
-      for (let i = 0; i < total; i++) {
-        const zh = zhList[i] || '';
-        const fr = frList[i] || '';
-        if (fillExisting && i < targets.length) {
-          if (zh) targets[i].zhScriptText = zh;
-          if (fr) targets[i].scriptText = fr;
-        } else {
-          tableState.rows.push(createEmptyRow({
-            zhScriptText: zh,
-            scriptText: fr,
-            nameMode: tableState.defaultNameMode || 'zh30',
-            subtitleCode: tpl.subtitleCode || '', subtitleUrl: tpl.subtitleUrl || '', subtitleTag: tpl.subtitleTag || '', subtitleAdj: tpl.subtitleAdj ? { ...tpl.subtitleAdj } : null,
-            particleCode: tpl.particleCode || '', particleUrl: tpl.particleUrl || '', particleTag: tpl.particleTag || '', particleAdj: tpl.particleAdj ? { ...tpl.particleAdj } : null,
-            borderCode: tpl.borderCode || '', borderUrl: tpl.borderUrl || '', borderTag: tpl.borderTag || '', borderAdj: tpl.borderAdj ? { ...tpl.borderAdj } : null,
-            elementCode: tpl.elementCode || '', elementUrl: tpl.elementUrl || '', elementTag: tpl.elementTag || '', elementAdj: tpl.elementAdj ? { ...tpl.elementAdj } : null,
-            watermarkLang: tpl.watermarkLang || 'auto'
-          }));
-        }
-      }
-      tableState.activeRowId = tableState.rows[0]?.id || '';
-      closeBulkModal();
-      saveState();
-      renderTable();
-      toast(`➕ 已按谷歌表格行严格导入 ${total} 条文案（中文 ${zhList.filter(Boolean).length} 行，外语 ${frList.filter(Boolean).length} 行）`);
-    });
-
-    $('swBatchRenderCheckedBtn')?.addEventListener('click', async () => {
-      const checked = tableState.rows.filter((r) => r.checked);
-      if (!checked.length) return toast('⚠️ 请先勾选要压制的任务行');
-
-      // 预检（Pre-flight Check）：检查缺素材、路径失效或非法时长，标红异常行并支持一键跳过继续压制
-      tableState.rows.forEach((r) => { r.preflightIssues = []; });
-      if (window.deskAPI?.cloudPreflightCheckRows) {
-        const pfRes = await window.deskAPI.cloudPreflightCheckRows({
-          rows: checked.map((r, i) => ({
-            id: r.id,
-            title: computeRowOutputName(r, tableState.rows.indexOf(r)),
-            videoPath: r.videoPath,
-            bgPath: r.bgPath,
-            bgClipPool: r.bgClipPool,
-            audioPath: r.audioPath,
-            srtPath: r.srtPath,
-            bgmMode: r.bgmMode,
-            bgmPath: r.bgmPath,
-            durationSec: r.durationSec
-          }))
-        });
-        if (pfRes && pfRes.ok && pfRes.invalidCount > 0) {
-          const byId = new Map((pfRes.results || []).map((x) => [x.rowId, x]));
-          const badItems = [];
-          const validRows = [];
-          checked.forEach((r) => {
-            const chk = byId.get(r.id);
-            if (chk && !chk.ok) {
-              r.preflightIssues = chk.issues || ['素材配置异常'];
-              badItems.push({ rowIndex: tableState.rows.indexOf(r) + 1, title: chk.title, issues: r.preflightIssues });
-            } else {
-              validRows.push(r);
-            }
-          });
-          renderTable();
-          pendingPreflightValidRows = validRows;
-          if ($('swPfSummary')) {
-            $('swPfSummary').innerHTML = `预检共发现 <b style="color:#f87171;">${badItems.length}</b> 行异常（已在表格中标红），另有 <b style="color:#4ade80;">${validRows.length}</b> 行正常可立即压制。`;
-          }
-          if ($('swPfIssuesList')) {
-            $('swPfIssuesList').innerHTML = badItems.map((it) => `
-              <div style="padding:7px 9px;border-radius:7px;background:rgba(239,68,68,0.1);border:1px solid rgba(248,113,113,0.3);">
-                <strong>第 ${it.rowIndex} 行 · ${escapeHtml(it.title)}</strong>
-                <div style="color:#fca5a5;margin-top:2px;">⚠️ ${escapeHtml(it.issues.join('；'))}</div>
-              </div>
-            `).join('');
-          }
-          if ($('swPfSkipAndRunBtn')) {
-            $('swPfSkipAndRunBtn').disabled = validRows.length === 0;
-            $('swPfSkipAndRunBtn').textContent = validRows.length > 0
-              ? `⏭ 跳过异常行，继续压制其余 ${validRows.length} 行`
-              : '没有可压制的正常行';
-          }
-          $('swPreflightModal')?.classList.remove('hidden');
-          return;
-        }
-      }
-
-      let okCnt = 0;
-      for (const r of checked) {
-        const idx = tableState.rows.findIndex((x) => x.id === r.id);
-        if (await enqueueSingleRow(r, idx)) okCnt++;
-      }
-      if (okCnt > 0) toast(`🚀 已将 ${okCnt} 行任务加入后台压制队列`);
-    });
-
-    $('swPickWmImgBtn')?.addEventListener('click', async () => {
-      const res = await window.deskAPI?.cloudPickWatermarkImage?.();
-      if (res && res.ok && res.filePath) {
-        if ($('swWmImgPathInput')) $('swWmImgPathInput').value = res.filePath;
-        if ($('swWmImgEnableChk')) $('swWmImgEnableChk').checked = true;
-        saveState();
-      }
-    });
-
-    $('swDefaultDurationInput')?.addEventListener('change', () => {
-      const n = parseFloat($('swDefaultDurationInput')?.value || '8');
-      tableState.defaultDurationSec = (Number.isFinite(n) && n >= 1 && n <= 600) ? n : 8;
-      if ($('swDefaultDurationInput')) $('swDefaultDurationInput').value = String(tableState.defaultDurationSec);
-      saveState();
-      renderTable();
-      toast(`⏱ 无人声默认导出时长已设为 ${tableState.defaultDurationSec} 秒`);
-    });
-
-    ['swCloudSiteSelect', 'swSubtitleFontSelect', 'swWmCustomTr', 'swWmCustomBl', 'swWmImgEnableChk', 'swWmImgPathInput', 'swWmImgPosSelect', 'swBgVolInput', 'swBgmVolInput'].forEach((id) => {
-      $(id)?.addEventListener('change', saveState);
-    });
-
-    // 🎙️ 加载并绑定人声精准对齐设置（Whisper / 离线 DP）
-    const alignModeLabels = {
-      multi_api: '多API池轮询',
-      offline: '离线停顿吸附',
-      local_whisper: '本机 Whisper',
-      groq: 'Groq 云端',
-      openai: 'OpenAI 云端',
-      custom: '自定义 API'
-    };
-    const updateWhisperFieldsVis = (mode) => {
-      const needKey = mode === 'groq' || mode === 'openai' || mode === 'custom';
-      const needUrl = mode === 'custom';
-      if ($('swWhisperApiKeyInput')) $('swWhisperApiKeyInput').style.display = needKey ? '' : 'none';
-      if ($('swWhisperBaseUrlInput')) $('swWhisperBaseUrlInput').style.display = needUrl ? '' : 'none';
-      if ($('swAlignModeBadge')) $('swAlignModeBadge').textContent = alignModeLabels[mode] || alignModeLabels.offline;
-    };
-    try {
-      const stRes = await window.deskAPI?.studioGetSettings?.();
-      const st = stRes?.settings || {};
-      if ($('studioConcurrencySelect') && st.maxConcurrency) {
-        $('studioConcurrencySelect').value = String(st.maxConcurrency);
-      }
-      const wa = st.whisperAlign || { mode: 'offline', apiKey: '', baseUrl: '' };
-      if ($('swWhisperModeSelect')) $('swWhisperModeSelect').value = wa.mode || 'offline';
-      if ($('swWhisperApiKeyInput')) $('swWhisperApiKeyInput').value = wa.apiKey || '';
-      if ($('swWhisperBaseUrlInput')) $('swWhisperBaseUrlInput').value = wa.baseUrl || '';
-      updateWhisperFieldsVis(wa.mode || 'offline');
-    } catch (_) {}
-
-    $('swWhisperModeSelect')?.addEventListener('change', (e) => {
-      updateWhisperFieldsVis(e.target.value || 'offline');
-    });
-    // 加载 BGM 自动随机设置 & 绑定「一键为勾选行随机分配不同 BGM」
-    if ($('swBgmAutoRandomChk')) $('swBgmAutoRandomChk').checked = tableState.bgmAutoRandom !== false;
-    if ($('swTiTargetDriveInput') && tableState.importTargetDriveUrl) $('swTiTargetDriveInput').value = tableState.importTargetDriveUrl;
-    $('swBgmAutoRandomChk')?.addEventListener('change', () => {
-      saveState();
-      toast($('swBgmAutoRandomChk')?.checked ? '🎲 已开启：压制时自动随机使用不同背景音乐（防重）' : '已关闭自动随机抽曲（仅使用手动指定的 BGM）');
-    });
-    $('swBgmRandomAssignNowBtn')?.addEventListener('click', async () => {
-      const dir = (tableState.bgmDir || $('studioBgmDirInput')?.value || '').trim();
-      if (!dir || lockedBgmFiles.length === 0) {
-        await lockAndLoadBgmFolder(dir, true);
-        return;
-      }
-      let targets = tableState.rows.filter((r) => r.checked);
-      if (!targets.length) targets = tableState.rows;
-      targets.forEach((r) => {
-        const song = pickNextUniqueLockedBgm();
-        if (song) { r.bgmMode = 'custom'; r.bgmPath = song; }
-      });
-      saveState();
-      renderTable();
-      toast(`🎲 已从已固定音乐库「${shortBase(dir)}」随机为 ${targets.length} 个任务行分配不同背景音乐`);
-    });
-
-    // ⚙️ 顶部 4 个可折叠参数抽屉互斥开关（画幅/混音、水印方案、人声对齐/多API、目录/BGM/投递箱）
-    const topDrawerDefs = [
-      { btnId: 'swToggleGlobalParamsBtn', panelId: 'swGlobalParamsPanel', label: '⚙️ 画幅/混音' },
-      { btnId: 'swToggleWatermarkBtn', panelId: 'swWatermarkPanel', label: '💧 水印方案' },
-      { btnId: 'swToggleCustomElemBtn', panelId: 'swCustomElemPanel', label: '🧩 自定义元素' },
-      { btnId: 'swToggleWhisperBtn', panelId: 'swWhisperPanel', label: '🎙️ 人声对齐/多API' },
-      { btnId: 'swToggleDirsBtn', panelId: 'swDirsPanel', label: '📂 目录/BGM/投递箱' }
-    ];
-    const toggleTopDrawer = (targetPanelId) => {
-      for (const d of topDrawerDefs) {
-        const panel = $(d.panelId);
-        const btn = $(d.btnId);
-        if (!panel || !btn) continue;
-        const willOpen = d.panelId === targetPanelId ? panel.classList.contains('hidden') : false;
-        panel.classList.toggle('hidden', !willOpen);
-        panel.style.display = willOpen ? 'flex' : 'none';
-        btn.textContent = `${d.label} ${willOpen ? '▴' : '▾'}`;
-        btn.style.background = willOpen ? 'rgba(56,189,248,0.22)' : '';
-      }
-    };
-    topDrawerDefs.forEach((d) => $(d.btnId)?.addEventListener('click', () => toggleTopDrawer(d.panelId)));
-
-    // 📐 工作区（任务表）与后台压制队列：双向自由折叠 / 放大 / 恢复分屏
-    let swLayoutMode = 'split'; // 'split' | 'work_max' | 'queue_max' | 'work_collapsed' | 'queue_collapsed'
-    const applyStudioSplitLayout = (mode) => {
-      swLayoutMode = mode;
-      const wSec = $('swTableSection');
-      const wWrap = $('swTableWrap');
-      const qSec = $('swQueueSection');
-      const qList = $('studioQueueList');
-      if (!wSec || !qSec) return;
-      const setBtns = (wt, wm, qt, qm) => {
-        if ($('swToggleWorkAreaBtn')) $('swToggleWorkAreaBtn').textContent = wt;
-        if ($('swMaxWorkAreaBtn')) $('swMaxWorkAreaBtn').textContent = wm;
-        if ($('swToggleQueueAreaBtn')) $('swToggleQueueAreaBtn').textContent = qt;
-        if ($('swMaxQueueAreaBtn')) $('swMaxQueueAreaBtn').textContent = qm;
-      };
-      if (mode === 'work_max') {
-        wSec.style.flex = '1 1 auto'; wSec.style.minHeight = '200px';
-        if (wWrap) wWrap.style.display = '';
-        qSec.style.flex = '0 0 38px';
-        if (qList) qList.style.display = 'none';
-        setBtns('➖ 折叠工作区', '◫ 恢复分屏', '➕ 展开队列', '⤢ 放大队列');
-      } else if (mode === 'queue_max') {
-        wSec.style.flex = '0 0 34px'; wSec.style.minHeight = '34px';
-        if (wWrap) wWrap.style.display = 'none';
-        qSec.style.flex = '1 1 auto';
-        if (qList) qList.style.display = '';
-        setBtns('➕ 展开工作区', '⤢ 放大工作区', '➖ 折叠队列', '◫ 恢复分屏');
-      } else if (mode === 'work_collapsed') {
-        wSec.style.flex = '0 0 34px'; wSec.style.minHeight = '34px';
-        if (wWrap) wWrap.style.display = 'none';
-        qSec.style.flex = '1 1 auto';
-        if (qList) qList.style.display = '';
-        setBtns('➕ 展开工作区', '⤢ 放大工作区', '➖ 折叠队列', '◫ 恢复分屏');
-      } else if (mode === 'queue_collapsed') {
-        wSec.style.flex = '1 1 auto'; wSec.style.minHeight = '200px';
-        if (wWrap) wWrap.style.display = '';
-        qSec.style.flex = '0 0 38px';
-        if (qList) qList.style.display = 'none';
-        setBtns('➖ 折叠工作区', '⤢ 放大工作区', '➕ 展开队列', '⤢ 放大队列');
-      } else {
-        wSec.style.flex = '1 1 auto'; wSec.style.minHeight = '180px';
-        if (wWrap) wWrap.style.display = '';
-        qSec.style.flex = '0 0 235px';
-        if (qList) qList.style.display = '';
-        setBtns('➖ 折叠工作区', '⤢ 放大工作区', '➖ 折叠队列', '⤢ 放大队列');
-      }
-    };
-    $('swToggleWorkAreaBtn')?.addEventListener('click', () => {
-      applyStudioSplitLayout((swLayoutMode === 'work_collapsed' || swLayoutMode === 'queue_max') ? 'split' : 'work_collapsed');
-    });
-    $('swMaxWorkAreaBtn')?.addEventListener('click', () => {
-      applyStudioSplitLayout(swLayoutMode === 'work_max' ? 'split' : 'work_max');
-    });
-    $('swToggleQueueAreaBtn')?.addEventListener('click', () => {
-      applyStudioSplitLayout((swLayoutMode === 'queue_collapsed' || swLayoutMode === 'work_max') ? 'split' : 'queue_collapsed');
-    });
-    $('swMaxQueueAreaBtn')?.addEventListener('click', () => {
-      applyStudioSplitLayout(swLayoutMode === 'queue_max' ? 'split' : 'queue_max');
-    });
-
-    // 🔑 Whisper 多 API 轮询池管理 + 🎯 音频文案预先对齐与跨行纠偏
-    let swWhisperApiPool = [];
-    const renderWhisperApiPool = () => {
-      const box = $('swWhisperApiPoolList');
-      const badge = $('swWhisperPoolCountBadge');
-      const enabledCnt = swWhisperApiPool.filter((x) => x.enabled !== false && x.apiKey).length;
-      if (badge) badge.textContent = `${enabledCnt} 个已启用`;
-      if (!box) return;
-      if (swWhisperApiPool.length === 0) {
-        box.innerHTML = '<div class="muted" style="font-size:11px;padding:4px 2px;">暂无多 API 条目，可在上方添加多个 Groq / OpenAI / 中转 Key，系统自动轮询且限流秒切换。</div>';
-        return;
-      }
-      box.innerHTML = swWhisperApiPool.map((it, idx) => {
-        const masked = it.apiKey ? `${it.apiKey.slice(0, 6)}...${it.apiKey.slice(-4)}` : '空';
-        return `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 7px;border-radius:6px;background:rgba(15,23,42,0.7);border:1px solid rgba(148,163,184,0.18);font-size:11px;">
-          <label style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;cursor:pointer;">
-            <input type="checkbox" data-wh-toggle="${idx}" ${it.enabled !== false ? 'checked' : ''} />
-            <span class="badge" style="font-size:9.5px;color:#7dd3fc;">${escapeHtml((it.provider || 'groq').toUpperCase())}</span>
-            <b>${escapeHtml(it.name || `API #${idx + 1}`)}</b>
-            <code style="opacity:0.75;">${escapeHtml(masked)}</code>
-            ${it.baseUrl ? `<span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.baseUrl)}</span>` : ''}
-          </label>
-          <button type="button" class="btn-ghost xs-btn" style="color:#fca5a5;" data-wh-del="${idx}">删</button>
-        </div>`;
-      }).join('');
-      box.querySelectorAll('[data-wh-toggle]').forEach((chk) => {
-        chk.addEventListener('change', async () => {
-          const i = Number(chk.getAttribute('data-wh-toggle'));
-          if (swWhisperApiPool[i]) swWhisperApiPool[i].enabled = chk.checked;
-          renderWhisperApiPool();
-          await saveWhisperSettingsFull(true);
-        });
-      });
-      box.querySelectorAll('[data-wh-del]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          swWhisperApiPool.splice(Number(btn.getAttribute('data-wh-del')), 1);
-          renderWhisperApiPool();
-          await saveWhisperSettingsFull(true);
-        });
-      });
-    };
-
-    const saveWhisperSettingsFull = async (silent = false) => {
-      const mode = $('swWhisperModeSelect')?.value || 'offline';
-      const apiKey = ($('swWhisperApiKeyInput')?.value || '').trim();
-      const baseUrl = ($('swWhisperBaseUrlInput')?.value || '').trim();
-      const res = await window.deskAPI?.studioSaveSettings?.({
-        whisperAlign: { mode, apiKey, baseUrl, apiPool: swWhisperApiPool }
-      });
-      if (res && res.ok) {
-        updateWhisperFieldsVis(mode);
-        if (!silent) toast(`✅ 已保存人声对齐配置（${alignModeLabels[mode] || mode} · 池内 ${swWhisperApiPool.filter((x) => x.enabled !== false).length} 个 API）`);
-      }
-    };
-
-    window.deskAPI?.studioGetSettings?.().then((stRes) => {
-      const wa = stRes?.settings?.whisperAlign || {};
-      swWhisperApiPool = Array.isArray(wa.apiPool) ? wa.apiPool : [];
-      renderWhisperApiPool();
-    }).catch(() => {});
-
-    $('swAddApiToPoolBtn')?.addEventListener('click', async () => {
-      const provider = $('swAddApiProviderSel')?.value || 'groq';
-      const apiKey = ($('swAddApiKeyInput')?.value || '').trim();
-      if (!apiKey) return toast('⚠️ 请粘贴要添加的 API Key');
-      const name = ($('swAddApiNameInput')?.value || '').trim() || `${provider.toUpperCase()}-${swWhisperApiPool.length + 1}`;
-      const baseUrl = ($('swAddApiUrlInput')?.value || '').trim();
-      const model = ($('swAddApiModelInput')?.value || '').trim();
-      swWhisperApiPool.push({ id: `wapi_${Date.now()}`, name, provider, apiKey, baseUrl, model, enabled: true });
-      if ($('swAddApiNameInput')) $('swAddApiNameInput').value = '';
-      if ($('swAddApiKeyInput')) $('swAddApiKeyInput').value = '';
-      if ($('swAddApiUrlInput')) $('swAddApiUrlInput').value = '';
-      if ($('swAddApiModelInput')) $('swAddApiModelInput').value = '';
-      if ($('swWhisperModeSelect') && ($('swWhisperModeSelect').value === 'offline' || $('swWhisperModeSelect').value === 'local_whisper')) {
-        $('swWhisperModeSelect').value = 'multi_api';
-      }
-      renderWhisperApiPool();
-      await saveWhisperSettingsFull(false);
-    });
-
-    // 🎯 音频与文案预先对齐 + 跨行自动搜索防贴错强制配对
-    let swPreAlignBusy = false;
-    $('swPreAlignMatchBtn')?.addEventListener('click', async () => {
-      if (swPreAlignBusy) return toast('⏳ 正在执行音频文案预对齐，请稍候...');
-      const allRows = tableState.rows;
-      if (allRows.length === 0) return toast('⚠️ 当前工作区没有任务行');
-      const hasAnyAudio = allRows.some((r) => r.audioPath || r.videoPath || (Array.isArray(r.bgClipPool) && r.bgClipPool.length > 0));
-      if (!hasAnyAudio) return toast('⚠️ 请确保至少有 1 行包含人声配音或含音轨的视频素材后再对齐', 4500);
-
-      swPreAlignBusy = true;
-      const btn = $('swPreAlignMatchBtn');
-      const badge = $('swPreAlignStatusBadge');
-      if (btn) { btn.disabled = true; btn.textContent = '对齐中…'; }
-      if (badge) { badge.classList.remove('hidden'); badge.textContent = `⏳ 正在全局识别并跨 ${allRows.length} 行交叉匹配人声与文案...`; }
-
-      try {
-        const payloadRows = allRows.map((r, idx) => ({
-          id: r.id,
-          displayIndex: idx + 1,
-          audioPath: r.audioPath || '',
-          videoPath: r.videoPath || '',
-          bgClipPool: Array.isArray(r.bgClipPool) ? r.bgClipPool : [],
-          scriptText: r.scriptText || '',
-          zhScriptText: r.zhScriptText || '',
-          srtPath: r.srtPath || ''
-        }));
-
-        const res = await window.deskAPI?.cloudPreAlignAndCrossMatchRows?.({ rows: payloadRows, allowCrossMatch: true });
-        if (!res || !res.ok) {
-          toast(`❌ 预对齐失败：${res?.error || '未知错误'}`, 5000);
-          if (badge) badge.classList.add('hidden');
-          return;
-        }
-
-        const resMap = new Map((res.results || []).map((x) => [x.rowId, x]));
-        for (const row of allRows) {
-          const hit = resMap.get(row.id);
-          if (!hit) continue;
-          row.scriptText = hit.scriptText || '';
-          row.zhScriptText = hit.zhScriptText || '';
-          row.srtPath = hit.srtPath || '';
-          if (Array.isArray(hit.segments) && hit.segments.length > 0) row.customSegments = hit.segments;
-          row.alignBadge = hit.alignMethod || '';
-        }
-        saveState();
-        renderTable();
-
-        const swapCount = Array.isArray(res.swaps) ? res.swaps.length : 0;
-        const trCount = Number(res.transcribedCount || 0);
-        const parts = [];
-        if (swapCount > 0) parts.push(`🔀 跨行纠偏 ${swapCount} 行（${res.swaps.map((s) => `第${s.fromRow}→第${s.toRow}行`).join('、')}）`);
-        if (trCount > 0) parts.push(`📝 自动转录纠错 ${trCount} 行`);
-        if (parts.length === 0) parts.push(res.usedWhisper ? '✅ 全部人声与文案逐字匹配一致' : '⚠️ 未启用 Whisper 语音识别（已走离线停顿对齐，请检查多API池或本机Whisper）');
-        const warnPart = res.warning ? ` · ⚠️ ${res.warning}` : '';
-        if (badge) {
-          badge.classList.remove('hidden');
-          badge.textContent = `🎯 已对齐 ${res.alignedCount || 0} 行${swapCount ? ` · 纠偏${swapCount}行` : ''}${trCount ? ` · 自动转录${trCount}行` : ''}`;
-        }
-        toast(`🎯 对齐完成（${res.alignedCount || 0}/${allRows.length} 行）！${parts.join('；')}${warnPart}`, 6500);
-      } finally {
-        swPreAlignBusy = false;
-        if (btn) { btn.disabled = false; btn.textContent = '对齐'; }
-      }
-    });
-
-    const renderCustomLangWatermarks = () => {
-      const map = (tableState.customLangWatermarks && typeof tableState.customLangWatermarks === 'object') ? tableState.customLangWatermarks : {};
-      const entries = Object.entries(map);
-      if ($('swCustomLangWmCount')) $('swCustomLangWmCount').textContent = `${entries.length} 种自定义语言`;
-      const box = $('swCustomLangWmList');
-      if (!box) return;
-      if (entries.length === 0) {
-        box.innerHTML = '<div class="muted" style="font-size:11px;">暂未添加其他语种水印（默认已内置乌克兰语、俄语）</div>';
-        return;
-      }
-      box.innerHTML = entries.map(([code, obj]) => `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 7px;border-radius:6px;background:rgba(15,23,42,0.72);border:1px solid rgba(148,163,184,0.18);font-size:11px;">
-          <div style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-            <span class="badge" style="font-size:10px;color:#7dd3fc;">${escapeHtml(obj?.label || code)}</span>
-            <span style="margin-left:5px;">右上: <b>${escapeHtml(obj?.tr || '(空)')}</b></span>
-            <span style="margin-left:8px;opacity:0.85;">左下: ${escapeHtml(obj?.bl || '(空)')}</span>
-          </div>
-          <button type="button" class="btn-ghost xs-btn" style="color:#fca5a5;" data-clwm-del="${escapeHtml(code)}">删</button>
-        </div>`).join('');
-      box.querySelectorAll('[data-clwm-del]').forEach((b) => {
-        b.addEventListener('click', () => {
-          const c = b.getAttribute('data-clwm-del');
-          if (tableState.customLangWatermarks && c) delete tableState.customLangWatermarks[c];
-          saveState();
-          renderCustomLangWatermarks();
-          renderTable();
-        });
-      });
-    };
-    $('swAddWmLangBtn')?.addEventListener('click', () => {
-      const sel = $('swAddWmLangSel');
-      const code = sel?.value || 'en';
-      const label = sel?.options?.[sel.selectedIndex]?.textContent || code.toUpperCase();
-      const tr = ($('swAddWmTrInput')?.value || '').trim();
-      const bl = ($('swAddWmBlInput')?.value || '').trim();
-      if (!tr && !bl) return toast('⚠️ 请至少填写右上角或左下角水印文案');
-      if (!tableState.customLangWatermarks || typeof tableState.customLangWatermarks !== 'object') tableState.customLangWatermarks = {};
-      tableState.customLangWatermarks[code] = { label, tr, bl };
-      if ($('swAddWmTrInput')) $('swAddWmTrInput').value = '';
-      if ($('swAddWmBlInput')) $('swAddWmBlInput').value = '';
-      saveState();
-      renderCustomLangWatermarks();
-      renderTable();
-      toast(`💧 已保存「${label}」水印，自动识别该语种文案时将自动套用！`);
-    });
-    renderCustomLangWatermarks();
-
-    if (!Array.isArray(tableState.customElementsLib)) tableState.customElementsLib = [];
-    const renderCustomElementsLib = () => {
-      const lib = tableState.customElementsLib || [];
-      if ($('swCustomElemCountBadge')) $('swCustomElemCountBadge').textContent = `${lib.length} 个元素（已勾 ${lib.filter((x) => x.checked).length} 个）`;
-      const box = $('swCustomElemList');
-      if (!box) return;
-      if (lib.length === 0) {
-        box.innerHTML = '<div class="muted" style="font-size:11px;padding:8px;text-align:center;">暂无自定义上传元素，点上方「＋ 上传元素文件」可上传任意 PNG / JPG / WebP / GIF / MP4 / MOV / WebM</div>';
-        return;
-      }
-      box.innerHTML = lib.map((el, idx) => {
-        const isImg = /\.(png|jpg|jpeg|webp|gif)$/i.test(el.path || '');
-        const fSrc = 'file://' + encodeURI(String(el.path || '').replace(/\\/g, '/').replace(/^([a-zA-Z]:)/, '/$1'));
-        const thumb = isImg
-          ? `<img src="${fSrc}" style="width:30px;height:30px;object-fit:cover;border-radius:4px;background:#000;flex-shrink:0;" />`
-          : `<video src="${fSrc}#t=0.1" muted style="width:30px;height:30px;object-fit:cover;border-radius:4px;background:#000;flex-shrink:0;"></video>`;
-        return `
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 8px;border-radius:7px;background:rgba(30,41,59,0.62);border:1px solid ${el.checked ? 'rgba(244,114,182,0.55)' : 'rgba(148,163,184,0.18)'};font-size:11px;">
-          <input type="checkbox" data-ce-chk="${idx}" ${el.checked ? 'checked' : ''} />
-          ${thumb}
-          <span style="min-width:90px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;" title="${escapeHtml(el.path)}">${escapeHtml(el.name || shortBase(el.path))}</span>
-          <select data-ce-pos="${idx}" style="font-size:10.5px;padding:2px 4px;" title="快速定位">
-            <option value="">快捷位置…</option>
-            <option value="tl">左上</option><option value="tc">正上</option><option value="tr">右上</option>
-            <option value="cc">正中</option><option value="bl">左下</option><option value="bc">正下</option><option value="br">右下</option>
-          </select>
-          <label style="display:inline-flex;align-items:center;gap:2px;">X<input type="number" data-ce-x="${idx}" value="${Number(el.x) || 0}" style="width:52px;font-size:10.5px;padding:2px 4px;" /></label>
-          <label style="display:inline-flex;align-items:center;gap:2px;">Y<input type="number" data-ce-y="${idx}" value="${Number(el.y) || 0}" style="width:52px;font-size:10.5px;padding:2px 4px;" /></label>
-          <label style="display:inline-flex;align-items:center;gap:2px;">宽<input type="number" data-ce-w="${idx}" value="${Number(el.w) || 420}" min="40" max="1920" style="width:52px;font-size:10.5px;padding:2px 4px;" /></label>
-          <label style="display:inline-flex;align-items:center;gap:2px;">缩放<input type="number" data-ce-sc="${idx}" value="${Math.round((Number(el.scale) || 1) * 100)}" min="10" max="300" style="width:48px;font-size:10.5px;padding:2px 4px;" />%</label>
-          <label style="display:inline-flex;align-items:center;gap:2px;">透明<input type="number" data-ce-op="${idx}" value="${el.opacity !== undefined ? Number(el.opacity) : 100}" min="10" max="100" style="width:46px;font-size:10.5px;padding:2px 4px;" />%</label>
-          <label class="switch-label" style="font-size:10.5px;color:#fde68a;"><input type="checkbox" data-ce-blk="${idx}" ${el.removeBlack ? 'checked' : ''} /> <span>去黑底</span></label>
-          <button type="button" class="btn-ghost xs-btn" style="color:#fca5a5;margin-left:auto;" data-ce-del="${idx}">删</button>
-        </div>`;
-      }).join('');
-
-      box.querySelectorAll('[data-ce-chk]').forEach((c) => c.addEventListener('change', () => { lib[Number(c.getAttribute('data-ce-chk'))].checked = c.checked; saveState(); renderCustomElementsLib(); }));
-      box.querySelectorAll('[data-ce-x]').forEach((inp) => inp.addEventListener('change', () => { lib[Number(inp.getAttribute('data-ce-x'))].x = Number(inp.value) || 0; saveState(); }));
-      box.querySelectorAll('[data-ce-y]').forEach((inp) => inp.addEventListener('change', () => { lib[Number(inp.getAttribute('data-ce-y'))].y = Number(inp.value) || 0; saveState(); }));
-      box.querySelectorAll('[data-ce-w]').forEach((inp) => inp.addEventListener('change', () => { const it = lib[Number(inp.getAttribute('data-ce-w'))]; it.w = Math.max(40, Number(inp.value) || 420); it.h = it.w; saveState(); }));
-      box.querySelectorAll('[data-ce-sc]').forEach((inp) => inp.addEventListener('change', () => { lib[Number(inp.getAttribute('data-ce-sc'))].scale = Math.max(0.1, (Number(inp.value) || 100) / 100); saveState(); }));
-      box.querySelectorAll('[data-ce-op]').forEach((inp) => inp.addEventListener('change', () => { lib[Number(inp.getAttribute('data-ce-op'))].opacity = Math.max(10, Math.min(100, Number(inp.value) || 100)); saveState(); }));
-      box.querySelectorAll('[data-ce-blk]').forEach((c) => c.addEventListener('change', () => { lib[Number(c.getAttribute('data-ce-blk'))].removeBlack = c.checked; saveState(); }));
-      box.querySelectorAll('[data-ce-pos]').forEach((sel) => sel.addEventListener('change', () => {
-        const it = lib[Number(sel.getAttribute('data-ce-pos'))];
-        const w = Number(it.w) || 420;
-        const posMap = { tl: [40, 60], tc: [Math.round((1080 - w) / 2), 60], tr: [1080 - w - 40, 60], cc: [Math.round((1080 - w) / 2), Math.round((1920 - w) / 2)], bl: [40, 1920 - w - 120], bc: [Math.round((1080 - w) / 2), 1920 - w - 120], br: [1080 - w - 40, 1920 - w - 120] };
-        const p = posMap[sel.value];
-        if (p) { it.x = p[0]; it.y = p[1]; saveState(); renderCustomElementsLib(); }
-      }));
-      box.querySelectorAll('[data-ce-del]').forEach((b) => b.addEventListener('click', () => { lib.splice(Number(b.getAttribute('data-ce-del')), 1); saveState(); renderCustomElementsLib(); }));
-    };
-
-    $('swUploadCustomElemBtn')?.addEventListener('click', async () => {
-      const r = await window.deskAPI?.studioPickCustomElements?.();
-      if (!r || !r.ok || !Array.isArray(r.filePaths)) return;
-      for (const fp of r.filePaths) {
-        const isBlackLikely = /\.(mp4|mov|webm|mkv)$/i.test(fp);
-        tableState.customElementsLib.push({
-          id: `ce_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-          name: shortBase(fp), path: fp, x: 330, y: 240, w: 420, h: 420, scale: 1, opacity: 100,
-          removeBlack: isBlackLikely, checked: true
-        });
-      }
-      saveState();
-      renderCustomElementsLib();
-      toast(`🧩 已上传 ${r.filePaths.length} 个自定义元素，调好位置后点「✨ 覆盖应用到打勾行」即可生效`);
-    });
-
-    const applyCustomElementsToCheckedRows = (appendMode = false) => {
-      const chosen = (tableState.customElementsLib || []).filter((x) => x.checked).map((x) => ({
-        id: x.id, name: x.name, path: x.path, x: Number(x.x) || 0, y: Number(x.y) || 0,
-        w: Number(x.w) || 420, h: Number(x.h) || 420, scale: Number(x.scale) || 1,
-        opacity: x.opacity !== undefined ? Number(x.opacity) : 100, removeBlack: Boolean(x.removeBlack)
-      }));
-      if (chosen.length === 0) return toast('⚠️ 请先勾选要叠加的自定义元素');
-      const rows = getSyncTargetRows();
-      if (rows.length === 0) return toast('⚠️ 请先勾选目标任务行');
-      rows.forEach((r) => {
-        if (appendMode && Array.isArray(r.customOverlays)) r.customOverlays = [...r.customOverlays, ...chosen];
-        else r.customOverlays = chosen.map((x) => ({ ...x }));
-      });
-      saveState();
-      renderTable();
-      toast(`🧩 已将 ${chosen.length} 个自定义元素${appendMode ? '追加叠加' : '覆盖应用'}到 ${rows.length} 条打勾任务行`);
-    };
-    $('swApplyCustomElemOverwriteBtn')?.addEventListener('click', () => applyCustomElementsToCheckedRows(false));
-    $('swApplyCustomElemAppendBtn')?.addEventListener('click', () => applyCustomElementsToCheckedRows(true));
-    $('swClearCustomElemOnRowsBtn')?.addEventListener('click', () => {
-      const rows = getSyncTargetRows();
-      rows.forEach((r) => { r.customOverlays = []; });
-      saveState();
-      renderTable();
-      toast(`🧹 已清空 ${rows.length} 条打勾行的自定义上传元素`);
-    });
-    renderCustomElementsLib();
-    const bindVolSlider = (rangeId, valId, legacyId = '') => {
-      $(rangeId)?.addEventListener('input', (e) => {
-        const pct = Number(e.target.value) || 0;
-        if ($(valId)) $(valId).textContent = `${pct}%`;
-        if (legacyId && $(legacyId)) $(legacyId).value = (pct / 100).toFixed(2);
-        updateQuickParamsBadge();
-      });
-      $(rangeId)?.addEventListener('change', saveState);
-    };
-    bindVolSlider('swMixBgVolRange', 'swMixBgVolVal', 'swBgVolInput');
-    bindVolSlider('swMixVoiceVolRange', 'swMixVoiceVolVal');
-    bindVolSlider('swMixBgmVolRange', 'swMixBgmVolVal', 'swBgmVolInput');
-    ['swAspectRatioSelect', 'swQualitySelect', 'swImageMotionSelect', 'swAutoCropFillChk', 'swBgmDuckingChk', 'swBgmFadeChk', 'swAntiDupMirrorChk', 'swAntiDupSpeedChk', 'swAntiDupColorChk'].forEach((id) => {
-      $(id)?.addEventListener('change', () => { saveState(); updateQuickParamsBadge(); });
-    });
-
-    // 👁 实时预览 & 可视化拖拽定位弹窗事件
-    const closeFp = () => $('swFramePreviewModal')?.classList.add('hidden');
-    $('swFpCloseBtn')?.addEventListener('click', closeFp);
-    $('swFpCancelBtn')?.addEventListener('click', closeFp);
-    $('swFpRenderNowBtn')?.addEventListener('click', () => {
-      closeFp();
-      if (previewTargetRow) enqueueSingleRow(previewTargetRow, previewTargetIdx);
-    });
-    $('swFpRefreshBtn')?.addEventListener('click', renderTrueSingleFrameInModal);
-    document.querySelectorAll('#swFpLayerTabs [data-fp-layer]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        previewActiveLayer = btn.getAttribute('data-fp-layer') || 'subtitle';
-        updatePreviewLayerControlsAndBox();
-      });
-    });
-    ['swFpScaleRange', 'swFpDxRange', 'swFpDyRange', 'swFpOpacityRange'].forEach((id) => {
-      $(id)?.addEventListener('input', writePreviewAdjFromSliders);
-      $(id)?.addEventListener('change', () => scheduleAutoPreviewRefresh(180));
-    });
-    $('swFpBlendSelect')?.addEventListener('change', () => {
-      writePreviewAdjFromSliders();
-      scheduleAutoPreviewRefresh(120);
-    });
-    $('swFxUploadCustomBtn')?.addEventListener('click', async () => {
-      const r = await window.deskAPI?.studioPickCustomElements?.();
-      if (!r || !r.ok || !Array.isArray(r.filePaths)) return;
-      if (!Array.isArray(tableState.customElementsLib)) tableState.customElementsLib = [];
-      for (const fp of r.filePaths) {
-        const isBlackLikely = /\.(mp4|mov|webm|mkv)$/i.test(fp);
-        const item = {
-          id: `ce_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-          name: shortBase(fp), path: fp, x: 330, y: 240, w: 420, h: 420, scale: 1, opacity: 100,
-          removeBlack: isBlackLikely, checked: true
-        };
-        tableState.customElementsLib.push(item);
-        if (fxDrawerRow) {
-          if (!Array.isArray(fxDrawerRow.customOverlays)) fxDrawerRow.customOverlays = [];
-          fxDrawerRow.customOverlays.push({ ...item });
-        }
-      }
-      saveState();
-      renderTable();
-      renderFxDrawerCustomChips();
-      if (typeof renderCustomElementsLib === 'function') renderCustomElementsLib();
-      toast(`🧩 已上传并叠加 ${r.filePaths.length} 个自定义元素，点「👁 画面拖拽调整」即可所见即所得定位`);
-    });
-    $('swFxOpenCustomVisualBtn')?.addEventListener('click', () => {
-      if (!fxDrawerRow) return;
-      const r = fxDrawerRow;
-      $('swEffectsDrawerModal')?.classList.add('hidden');
-      openSingleFramePreviewForRow(r, tableState.rows.indexOf(r), 'custom', 0);
-    });
-    $('swFpCustomIdxSelect')?.addEventListener('change', (e) => {
-      previewCustomIdx = Math.max(0, Number(e.target.value) || 0);
-      updatePreviewLayerControlsAndBox();
-    });
-    $('swFpCustomRemoveBlackChk')?.addEventListener('change', () => {
-      writePreviewAdjFromSliders();
-      scheduleAutoPreviewRefresh(120);
-    });
-    $('swFpCustomSyncLibBtn')?.addEventListener('click', () => {
-      if (!previewTargetRow || !Array.isArray(previewTargetRow.customOverlays)) return;
-      const co = previewTargetRow.customOverlays[previewCustomIdx];
-      if (!co) return toast('⚠️ 本行暂无自定义元素');
-      const libHit = (tableState.customElementsLib || []).find((x) => x.path === co.path);
-      if (libHit) {
-        libHit.x = co.x; libHit.y = co.y; libHit.w = co.w; libHit.h = co.h;
-        libHit.scale = co.scale; libHit.opacity = co.opacity; libHit.removeBlack = co.removeBlack;
-      }
-      const rows = getSyncTargetRows();
-      rows.forEach((r) => {
-        if (!Array.isArray(r.customOverlays)) r.customOverlays = [];
-        const hit = r.customOverlays.find((x) => x.path === co.path);
-        if (hit) Object.assign(hit, { x: co.x, y: co.y, w: co.w, h: co.h, scale: co.scale, opacity: co.opacity, removeBlack: co.removeBlack });
-        else r.customOverlays.push({ ...co });
-      });
-      saveState();
-      renderTable();
-      if (typeof renderCustomElementsLib === 'function') renderCustomElementsLib();
-      toast(`💾 已把「${co.name || shortBase(co.path)}」的位置与参数同步保存到元素库并应用到 ${rows.length} 条打勾行`);
-    });
-    $('swFpResetLayerBtn')?.addEventListener('click', () => {
-      if (!previewTargetRow) return;
-      if (previewActiveLayer === 'custom') {
-        const co = (previewTargetRow.customOverlays || [])[previewCustomIdx];
-        if (co) {
-          const ow = Number(co.w) || 420;
-          const oh = Number(co.h) || ow;
-          co.x = Math.round(((previewCanvasDim.w || 1080) - ow) / 2);
-          co.y = Math.round(((previewCanvasDim.h || 1920) - oh) / 2);
-          co.scale = 1;
-          co.opacity = 100;
-        }
-      } else {
-        previewTargetRow[`${previewActiveLayer}Adj`] = null;
-      }
-      updatePreviewLayerControlsAndBox();
-      saveState();
-      renderTable();
-      scheduleAutoPreviewRefresh(120);
-    });
-    $('swFpSavePresetBtn')?.addEventListener('click', () => {
-      if (!previewTargetRow) return;
-      openSaveFavModal(previewTargetRow, null);
-    });
-    document.querySelectorAll('#swFpFontQuickPills [data-fp-scale]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const pct = btn.getAttribute('data-fp-scale') || '100';
-        if ($('swFpScaleRange')) $('swFpScaleRange').value = pct;
-        writePreviewAdjFromSliders();
-        scheduleAutoPreviewRefresh(120);
-      });
-    });
-    $('swFpSyncCheckedBtn')?.addEventListener('click', () => {
-      if (!previewTargetRow) return;
-      let cnt = 0;
-      tableState.rows.forEach((r) => {
-        if (!r.checked) return;
-        ['subtitle', 'particle', 'border', 'element'].forEach((k) => {
-          r[`${k}Adj`] = previewTargetRow[`${k}Adj`] ? { ...previewTargetRow[`${k}Adj`] } : null;
-        });
-        if (Array.isArray(previewTargetRow.customOverlays)) {
-          r.customOverlays = previewTargetRow.customOverlays.map((co) => ({ ...co }));
-        }
-        cnt++;
-      });
-      saveState();
-      renderTable();
-      toast(`✨ 已将全图层微调位置与大小同步到 ${cnt} 个勾选行`);
-    });
-
-    // 鼠标在左侧 9:16 预览画布上直接拖拽定位 + 滚轮缩放！
-    const fpStage = $('swFpStage');
-    if (fpStage) {
-      let dragging = false;
-      let startClientX = 0;
-      let startClientY = 0;
-      let startDx = 0;
-      let startDy = 0;
-      fpStage.addEventListener('mousedown', (e) => {
-        if (!previewTargetRow) return;
-        dragging = true;
-        fpStage.style.cursor = 'grabbing';
-        startClientX = e.clientX;
-        startClientY = e.clientY;
-        startDx = parseInt($('swFpDxRange')?.value || '0', 10) || 0;
-        startDy = parseInt($('swFpDyRange')?.value || '0', 10) || 0;
-      });
-      window.addEventListener('mousemove', (e) => {
-        if (!dragging || !previewTargetRow) return;
-        const sw = fpStage.clientWidth || 300;
-        const sh = fpStage.clientHeight || 533;
-        const nextDx = Math.max(-500, Math.min(500, Math.round(startDx + ((e.clientX - startClientX) / sw) * previewCanvasDim.w)));
-        const nextDy = Math.max(-800, Math.min(800, Math.round(startDy + ((e.clientY - startClientY) / sh) * previewCanvasDim.h)));
-        if ($('swFpDxRange')) $('swFpDxRange').value = String(nextDx);
-        if ($('swFpDyRange')) $('swFpDyRange').value = String(nextDy);
-        writePreviewAdjFromSliders();
-      });
-      window.addEventListener('mouseup', () => {
-        if (!dragging) return;
-        dragging = false;
-        fpStage.style.cursor = 'grab';
-        // 松开鼠标后自动刷新真实渲染样张，真正所见即所得！
-        scheduleAutoPreviewRefresh(260);
-      });
-      fpStage.addEventListener('wheel', (e) => {
-        if (!previewTargetRow || !$('swFpScaleRange')) return;
-        e.preventDefault();
-        const cur = parseFloat($('swFpScaleRange').value) || 100;
-        const minV = parseFloat($('swFpScaleRange').min) || 20;
-        const maxV = parseFloat($('swFpScaleRange').max) || 200;
-        const next = Math.max(minV, Math.min(maxV, cur + (e.deltaY < 0 ? 4 : -4)));
-        $('swFpScaleRange').value = String(next);
-        writePreviewAdjFromSliders();
-        scheduleAutoPreviewRefresh(480);
-      }, { passive: false });
-    }
-
-    // ✨ 统一视觉特效抽屉弹窗 (#swEffectsDrawerModal) 事件
-    const closeFx = () => { fxDrawerRow = null; $('swEffectsDrawerModal')?.classList.add('hidden'); };
-    const applyFxInputsToRow = (row) => {
-      const curSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
-      const curTag = inferHostTag(curSite);
-      [
-        ['particle', 'swFxParticleInput'],
-        ['border', 'swFxBorderInput'],
-        ['element', 'swFxElementInput']
-      ].forEach(([k, inpId]) => {
-        const v = ($(inpId)?.value || '').trim().toUpperCase();
-        row[`${k}Code`] = v;
-        if (v && !row[`${k}Url`]) { row[`${k}Url`] = curSite; row[`${k}Tag`] = curTag; }
-        if (!v) { row[`${k}Url`] = ''; row[`${k}Tag`] = ''; row[`${k}Adj`] = null; }
-      });
-    };
-    $('swFxCloseBtn')?.addEventListener('click', closeFx);
-    $('swFxCancelBtn')?.addEventListener('click', closeFx);
-    $('swFxParticleClrBtn')?.addEventListener('click', () => { if ($('swFxParticleInput')) $('swFxParticleInput').value = ''; });
-    $('swFxBorderClrBtn')?.addEventListener('click', () => { if ($('swFxBorderInput')) $('swFxBorderInput').value = ''; });
-    $('swFxElementClrBtn')?.addEventListener('click', () => { if ($('swFxElementInput')) $('swFxElementInput').value = ''; });
-    $('swFxSaveBtn')?.addEventListener('click', () => {
-      if (!fxDrawerRow) return;
-      applyFxInputsToRow(fxDrawerRow);
-      saveState();
-      renderTable();
-      closeFx();
-    });
-    $('swFxSyncCheckedBtn')?.addEventListener('click', () => {
-      if (!fxDrawerRow) return;
-      applyFxInputsToRow(fxDrawerRow);
-      let cnt = 0;
-      tableState.rows.forEach((r) => {
-        if (!r.checked) return;
-        ['particle', 'border', 'element'].forEach((k) => {
-          r[`${k}Code`] = fxDrawerRow[`${k}Code`];
-          r[`${k}Url`] = fxDrawerRow[`${k}Url`];
-          r[`${k}Tag`] = fxDrawerRow[`${k}Tag`];
-          r[`${k}Adj`] = fxDrawerRow[`${k}Adj`] ? { ...fxDrawerRow[`${k}Adj`] } : null;
-        });
-        cnt++;
-      });
-      saveState();
-      renderTable();
-      closeFx();
-      toast(`✨ 已将视觉特效组合同步到 ${cnt} 个勾选行`);
-    });
-    [['particle', 'swFxParticleTuneBtn'], ['border', 'swFxBorderTuneBtn'], ['element', 'swFxElementTuneBtn']].forEach(([k, bid]) => {
-      $(bid)?.addEventListener('click', () => {
-        if (!fxDrawerRow) return;
-        applyFxInputsToRow(fxDrawerRow);
-        saveState();
-        renderTable();
-        const r = fxDrawerRow;
-        const rIdx = Math.max(0, tableState.rows.findIndex((x) => x.id === r.id));
-        closeFx();
-        openSingleFramePreviewForRow(r, rIdx, k);
-      });
-    });
-    $('swFxOpenDragPreviewBtn')?.addEventListener('click', () => {
-      if (!fxDrawerRow) return;
-      applyFxInputsToRow(fxDrawerRow);
-      saveState();
-      renderTable();
-      const r = fxDrawerRow;
-      const idx = tableState.rows.indexOf(r);
-      const layer = r.elementCode ? 'element' : (r.borderCode ? 'border' : (r.particleCode ? 'particle' : 'subtitle'));
-      closeFx();
-      openSingleFramePreviewForRow(r, Math.max(0, idx), layer);
-    });
-
-    // 🛡️ Pre-flight Check 预检弹窗事件
-    const closePf = () => $('swPreflightModal')?.classList.add('hidden');
-    $('swPfCloseBtn')?.addEventListener('click', closePf);
-    $('swPfCancelBtn')?.addEventListener('click', closePf);
-    $('swPfSkipAndRunBtn')?.addEventListener('click', async () => {
-      closePf();
-      const valid = pendingPreflightValidRows || [];
-      pendingPreflightValidRows = [];
-      let okCnt = 0;
-      for (const r of valid) {
-        const idx = tableState.rows.findIndex((x) => x.id === r.id);
-        if (await enqueueSingleRow(r, idx)) okCnt++;
-      }
-      if (okCnt > 0) toast(`🚀 已跳过异常行，成功派发 ${okCnt} 行正常任务至压制队列`);
-    });
-
-    // ⏱ 字幕时间轴微调弹窗事件
-    const closeTl = () => $('swTimelineModal')?.classList.add('hidden');
-    $('swTlCloseBtn')?.addEventListener('click', closeTl);
-    $('swTlCancelBtn')?.addEventListener('click', closeTl);
-    $('swTlShiftMinusBtn')?.addEventListener('click', () => {
-      timelineEditingSegs.forEach((s) => {
-        s.start = Math.max(0, Number((s.start - 0.1).toFixed(3)));
-        s.end = Math.max(s.start + 0.12, Number((s.end - 0.1).toFixed(3)));
-      });
-      renderTimelineModalRows();
-    });
-    $('swTlShiftPlusBtn')?.addEventListener('click', () => {
-      timelineEditingSegs.forEach((s) => {
-        s.start = Number((s.start + 0.1).toFixed(3));
-        s.end = Number((s.end + 0.1).toFixed(3));
-      });
-      renderTimelineModalRows();
-    });
-    $('swTlRealignBtn')?.addEventListener('click', () => {
-      if (timelineTargetRow) openTimelineEditorForRow(timelineTargetRow, true);
-    });
-    $('swTlClearCustomBtn')?.addEventListener('click', () => {
-      if (!timelineTargetRow) return;
-      timelineTargetRow.customSegments = null;
-      saveState();
-      renderTable();
-      closeTl();
-      toast('已恢复默认自动对齐');
-    });
-    $('swTlSaveBtn')?.addEventListener('click', () => {
-      if (!timelineTargetRow) return;
-      timelineTargetRow.customSegments = timelineEditingSegs
-        .map((s) => ({ start: Math.max(0, Number(s.start) || 0), end: Math.max((Number(s.start) || 0) + 0.12, Number(s.end) || 1), text: String(s.text || '').trim() }))
-        .filter((s) => s.text);
-      saveState();
-      renderTable();
-      closeTl();
-      toast(`💾 已保存 ${timelineTargetRow.customSegments.length} 句微调时间轴`);
-    });
-
-    // 暴露给「AI 创作中心 → 一键送入压制台」和「⏰ 定时压制」的全局入口
-    window.addMediaToSmartPressWorkbench = ({ filePath, title = '' } = {}) => {
-      if (!filePath) return;
-      const isImg = /\.(jpg|jpeg|png|webp|bmp)$/i.test(filePath);
-      const tpl = tableState.rows.find((r) => r.checked) || tableState.rows[0] || {};
-      const newRow = createEmptyRow({
-        videoPath: isImg ? '' : filePath,
-        bgPath: isImg ? filePath : '',
-        outputName: title || '',
-        nameMode: title ? 'custom' : (tableState.defaultNameMode || 'script20'),
-        subtitleCode: tpl.subtitleCode || '', subtitleUrl: tpl.subtitleUrl || '', subtitleTag: tpl.subtitleTag || '',
-        particleCode: tpl.particleCode || '', particleUrl: tpl.particleUrl || '', particleTag: tpl.particleTag || '',
-        borderCode: tpl.borderCode || '', borderUrl: tpl.borderUrl || '', borderTag: tpl.borderTag || '',
-        elementCode: tpl.elementCode || '', elementUrl: tpl.elementUrl || '', elementTag: tpl.elementTag || '',
-        watermarkLang: tpl.watermarkLang || 'auto'
-      });
-      const allBlank = tableState.rows.every((r) => !r.videoPath && !r.bgPath && !r.scriptText && !r.audioPath);
-      tableState.rows = allBlank ? [newRow] : [...tableState.rows, newRow];
-      tableState.activeRowId = newRow.id;
-      saveState();
-      renderTable();
-      // 自动切换到「🎬 智能压制工作台」
-      document.getElementById('navStudioBtn')?.click();
-      toast(`🎬 已将「${shortBase(filePath)}」送入智能压制工作台`);
-    };
-
-    window.addBatchMediaToSmartPressWorkbench = (items = [], { asClipPool = false } = {}) => {
-      const valid = (Array.isArray(items) ? items : []).filter((it) => it && it.filePath).sort((a, b) => shortBase(a.filePath).localeCompare(shortBase(b.filePath), undefined, { numeric: true, sensitivity: 'base' }));
-      if (valid.length === 0) return;
-      const tpl = tableState.rows.find((r) => r.checked) || tableState.rows[0] || {};
-      const allBlank = tableState.rows.every((r) => !r.videoPath && !r.bgPath && (!Array.isArray(r.bgClipPool) || r.bgClipPool.length === 0) && !r.scriptText && !r.audioPath);
-
-      if (asClipPool && valid.length >= 2) {
-        const poolRow = createEmptyRow({
-          videoPath: '',
-          bgPath: valid[0].filePath,
-          bgClipPool: valid.map((it) => ({ path: it.filePath, durationSec: 10 })),
-          clipPoolOrder: 'sequential',
-          clipDefaultSec: 10,
-          clipTransition: 'fade',
-          outputName: valid[0].title || '',
-          nameMode: valid[0].title ? 'custom' : (tableState.defaultNameMode || 'zh30'),
-          subtitleCode: tpl.subtitleCode || '', subtitleUrl: tpl.subtitleUrl || '', subtitleTag: tpl.subtitleTag || '', subtitleAdj: tpl.subtitleAdj ? { ...tpl.subtitleAdj } : null,
-          particleCode: tpl.particleCode || '', particleUrl: tpl.particleUrl || '', particleTag: tpl.particleTag || '', particleAdj: tpl.particleAdj ? { ...tpl.particleAdj } : null,
-          borderCode: tpl.borderCode || '', borderUrl: tpl.borderUrl || '', borderTag: tpl.borderTag || '', borderAdj: tpl.borderAdj ? { ...tpl.borderAdj } : null,
-          elementCode: tpl.elementCode || '', elementUrl: tpl.elementUrl || '', elementTag: tpl.elementTag || '', elementAdj: tpl.elementAdj ? { ...tpl.elementAdj } : null,
-          watermarkLang: tpl.watermarkLang || 'auto'
-        });
-        tableState.rows = allBlank ? [poolRow] : [...tableState.rows, poolRow];
-        tableState.activeRowId = poolRow.id;
-        saveState();
-        renderTable();
-        document.getElementById('navStudioBtn')?.click();
-        toast(`🎞️ 已将 ${valid.length} 个成片合并送入压制工作台作为多段轮播`);
-        return;
-      }
-
-      const newRows = valid.map((it) => {
-        const isImg = /\.(jpg|jpeg|png|webp|bmp)$/i.test(it.filePath);
-        return createEmptyRow({
-          videoPath: isImg ? '' : it.filePath,
-          bgPath: isImg ? it.filePath : '',
-          outputName: it.title || '',
-          nameMode: it.title ? 'custom' : (tableState.defaultNameMode || 'zh30'),
-          subtitleCode: tpl.subtitleCode || '', subtitleUrl: tpl.subtitleUrl || '', subtitleTag: tpl.subtitleTag || '', subtitleAdj: tpl.subtitleAdj ? { ...tpl.subtitleAdj } : null,
-          particleCode: tpl.particleCode || '', particleUrl: tpl.particleUrl || '', particleTag: tpl.particleTag || '', particleAdj: tpl.particleAdj ? { ...tpl.particleAdj } : null,
-          borderCode: tpl.borderCode || '', borderUrl: tpl.borderUrl || '', borderTag: tpl.borderTag || '', borderAdj: tpl.borderAdj ? { ...tpl.borderAdj } : null,
-          elementCode: tpl.elementCode || '', elementUrl: tpl.elementUrl || '', elementTag: tpl.elementTag || '', elementAdj: tpl.elementAdj ? { ...tpl.elementAdj } : null,
-          watermarkLang: tpl.watermarkLang || 'auto'
-        });
-      });
-      tableState.rows = allBlank ? newRows : [...tableState.rows, ...newRows];
-      tableState.activeRowId = newRows[newRows.length - 1]?.id || tableState.activeRowId;
-      saveState();
-      renderTable();
-      document.getElementById('navStudioBtn')?.click();
-      toast(`🎬 已批量将 ${newRows.length} 个成片送入智能压制工作台`);
-    };
-
-    window.addAudioToSmartPressWorkbench = ({ audioPath, zhScriptText = '', scriptText = '', customSegments = null, targetRowIndex = -1 } = {}) => {
-      if (!audioPath) return;
-      let targetRow = null;
-      if (targetRowIndex >= 0 && tableState.rows[targetRowIndex]) {
-        targetRow = tableState.rows[targetRowIndex];
-      } else if (zhScriptText) {
-        const keyZh = zhScriptText.slice(0, 18).trim();
-        targetRow = tableState.rows.find((r) => !r.audioPath && r.zhScriptText && r.zhScriptText.includes(keyZh));
-      }
-      if (!targetRow) {
-        targetRow = tableState.rows.find((r) => !r.audioPath && !r.scriptText && !r.zhScriptText);
-      }
-      if (targetRow) {
-        targetRow.audioPath = audioPath;
-        if (zhScriptText && !targetRow.zhScriptText) targetRow.zhScriptText = zhScriptText;
-        if (scriptText && !targetRow.scriptText) targetRow.scriptText = scriptText;
-        if (Array.isArray(customSegments) && customSegments.length > 0) targetRow.customSegments = customSegments;
-        targetRow.preflightIssues = [];
-      } else {
-        const tpl = tableState.rows.find((r) => r.checked) || tableState.rows[0] || {};
-        targetRow = createEmptyRow({
-          audioPath, zhScriptText, scriptText,
-          customSegments: Array.isArray(customSegments) && customSegments.length > 0 ? customSegments : null,
-          subtitleCode: tpl.subtitleCode || '', subtitleUrl: tpl.subtitleUrl || '', subtitleTag: tpl.subtitleTag || '', subtitleAdj: tpl.subtitleAdj ? { ...tpl.subtitleAdj } : null,
-          particleCode: tpl.particleCode || '', particleUrl: tpl.particleUrl || '', particleTag: tpl.particleTag || '', particleAdj: tpl.particleAdj ? { ...tpl.particleAdj } : null,
-          borderCode: tpl.borderCode || '', borderUrl: tpl.borderUrl || '', borderTag: tpl.borderTag || '', borderAdj: tpl.borderAdj ? { ...tpl.borderAdj } : null,
-          elementCode: tpl.elementCode || '', elementUrl: tpl.elementUrl || '', elementTag: tpl.elementTag || '', elementAdj: tpl.elementAdj ? { ...tpl.elementAdj } : null,
-          watermarkLang: tpl.watermarkLang || 'auto'
-        });
-        tableState.rows.push(targetRow);
-      }
-      tableState.activeRowId = targetRow.id;
-      saveState();
-      renderTable();
-      return targetRow;
-    };
-
-    window.getSmartPressRowsSummaryForEleven = () => tableState.rows.map((r, i) => ({
-      index: i,
-      label: `#${i + 1} ${(r.zhScriptText || r.outputName || shortBase(r.videoPath || r.bgPath || '') || '空白行').slice(0, 20)}`
-    }));
-
-    window.getSmartPressSheetConfigForEleven = () => ({
-      sourceMode: tableState.importMode || 'gsheet_sa',
-      excelFilePath: tableState.importExcelPath || '',
-      cloudSheetUrl: tableState.importSheetUrl || '',
-      sheetTabName: tableState.importTabName || '',
-      targetFolderUrl: tableState.importTargetDriveUrl || ''
-    });
-
-    window.__veloxSmartPressGetRowsForApi = () => ({
-      ok: true,
-      outputDir: tableState.outputDir || '',
-      favorites: (tableState.favorites || []).map((f) => ({ id: f.id, name: f.name })),
-      rows: tableState.rows.map((r, idx) => ({
-        index: idx, id: r.id, videoPath: r.videoPath, bgPath: r.bgPath, audioPath: r.audioPath,
-        zhScriptText: r.zhScriptText, scriptText: r.scriptText, outputName: r.outputName
-      }))
-    });
-
-    window.__veloxSmartPressAddRowForApi = async (p = {}) => {
-      const curSite = $('swCloudSiteSelect')?.value || DEFAULT_SITE;
-      const curTag = inferHostTag(curSite);
-      const newRow = buildImportedRowWithPreset({
-        videoPath: p.videoPath || '', bgPath: p.bgPath || '', audioPath: p.audioPath || '',
-        zhScriptText: p.zhScriptText || '', scriptText: p.scriptText || '',
-        presetName: p.presetName || '', outputName: p.outputName || ''
-      }, curSite, curTag);
-      tableState.rows.push(newRow);
-      const idx = tableState.rows.length - 1;
-      saveState();
-      renderTable();
-      if (p.autoEnqueue) {
-        const ok = await enqueueSingleRow(newRow, idx);
-        return { ok, rowId: newRow.id, index: idx };
-      }
-      return { ok: true, rowId: newRow.id, index: idx };
-    };
-
-    window.runVeloSmartPressCheckedRows = async () => {
-      const checked = tableState.rows.filter((r) => r.checked && (r.videoPath || r.bgPath));
-      if (!checked.length) return 0;
-      let okCnt = 0;
-      for (const r of checked) {
-        const idx = tableState.rows.findIndex((x) => x.id === r.id);
-        if (await enqueueSingleRow(r, idx)) okCnt++;
-      }
-      return okCnt;
-    };
-
-    $('swDetectLocalWhisperBtn')?.addEventListener('click', async () => {
-      toast('🔍 正在检测当前电脑（Mac / Windows）本机 Whisper 环境...');
-      const r = await window.deskAPI?.cloudDetectLocalWhisper?.();
-      if (r && r.available) {
-        toast(`✅ 检测成功 [${r.platform}]：已就绪 ${r.kind} (${r.bin || r.pythonBin})`, 5000);
-        if ($('swWhisperModeSelect')) {
-          $('swWhisperModeSelect').value = 'local_whisper';
-          updateWhisperFieldsVis('local_whisper');
-        }
-      } else {
-        toast(`⚠️ [${r?.platform || '本机'}] 未检测到本机 Whisper。${r?.installHint || '建议使用 Groq 云端模式'}`, 6000);
-      }
-    });
-    $('swSaveWhisperCfgBtn')?.addEventListener('click', async () => {
-      await saveWhisperSettingsFull(false);
-    });
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => setTimeout(wireTableWorkbench, 1800));
-  } else {
-    setTimeout(wireTableWorkbench, 1800);
-  }
-})();
-
-
-/* ============================================================================
  * 🚀 Velo X v0.16.44 综合增效模块：
- *    1) 内置一键公网穿透 (cloudflared) + 离线扫码免密直连 QR
- *    2) 手机锁屏主动推送告警 (Bark / Telegram) + 超30分异常组员告警
+ *    1) 异常组员状态监测
  *    3) 异常组员「一键批量巡检自愈」
  *    4) 缓存与磁盘空间一键管家
  *    5) 配置与收藏全量一键同步备份/恢复
@@ -21453,81 +18227,6 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
     if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
     return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-
-  // ===== 1. 内置一键公网穿透 + 离线二维码渲染 =====
-  async function refreshMobileTunnelAndQr() {
-    const canvas = $('lcQrCanvas');
-    const statusLine = $('lcTunnelStatusLine');
-    const startBtn = $('lcTunnelStartBtn');
-    const stopBtn = $('lcTunnelStopBtn');
-    try {
-      const [cfg, tun] = await Promise.all([
-        window.deskAPI?.localControlGetConfig?.(),
-        window.deskAPI?.mobileTunnelStatus?.()
-      ]);
-      const hints = cfg?.networkHints || {};
-      let targetMagic = '';
-      let modeDesc = '';
-
-      if (tun && tun.running && tun.magicUrl) {
-        targetMagic = tun.magicUrl;
-        modeDesc = `🟢 公网隧道运行中（4G/5G 手机直接扫码免密进）：${tun.publicUrl}`;
-        if (startBtn) { startBtn.textContent = '🟢 公网穿透已开启'; startBtn.disabled = false; }
-        stopBtn?.classList.remove('hidden');
-      } else {
-        const lanBase = (cfg?.allowLanBind && hints.tailscaleDirectUrls?.[0])
-          || (cfg?.allowLanBind && hints.lanDirectUrls?.[0])
-          || hints.localUrl
-          || '';
-        targetMagic = lanBase && cfg?.token ? `${lanBase}?token=${encodeURIComponent(cfg.token)}` : '';
-        modeDesc = cfg?.mobileEnabled
-          ? `当前为局域网扫码（${lanBase || '仅本机'}）；点上方「🌐 一键开启公网穿透」可切为 4G/5G 公网直连二维码。`
-          : '请先勾选「启用移动端 H5 控制台」并保存，或直接点「🌐 一键开启公网穿透」。';
-        if (startBtn) { startBtn.textContent = '🌐 一键开启公网穿透（免敲终端）'; startBtn.disabled = false; }
-        stopBtn?.classList.add('hidden');
-      }
-
-      currentQrUrl = targetMagic;
-      if (statusLine) statusLine.textContent = modeDesc;
-      if (canvas && targetMagic && window.VeloQRCode?.renderToCanvas) {
-        window.VeloQRCode.renderToCanvas(canvas, targetMagic, 148);
-      }
-    } catch (_) {}
-  }
-
-  // ===== 2. 🔔 Bark / Telegram 手机锁屏告警弹窗 =====
-  async function openPushAlertModal() {
-    document.getElementById('v165SettingsDropdownMenu')?.classList.add('hidden');
-    try {
-      const res = await window.deskAPI?.pushGetConfig?.();
-      const c = res?.config || {};
-      if ($('pushEnabledChk')) $('pushEnabledChk').checked = Boolean(c.enabled);
-      if ($('pushBarkUrlInput')) $('pushBarkUrlInput').value = c.barkUrl || '';
-      if ($('pushTgTokenInput')) $('pushTgTokenInput').value = c.tgBotToken || '';
-      if ($('pushTgChatIdInput')) $('pushTgChatIdInput').value = c.tgChatId || '';
-      if ($('pushOnLeaderChk')) $('pushOnLeaderChk').checked = c.onLeaderMsg !== false;
-      if ($('pushOnPoolChk')) $('pushOnPoolChk').checked = c.onPoolAuth !== false;
-      if ($('pushOnStalledChk')) $('pushOnStalledChk').checked = c.onMemberStalled !== false;
-      if ($('pushOnStudioChk')) $('pushOnStudioChk').checked = c.onStudioDone !== false;
-    } catch (_) {}
-    $('pushAlertModal')?.classList.remove('hidden');
-  }
-
-  async function savePushAlertModal(silent = false) {
-    const payload = {
-      enabled: Boolean($('pushEnabledChk')?.checked),
-      barkUrl: ($('pushBarkUrlInput')?.value || '').trim(),
-      tgBotToken: ($('pushTgTokenInput')?.value || '').trim(),
-      tgChatId: ($('pushTgChatIdInput')?.value || '').trim(),
-      onLeaderMsg: Boolean($('pushOnLeaderChk')?.checked),
-      onPoolAuth: Boolean($('pushOnPoolChk')?.checked),
-      onMemberStalled: Boolean($('pushOnStalledChk')?.checked),
-      onStudioDone: Boolean($('pushOnStudioChk')?.checked)
-    };
-    const res = await window.deskAPI?.pushSaveConfig?.(payload);
-    if (!silent && res && res.ok) toast('✅ 手机锁屏推送告警配置已保存');
-    return res;
   }
 
   // ===== 3. 🧹 缓存与磁盘空间管家弹窗 =====
@@ -21627,7 +18326,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     }
   }
 
-  // ===== 5. 定时巡检：超30分卡死组员推送 + ⏰ 定时/错峰自动续跑 =====
+  // ===== 5. 定时巡检 + ⏰ 定时/错峰自动续跑 =====
   async function loadAndWireSchedules() {
     try {
       const res = await window.deskAPI?.studioGetSettings?.();
@@ -21666,9 +18365,9 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       if ($('beScheduleToggle')?.checked && ($('beScheduleTimeInput')?.value || '') === hm && lastBatchSchedDate !== ymd) {
         lastBatchSchedDate = ymd;
         toast(`⏰ 定时时间 ${hm} 已到，正在自动扫描云端表格并开跑待制作任务...`, 4500);
-        if (typeof window.runVeloBatchMobileAction === 'function') {
-          await window.runVeloBatchMobileAction({ action: 'syncCloud' });
-          await window.runVeloBatchMobileAction({ action: 'runPending' });
+        if (typeof window.runVeloBatchScheduledAction === 'function') {
+          await window.runVeloBatchScheduledAction({ action: 'syncCloud' });
+          await window.runVeloBatchScheduledAction({ action: 'runPending' });
         }
       }
 
@@ -21682,7 +18381,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       }
     }, 20000);
 
-    // 每 5 分钟扫描一次超 30 分钟无动静组员，首次发现时向手机锁屏告警（防重复刷屏）
+    // 每 5 分钟扫描一次超 30 分钟无动静组员状态
     setInterval(() => {
       if (typeof state === 'undefined' || !Array.isArray(state?.accounts) || typeof webviewMap === 'undefined') return;
       const now = Date.now();
@@ -21710,60 +18409,6 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
   }
 
   function wireV1644Suite() {
-    // 1. Mobile Tunnel + QR buttons
-    $('lcMobileStealthDetails')?.addEventListener('toggle', (e) => {
-      if (e.target && e.target.open) setTimeout(refreshMobileTunnelAndQr, 120);
-    });
-    $('lcMobileSaveBtn')?.addEventListener('click', () => setTimeout(refreshMobileTunnelAndQr, 300));
-    $('lcMobileNewSlugBtn')?.addEventListener('click', () => setTimeout(refreshMobileTunnelAndQr, 300));
-
-    $('lcTunnelStartBtn')?.addEventListener('click', async () => {
-      const btn = $('lcTunnelStartBtn');
-      if (btn) { btn.disabled = true; btn.textContent = '⏳ 正在建立公网穿透隧道...'; }
-      const res = await window.deskAPI?.mobileTunnelStart?.();
-      if (res && res.ok && res.publicUrl) {
-        toast('🌐 公网穿透已就绪！手机直接扫下方二维码即可免密直连', 4500);
-      } else {
-        toast(`❌ ${res?.error || '开启公网穿透失败'}`, 5000);
-      }
-      await refreshMobileTunnelAndQr();
-    });
-
-    $('lcTunnelStopBtn')?.addEventListener('click', async () => {
-      await window.deskAPI?.mobileTunnelStop?.();
-      toast('⏹ 已关闭公网穿透隧道');
-      await refreshMobileTunnelAndQr();
-    });
-
-    $('lcCopyQrUrlBtn')?.addEventListener('click', async () => {
-      if (!currentQrUrl) return toast('⚠️ 尚未生成有效网址');
-      try {
-        await navigator.clipboard.writeText(currentQrUrl);
-        toast('📋 已复制带密钥的免密直连网址');
-      } catch (_) {}
-    });
-
-    $('lcOpenPushFromMobBtn')?.addEventListener('click', openPushAlertModal);
-
-    // 2. Push Alerts modal
-    $('openPushAlertBtn')?.addEventListener('click', openPushAlertModal);
-    $('pushModalCloseBtn')?.addEventListener('click', () => $('pushAlertModal')?.classList.add('hidden'));
-    $('pushCancelBtn')?.addEventListener('click', () => $('pushAlertModal')?.classList.add('hidden'));
-    $('pushSaveBtn')?.addEventListener('click', async () => {
-      await savePushAlertModal(false);
-      $('pushAlertModal')?.classList.add('hidden');
-    });
-    $('pushTestBtn')?.addEventListener('click', async () => {
-      await savePushAlertModal(true);
-      if ($('pushStatusHint')) $('pushStatusHint').textContent = '⏳ 正在向手机发送测试推送...';
-      const r = await window.deskAPI?.pushTest?.();
-      if ($('pushStatusHint')) {
-        $('pushStatusHint').innerHTML = (r && r.ok)
-          ? '<span style="color:#4ade80;">✅ 测试推送已发送！请查看手机锁屏通知。</span>'
-          : `<span style="color:#fca5a5;">❌ 发送失败：${escapeHtml(r?.error || '请检查 Bark URL 或 TG Token')}</span>`;
-      }
-    });
-
     // 3. Cache Manager modal
     $('openCacheMgrBtn')?.addEventListener('click', openCacheManagerModal);
     $('swOpenCacheBtn')?.addEventListener('click', openCacheManagerModal);
@@ -22195,8 +18840,14 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
       failed: '<span style="color:#f87171;">🔴 失败</span>'
     };
 
+    const toSafeFileUrl = (fp) => {
+      if (!fp) return '';
+      const norm = String(fp).replace(/\\/g, '/');
+      const parts = norm.split('/').map((seg, i) => (i === 0 && /^[a-zA-Z]:$/.test(seg)) ? seg : encodeURIComponent(seg));
+      return 'file://' + (norm.startsWith('/') ? '' : '/') + parts.join('/').replace(/^\/+/, '');
+    };
     box.innerHTML = elState.tasks.map((t, idx) => `
-      <div style="min-width:0;max-width:100%;overflow:hidden;padding:8px 10px;border-radius:8px;background:rgba(30,41,59,0.58);border:1px solid ${t.status === 'running' ? 'rgba(56,189,248,0.6)' : 'rgba(148,163,184,0.18)'};font-size:12px;display:flex;flex-direction:column;gap:5px;">
+      <div style="flex-shrink:0;min-width:0;max-width:100%;overflow:hidden;padding:9px 10px;border-radius:8px;background:rgba(30,41,59,0.62);border:1px solid ${t.status === 'running' ? 'rgba(56,189,248,0.6)' : 'rgba(148,163,184,0.2)'};font-size:12px;display:flex;flex-direction:column;gap:6px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div style="min-width:0;flex:1;">
             <b>#${idx + 1} ${escapeHtml(t.title || t.zhText?.slice(0, 26) || t.frText?.slice(0, 26) || '配音任务')}</b>
@@ -22215,7 +18866,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         </div>
         <div class="muted" style="font-size:11px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;max-width:100%;">${escapeHtml((t.frText || "").slice(0, 180))}</div>
         ${t.error ? `<div style="font-size:11px;color:#fca5a5;">❌ ${escapeHtml(t.error)}</div>` : ''}
-        ${t.filePath ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><audio controls preload="none" src="file://${encodeURI(t.filePath)}" style="height:26px;flex:1;min-width:180px;"></audio>${t.driveLink ? `<a href="#" data-el-openlink="${escapeHtml(t.driveLink)}" style="font-size:11px;color:#7dd3fc;">☁️ 云端链接</a>` : ''}</div>` : ''}
+        ${t.filePath ? `<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;"><button type="button" class="btn-secondary xs-btn" data-el-playfile="${t.id}" style="flex-shrink:0;color:#86efac;border-color:rgba(74,222,128,0.4);">▶️ 播放</button><audio controls preload="metadata" src="${toSafeFileUrl(t.filePath)}" style="height:30px;flex:1;min-width:180px;max-width:100%;"></audio>${t.driveLink ? `<a href="#" data-el-openlink="${escapeHtml(t.driveLink)}" style="font-size:11px;color:#7dd3fc;">☁️ 云端链接</a>` : ''}</div>` : ''}
       </div>`).join('');
 
     box.querySelectorAll('[data-el-retry]').forEach((b) => {
@@ -22236,7 +18887,30 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
         runElevenQueue();
       });
     });
-    box.querySelectorAll('[data-el-reveal]').forEach((b) => {
+    box.querySelectorAll('[data-el-playfile]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const card = b.closest('div');
+        const aud = card ? card.querySelector('audio') : null;
+        if (!aud) return;
+        try {
+          if (!aud.paused) {
+            aud.pause();
+            b.textContent = '▶️ 播放';
+            return;
+          }
+          box.querySelectorAll('audio').forEach((other) => { if (other !== aud) other.pause(); });
+          box.querySelectorAll('[data-el-playfile]').forEach((ob) => { if (ob !== b) ob.textContent = '▶️ 播放'; });
+          aud.onended = () => { b.textContent = '▶️ 播放'; };
+          aud.onpause = () => { b.textContent = '▶️ 播放'; };
+          aud.onplay = () => { b.textContent = '⏸ 暂停'; };
+          if (aud.readyState === 0) aud.load();
+          await aud.play();
+        } catch (err) {
+          showToast(`⚠️ 音频播放失败：${err?.message || err}`, 3200);
+        }
+      });
+    });
+        box.querySelectorAll('[data-el-reveal]').forEach((b) => {
       b.addEventListener('click', () => {
         const t = elState.tasks.find((x) => x.id === b.getAttribute('data-el-reveal'));
         if (t?.filePath) window.deskAPI?.shellShowItemInFolder?.(t.filePath);
@@ -22382,6 +19056,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
           const rMs = Number(acc.slot.elevenNextResetUnix || 0) * 1000;
           acc.slot.cooldownUntil = rMs > Date.now() ? rMs : (Date.now() + 30 * 86400 * 1000);
           acc.slot.loginNote = '本月免费字符额度已用完（等待下月重置）';
+          if (typeof window.markGoogleMasterCooling === 'function') window.markGoogleMasterCooling(acc.slot, 'elevenlabs', acc.slot.cooldownUntil, acc.slot.loginNote, { elevenRemainingChars: 0 });
         }
         await persist();
         refreshAccountSelectUI();
@@ -22616,7 +19291,7 @@ setTimeout(() => { initStudioWorkspace().catch(() => {}); }, 600);
     $('elSpeedRange')?.addEventListener('input', () => { elState.speed = parseFloat($('elSpeedRange').value) || 1.0; renderActiveVoiceUI(); saveElState(); });
     $('elStabilityRange')?.addEventListener('input', () => { elState.stability = (parseFloat($('elStabilityRange').value) || 50) / 100; renderActiveVoiceUI(); saveElState(); });
     $('elStyleRange')?.addEventListener('input', () => { elState.style = (parseFloat($('elStyleRange').value) || 0) / 100; renderActiveVoiceUI(); saveElState(); });
-    $('elPreviewActiveVoiceBtn')?.addEventListener('click', () => playSampleUrl(elState.activeVoice?.preview_url));
+    $('elPreviewActiveVoiceBtn')?.addEventListener('click', () => playSampleUrl(elState.activeVoice?.preview_url || '', elState.activeVoice || null, $('elPreviewActiveVoiceBtn')));
     $('elFetchVoicesBtn')?.addEventListener('click', fetchLiveVoices);
     let elSearchTimer = null;
     $('elFilterSearch')?.addEventListener('input', () => {

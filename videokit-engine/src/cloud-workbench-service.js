@@ -198,11 +198,12 @@ async function fetchCloudFontsIndex(baseUrl, cacheDir) {
   }
 }
 
-async function resolveCloudItem(baseUrl, codeRaw, cacheDir) {
+async function resolveCloudItem(baseUrl, codeRaw, cacheDir, options = {}) {
   const base = normalizeBaseUrl(baseUrl);
   const hostTag = getHostTag(base);
   const code = String(codeRaw || '').trim().toUpperCase();
   if (!code) throw new Error('空的样式编号');
+  const forceRefresh = Boolean(options && options.forceRefresh);
 
   const itemsDir = path.join(cacheDir, 'items');
   const fontsDir = path.join(cacheDir, 'fonts');
@@ -214,7 +215,7 @@ async function resolveCloudItem(baseUrl, codeRaw, cacheDir) {
   const safeKey = `${hostTag}__${code.replace(/[^\w.-]/g, '_')}`;
   const itemFile = path.join(itemsDir, `${safeKey}.json`);
   let item = null;
-  if (fs.existsSync(itemFile)) {
+  if (!forceRefresh && fs.existsSync(itemFile)) {
     try {
       const cached = JSON.parse(fs.readFileSync(itemFile, 'utf8'));
       const unwrapped = (cached && cached.item && typeof cached.item === 'object') ? cached.item : cached;
@@ -1075,7 +1076,7 @@ function alignLinesToSpeechRegionsDP(lines, weights, speechRegions, totalDur) {
           cur = end;
         }
       }
-      return segments;
+      return sanitizeMonotonicSegments(segments);
     }
   }
 
@@ -1671,11 +1672,12 @@ async function alignScriptWithWhisper(scriptText, mediaPath, options = {}) {
         words: Array.isArray(s.words) ? s.words.map((w) => ({ word: String(w.word || '').trim(), start: Number(w.start) || 0, end: Number(w.end) || 0 })) : undefined
       }))
       .filter((s) => s.text);
-    if (autoSegs.length > 0) {
+    const cleanAutoSegs = sanitizeMonotonicSegments(autoSegs);
+    if (cleanAutoSegs.length > 0) {
       return {
-        segments: autoSegs,
+        segments: cleanAutoSegs,
         duration: Number(totalDur.toFixed(2)),
-        srt: segmentsToSrt(autoSegs),
+        srt: segmentsToSrt(cleanAutoSegs),
         alignedByWhisper: true
       };
     }
@@ -1690,6 +1692,47 @@ function formatSrtTime(sec) {
   const s = Math.floor((msTotal % 60000) / 1000);
   const ms = msTotal % 1000;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+function sanitizeMonotonicSegments(rawSegs = []) {
+  if (!Array.isArray(rawSegs) || rawSegs.length === 0) return [];
+  const out = [];
+  for (let i = 0; i < rawSegs.length; i += 1) {
+    const s = rawSegs[i];
+    if (!s) continue;
+    const text = String(s.text || '').trim();
+    if (!text) continue;
+    let st = Number(s.start);
+    let en = Number(s.end);
+    if (!Number.isFinite(st) || st < 0) st = out.length > 0 ? out[out.length - 1].end + 0.02 : 0;
+    if (!Number.isFinite(en) || en <= st) en = st + 0.6;
+    let words = Array.isArray(s.words) ? s.words.map((w) => ({ ...w })) : undefined;
+    if (out.length > 0) {
+      const prev = out[out.length - 1];
+      if (st < prev.end - 0.001) {
+        const overlap = prev.end - st;
+        const origDur = Math.max(0.35, Math.min(6.0, en - st));
+        if (overlap <= 1.5 && (st - prev.start) >= 0.25) {
+          prev.end = Number(st.toFixed(3));
+        } else {
+          const shift = (prev.end + 0.02) - st;
+          st = prev.end + 0.02;
+          en = Math.max(st + 0.25, en > st ? en : st + origDur);
+          if (Array.isArray(words)) {
+            words = words.map((w) => {
+              const ws = Number.isFinite(Number(w.start)) ? Number(w.start) + shift : st;
+              const we = Number.isFinite(Number(w.end)) ? Number(w.end) + shift : ws + 0.1;
+              return { ...w, start: Number(Math.max(st, Math.min(en, ws)).toFixed(3)), end: Number(Math.max(st, Math.min(en, Math.max(ws + 0.04, we))).toFixed(3)) };
+            });
+          }
+        }
+      }
+    }
+    const cleanStart = Number(st.toFixed(3));
+    const cleanEnd = Number(Math.max(cleanStart + 0.15, en).toFixed(3));
+    out.push({ start: cleanStart, end: cleanEnd, text, ...(words ? { words } : {}) });
+  }
+  return out;
 }
 
 function parseSrtFileToSegments(srtPath) {
@@ -1713,7 +1756,7 @@ function parseSrtFileToSegments(srtPath) {
       const text = lines.slice(tIdx + 1).join('\n').trim();
       if (text && end > start) out.push({ start, end, text });
     }
-    return out;
+    return sanitizeMonotonicSegments(out);
   } catch (_) {
     return [];
   }
@@ -1990,8 +2033,9 @@ function buildSegmentsFromAsrTranscript(asr, totalDur = 8) {
     }
   }
 
-  const scriptText = segments.map((s) => s.text).join('\n').trim() || String(asr.text || '').trim();
-  return { scriptText, segments };
+  const cleanSegments = sanitizeMonotonicSegments(segments);
+  const scriptText = cleanSegments.map((s) => s.text).join('\n').trim() || String(asr.text || '').trim();
+  return { scriptText, segments: cleanSegments };
 }
 
 async function crossMatchAndPreAlignRows(rows = [], options = {}) {
@@ -2207,6 +2251,161 @@ async function crossMatchAndPreAlignRows(rows = [], options = {}) {
   };
 }
 
+
+function getOverrideFilePath(cacheDir, baseUrl, codeRaw) {
+  const base = normalizeBaseUrl(baseUrl);
+  const hostTag = getHostTag(base);
+  const code = String(codeRaw || '').trim().toUpperCase();
+  if (!cacheDir || !code) return '';
+  const dir = path.join(cacheDir, 'overrides');
+  fs.mkdirSync(dir, { recursive: true });
+  const safeKey = `${hostTag}__${code.replace(/[^\w.-]/g, '_')}`;
+  return path.join(dir, `${safeKey}.json`);
+}
+
+function saveCloudSubtitleOverride(cacheDir, baseUrl, codeRaw, overrideData) {
+  try {
+    const fp = getOverrideFilePath(cacheDir, baseUrl, codeRaw);
+    if (!fp) return false;
+    if (!overrideData || (typeof overrideData === 'object' && Object.keys(overrideData).length === 0)) {
+      if (fs.existsSync(fp)) fs.unlinkSync(fp);
+      return true;
+    }
+    fs.writeFileSync(fp, JSON.stringify({ ...overrideData, savedAt: Date.now() }, null, 2), 'utf8');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function loadCloudSubtitleOverride(cacheDir, baseUrl, codeRaw) {
+  try {
+    const fp = getOverrideFilePath(cacheDir, baseUrl, codeRaw);
+    if (!fp || !fs.existsSync(fp)) return null;
+    const data = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    return (data && typeof data === 'object') ? data : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function normalizeHexColorSafe(val) {
+  const s = String(val || '').trim();
+  if (/^#[0-9a-f]{3}$/i.test(s)) {
+    return '#' + s[1] + s[1] + s[2] + s[2] + s[3] + s[3];
+  }
+  if (/^#[0-9a-f]{6}$/i.test(s)) return s.toUpperCase();
+  if (/^#[0-9a-f]{8}$/i.test(s)) return s.slice(0, 7).toUpperCase();
+  const rgb = s.match(/rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i);
+  if (rgb) {
+    const h = (n) => Math.max(0, Math.min(255, parseInt(n, 10) || 0)).toString(16).padStart(2, '0');
+    return `#${h(rgb[1])}${h(rgb[2])}${h(rgb[3])}`.toUpperCase();
+  }
+  return '';
+}
+
+function applySubtitleStyleOverrideToItem(baseItem, overrideData) {
+  const ov = (overrideData && typeof overrideData === 'object') ? overrideData : null;
+  if (!ov) return baseItem;
+  const seed = (ov.fullCustomItem && typeof ov.fullCustomItem === 'object')
+    ? JSON.parse(JSON.stringify(ov.fullCustomItem))
+    : (baseItem && typeof baseItem === 'object' ? JSON.parse(JSON.stringify(baseItem)) : { style: {} });
+
+  if (!seed.style || typeof seed.style !== 'object') seed.style = {};
+  if (!seed.style.colors || typeof seed.style.colors !== 'object') seed.style.colors = {};
+  if (!seed.style.typography || typeof seed.style.typography !== 'object') seed.style.typography = {};
+  if (!seed.style.stroke || typeof seed.style.stroke !== 'object') seed.style.stroke = {};
+  if (!seed.style.box || typeof seed.style.box !== 'object') seed.style.box = {};
+  if (!seed.style.raw_style_params || typeof seed.style.raw_style_params !== 'object') {
+    seed.style.raw_style_params = (seed.raw_style_params && typeof seed.raw_style_params === 'object')
+      ? { ...seed.raw_style_params }
+      : {};
+  }
+  if (!seed.raw_style_params || typeof seed.raw_style_params !== 'object') {
+    seed.raw_style_params = { ...seed.style.raw_style_params };
+  }
+
+  const tc = normalizeHexColorSafe(ov.color_text || ov.textColor || ov.color);
+  const oc = normalizeHexColorSafe(ov.color_outline || ov.outlineColor || ov.strokeColor);
+  const bc = normalizeHexColorSafe(ov.bg_color || ov.bgColor || ov.boxColor || ov.backgroundColor);
+  const fsNum = Number(ov.fontsize ?? ov.font_size ?? ov.fontSize);
+  const bwNum = Number(ov.border_width ?? ov.borderWidth ?? ov.strokeWidth);
+  const ffStr = String(ov.font_family || ov.fontFamily || '').trim();
+
+  if (tc) {
+    seed.style.colors.text = tc;
+    seed.style.colors.primary = tc;
+    seed.style.colors.fill = tc;
+    seed.style.raw_style_params.color_text = tc;
+    seed.style.raw_style_params.textColor = tc;
+    seed.style.raw_style_params.color = tc;
+    seed.raw_style_params.color_text = tc;
+    seed.raw_style_params.textColor = tc;
+    if (seed.params && typeof seed.params === 'object') {
+      seed.params.color_text = tc;
+      seed.params.textColor = tc;
+    }
+  }
+  if (oc) {
+    seed.style.colors.outline = oc;
+    seed.style.colors.stroke = oc;
+    seed.style.stroke.color = oc;
+    seed.style.raw_style_params.color_outline = oc;
+    seed.style.raw_style_params.outlineColor = oc;
+    seed.style.raw_style_params.strokeColor = oc;
+    seed.raw_style_params.color_outline = oc;
+    seed.raw_style_params.outlineColor = oc;
+    if (seed.params && typeof seed.params === 'object') {
+      seed.params.color_outline = oc;
+      seed.params.outlineColor = oc;
+    }
+  }
+  if (bc) {
+    seed.style.colors.background = bc;
+    seed.style.colors.bg = bc;
+    seed.style.box.color = bc;
+    seed.style.box.background = bc;
+    seed.style.box.enabled = true;
+    seed.style.raw_style_params.bg_color = bc;
+    seed.style.raw_style_params.bgColor = bc;
+    seed.style.raw_style_params.box_color = bc;
+    seed.raw_style_params.bg_color = bc;
+    seed.raw_style_params.bgColor = bc;
+    if (seed.params && typeof seed.params === 'object') {
+      seed.params.bg_color = bc;
+      seed.params.bgColor = bc;
+    }
+  }
+  if (Number.isFinite(fsNum) && fsNum >= 24 && fsNum <= 180) {
+    seed.style.typography.font_size = fsNum;
+    seed.style.typography.fontSize = fsNum;
+    seed.style.font_size = fsNum;
+    seed.style.raw_style_params.fontsize = fsNum;
+    seed.style.raw_style_params.font_size = fsNum;
+    seed.raw_style_params.fontsize = fsNum;
+    seed.raw_style_params.font_size = fsNum;
+    if (seed.params && typeof seed.params === 'object') {
+      seed.params.fontsize = fsNum;
+      seed.params.fontSize = fsNum;
+    }
+  }
+  if (Number.isFinite(bwNum) && bwNum >= 0 && bwNum <= 24) {
+    seed.style.stroke.width = bwNum;
+    seed.style.raw_style_params.border_width = bwNum;
+    seed.style.raw_style_params.strokeWidth = bwNum;
+    seed.raw_style_params.border_width = bwNum;
+    if (seed.params && typeof seed.params === 'object') {
+      seed.params.border_width = bwNum;
+    }
+  }
+  if (ffStr) {
+    seed.style.typography.font_family = ffStr;
+    seed.style.raw_style_params.font_family = ffStr;
+    seed.raw_style_params.font_family = ffStr;
+  }
+  return seed;
+}
+
 module.exports = {
   DEFAULT_CLOUD_BASE,
   CLOUD_MIRRORS,
@@ -2215,6 +2414,9 @@ module.exports = {
   classifyCloudItem,
   fetchCloudCatalog,
   resolveCloudItem,
+  saveCloudSubtitleOverride,
+  loadCloudSubtitleOverride,
+  applySubtitleStyleOverrideToItem,
   ensureCloudEngineScripts,
   resolveCloudPlan,
   convertCloudStyleToSubtitleConfig,

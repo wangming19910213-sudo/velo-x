@@ -364,7 +364,7 @@ rl.on('line', async (line) => {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'velox-mcp', version: '0.16.73' }
+          serverInfo: { name: 'velox-mcp', version: '0.16.82' }
         }
       });
     }

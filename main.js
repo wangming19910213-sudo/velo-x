@@ -178,6 +178,19 @@ const DEFAULT_FLOW_BRIDGE = {
   replyTemplate: 'Google Flow {mediaType}已生成并同步到云端目录（{folder}），文件名：{filename}，请去该目录核对并继续下一步。'
 };
 
+const DEFAULT_GOOGLE_CLOUD_ACCOUNTS = [
+  {
+    id: 'gc_primary',
+    label: '软件主邮箱',
+    email: '',
+    partition: 'persist:velox_google_primary',
+    sheetUrl: '',
+    driveFolderUrl: '',
+    isPrimary: true,
+    lastLoginAt: 0
+  }
+];
+
 const DEFAULT_STATE = {
   settings: {
     maxActiveSessions: 20,
@@ -214,6 +227,7 @@ const DEFAULT_STATE = {
     memberCooldownMinutes: 10
   },
   cloudProfiles: DEFAULT_CLOUD_PROFILES,
+  googleCloudAccounts: DEFAULT_GOOGLE_CLOUD_ACCOUNTS,
   groups: [
     { id: 'all', name: '全部组员' },
     { id: 'ops-a', name: 'A组' },
@@ -281,13 +295,31 @@ const DEFAULT_STATE = {
   ]
 };
 
+function normalizeGoogleCloudAccounts(rawList) {
+  const list = Array.isArray(rawList) && rawList.length > 0
+    ? rawList.filter((x) => x && x.id).map((x) => ({
+        id: String(x.id),
+        label: String(x.label || x.email || 'Google 邮箱'),
+        email: String(x.email || '').trim(),
+        partition: String(x.partition || `persist:velox_google_${x.id}`),
+        sheetUrl: String(x.sheetUrl || '').trim(),
+        driveFolderUrl: String(x.driveFolderUrl || '').trim(),
+        isPrimary: Boolean(x.isPrimary),
+        lastLoginAt: Number(x.lastLoginAt || 0)
+      }))
+    : DEFAULT_GOOGLE_CLOUD_ACCOUNTS.map((x) => ({ ...x }));
+  if (!list.some((x) => x.isPrimary)) list[0].isPrimary = true;
+  return list;
+}
+
 function normalizeMemberCloud(c) {
-  if (!c) return { mode: 'auto', profileId: '', sheetUrl: '', appsScriptUrl: '', driveFolderUrl: '', lastSyncTime: '' };
+  if (!c) return { mode: 'auto', profileId: '', googleAccountId: '', sheetUrl: '', appsScriptUrl: '', driveFolderUrl: '', lastSyncTime: '' };
   let mode = c.mode;
   if (!mode) mode = c.useGlobal === false ? 'custom' : 'auto';
   return {
     mode,
     profileId: c.profileId || '',
+    googleAccountId: String(c.googleAccountId || ''),
     sheetUrl: c.sheetUrl || '',
     appsScriptUrl: c.appsScriptUrl || '',
     driveFolderUrl: c.driveFolderUrl || '',
@@ -388,6 +420,7 @@ function mergeDefaultState(raw) {
       blockedCount: Number(raw.dailyStats?.blockedCount || 0)
     },
     cloudProfiles,
+    googleCloudAccounts: normalizeGoogleCloudAccounts(raw.googleCloudAccounts),
     groups: Array.isArray(raw.groups) && raw.groups.length ? raw.groups : DEFAULT_STATE.groups,
     templates: Array.isArray(raw.templates) && raw.templates.length ? raw.templates : DEFAULT_TEMPLATES,
     leader: {
@@ -742,6 +775,156 @@ function openInSharedViewerWindow(url, partition = 'persist:muse_viewer_shared',
   }
 }
 
+let subtitleCloudWindow = null;
+let pendingSubtitleCloudTabs = [];
+const SUBTITLE_CLOUD_PARTITION = 'persist:velox_subtitle_cloud';
+
+function openInSubtitleCloudWindow(url, title = '') {
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  const tabPayload = { url, partition: SUBTITLE_CLOUD_PARTITION, title: title || '🎨 专属字幕与特效库', isSubtitleCloudWindow: true };
+
+  if (!subtitleCloudWindow || subtitleCloudWindow.isDestroyed()) {
+    pendingSubtitleCloudTabs = [tabPayload];
+    subtitleCloudWindow = new BrowserWindow({
+      width: 1440,
+      height: 920,
+      minWidth: 1000,
+      minHeight: 680,
+      backgroundColor: '#0d1117',
+      title: '🎨 Velo X 智能压制 · 专属字幕库固定浏览器（本地修改永久记忆）',
+      icon: fs.existsSync(APP_ICON_PATH) ? APP_ICON_PATH : undefined,
+      webPreferences: {
+        preload: path.join(__dirname, 'viewer-preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        webviewTag: true
+      }
+    });
+
+    subtitleCloudWindow.loadFile(path.join(__dirname, 'renderer', 'viewer.html'));
+    subtitleCloudWindow.webContents.once('did-finish-load', () => {
+      pendingSubtitleCloudTabs.forEach((t) => {
+        if (subtitleCloudWindow && !subtitleCloudWindow.isDestroyed()) {
+          subtitleCloudWindow.webContents.send('viewer:open-tab', t);
+        }
+      });
+      pendingSubtitleCloudTabs = [];
+    });
+    subtitleCloudWindow.on('closed', async () => {
+      try {
+        const ses = session.fromPartition(SUBTITLE_CLOUD_PARTITION);
+        if (ses && ses.cookies && typeof ses.cookies.flushStore === 'function') {
+          await ses.cookies.flushStore().catch(() => {});
+        }
+      } catch (_) {}
+      subtitleCloudWindow = null;
+      pendingSubtitleCloudTabs = [];
+    });
+  } else {
+    if (subtitleCloudWindow.isMinimized()) subtitleCloudWindow.restore();
+    subtitleCloudWindow.show();
+    subtitleCloudWindow.focus();
+    if (subtitleCloudWindow.webContents.isLoading()) {
+      pendingSubtitleCloudTabs.push(tabPayload);
+    } else {
+      subtitleCloudWindow.webContents.send('viewer:open-tab', tabPayload);
+    }
+  }
+}
+
+const memberPopoutWindows = new Map();
+let popoutCascadeIndex = 0;
+
+function broadcastMusePopoutState() {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const openIds = [];
+      for (const [id, win] of memberPopoutWindows.entries()) {
+        if (win && !win.isDestroyed()) openIds.push(id);
+        else memberPopoutWindows.delete(id);
+      }
+      mainWindow.webContents.send('muse:popoutChanged', { openIds });
+    }
+  } catch (_) {}
+}
+
+function openMemberPopoutWindow(payload = {}) {
+  const id = String(payload.id || '').trim();
+  const url = String(payload.url || 'https://muse.ai').trim();
+  const partition = String(payload.partition || (id ? `persist:muse_${id}` : 'persist:muse_viewer_shared')).trim();
+  const name = String(payload.name || id || 'Muse 组员').trim();
+  const groupName = String(payload.groupName || '').trim();
+  if (!id || !/^https?:\/\//i.test(url)) return { ok: false, error: '无效的组员参数或网址' };
+
+  const existing = memberPopoutWindows.get(id);
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized()) existing.restore();
+    existing.show();
+    existing.focus();
+    return { ok: true, reused: true, id };
+  }
+
+  let xPos;
+  let yPos;
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const b = mainWindow.getBounds();
+      const offset = (popoutCascadeIndex % 7) * 34;
+      popoutCascadeIndex += 1;
+      xPos = Math.max(20, b.x + 70 + offset);
+      yPos = Math.max(20, b.y + 50 + offset);
+    }
+  } catch (_) {}
+
+  const win = new BrowserWindow({
+    width: 1180,
+    height: 820,
+    minWidth: 720,
+    minHeight: 520,
+    ...(Number.isFinite(xPos) && Number.isFinite(yPos) ? { x: xPos, y: yPos } : {}),
+    backgroundColor: '#0d1117',
+    title: `👤 ${name}${groupName ? ` (${groupName})` : ''} - Velo X 独立窗口`,
+    icon: fs.existsSync(APP_ICON_PATH) ? APP_ICON_PATH : undefined,
+    webPreferences: {
+      preload: path.join(__dirname, 'viewer-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webviewTag: true
+    }
+  });
+
+  memberPopoutWindows.set(id, win);
+  win.loadFile(path.join(__dirname, 'renderer', 'member-window.html'));
+  win.webContents.once('did-finish-load', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('muse:init-member-window', {
+        id,
+        name,
+        groupName,
+        url,
+        partition,
+        driveUrl: String(payload.driveUrl || ''),
+        sheetUrl: String(payload.sheetUrl || ''),
+        googlePartition: String(payload.googlePartition || partition)
+      });
+    }
+  });
+
+  win.on('closed', async () => {
+    memberPopoutWindows.delete(id);
+    try {
+      const ses = session.fromPartition(partition);
+      if (ses && ses.cookies && typeof ses.cookies.flushStore === 'function') {
+        await ses.cookies.flushStore().catch(() => {});
+      }
+    } catch (_) {}
+    broadcastMusePopoutState();
+  });
+
+  broadcastMusePopoutState();
+  return { ok: true, reused: false, id };
+}
+
 function resolvePartitionFromContents(contents) {
   try {
     const sp = contents.session && contents.session.getStoragePath ? contents.session.getStoragePath() : '';
@@ -838,19 +1021,20 @@ app.on('web-contents-created', (_event, contents) => {
   } catch (_) {}
 
   if (contents.getType() === 'webview') {
-
     contents.setWindowOpenHandler(({ url }) => {
-      if (url && /^https?:\/\//i.test(url)) {
+      if (url && /^https?:\/\/|^about:blank/i.test(url)) {
         const currentPart = resolvePartitionFromContents(contents);
-        const isAuthPopup =
-          /auth\.openai\.com|accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|chatgpt\.com\/auth/i.test(url);
-        // ChatGPT / Flow 分区的登录授权弹窗必须保留在同一分区并允许原生弹窗（保持 window.opener 回调），绝不能切去组长分区
-        if (isAuthPopup && (currentPart.includes('chatgpt') || currentPart.includes('flow') || currentPart.includes('google_master') || currentPart.includes('elevenlabs'))) {
+        const isAuthOrBindPopup =
+          /^about:blank/i.test(url) ||
+          /auth\.openai\.com|accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|chatgpt\.com\/auth|oauth2?|authorize|\/connect\/google|\/auth\/google|consent|docs\.google\.com\/picker|drive\.google\.com\/.*picker|integrations?\/google/i.test(url);
+
+        // 允许所有原生 OAuth / Google Drive / Google Sheets 绑定授权弹窗在同一分区打开（保留 window.opener 回调，彻底解决 Muse 组员无法在软件内绑定云端与表格的问题！）
+        if (isAuthOrBindPopup) {
           return {
             action: 'allow',
             overrideBrowserWindowOptions: {
-              width: 540,
-              height: 700,
+              width: 620,
+              height: 740,
               autoHideMenuBar: true,
               webPreferences: {
                 partition: currentPart,
@@ -860,14 +1044,30 @@ app.on('web-contents-created', (_event, contents) => {
             }
           };
         }
+
         const curState = loadState();
-        const useLeaderGoogle = curState?.settings?.shareLeaderGoogleForViewer !== false;
-        const leaderId = curState?.leader?.id || 'leader-main';
-        const part =
-          useLeaderGoogle && isGoogleWorkspaceUrl(url) && !currentPart.includes('chatgpt') && !currentPart.includes('flow')
-            ? `persist:muse_${leaderId}`
-            : currentPart;
-        openInSharedViewerWindow(url, part);
+        const isMuseMemberPart = currentPart.startsWith('persist:muse_');
+        let targetPart = currentPart;
+        if (isGoogleWorkspaceUrl(url) && isMuseMemberPart) {
+          // 按该组员绑定的 Google 邮箱分区打开云端/表格大屏窗（默认走软件主邮箱！）
+          const memberId = currentPart.replace(/^persist:muse_/, '');
+          const acc = (curState?.accounts || []).find((a) => a.id === memberId);
+          const gcList = normalizeGoogleCloudAccounts(curState?.googleCloudAccounts);
+          const primaryGc = gcList.find((g) => g.isPrimary) || gcList[0];
+          const chosenGcId = String(acc?.cloud?.googleAccountId || '').trim();
+          if (chosenGcId === 'self') {
+            targetPart = currentPart;
+          } else if (chosenGcId && chosenGcId !== 'primary') {
+            const exactGc = gcList.find((g) => g.id === chosenGcId);
+            targetPart = exactGc ? exactGc.partition : (primaryGc ? primaryGc.partition : currentPart);
+          } else if (primaryGc && primaryGc.partition) {
+            targetPart = primaryGc.partition;
+          } else if (curState?.settings?.shareLeaderGoogleForViewer !== false) {
+            const leaderId = curState?.leader?.id || 'leader-main';
+            targetPart = `persist:muse_${leaderId}`;
+          }
+        }
+        openInSharedViewerWindow(url, targetPart);
       }
       return { action: 'deny' };
     });
@@ -1106,7 +1306,7 @@ function createWindow() {
 }
 
 
-// ===== 🔐 本地加密账号密码库 & KeePass (.kdbx / .xml) IPC（严禁暴露给 MCP / 本地 HTTP / 手机远控）=====
+// ===== 🔐 本地加密账号密码库 & KeePass (.kdbx / .xml) IPC（严禁暴露给 MCP / 本地 HTTP）=====
 ipcMain.handle('vault:getState', () => {
   try { return accountVault.getState(); } catch (err) { return { ok: false, error: err.message || String(err) }; }
 });
@@ -1368,11 +1568,11 @@ ipcMain.handle('vault:checkSlotHealth', async (_e, payload = {}) => {
         if (probeRes && probeRes.kind === 'ok') {
           const cr = Number.isFinite(Number(probeRes.credits)) ? Number(probeRes.credits) : null;
           const nr = Number(probeRes.nextRefreshAt) > Date.now() ? Number(probeRes.nextRefreshAt) : 0;
-          if (cr !== null && cr < 3) {
+          if (cr !== null && cr < 10) {
             return {
               ok: true, healthy: false, code: 'quota_exceeded',
               flowCredits: cr, nextRefreshAt: nr, email: probeRes.email || '',
-              reason: `Flow 积分不足（仅剩 ${cr} 点）`, cookieCount: gCookies.length
+              reason: `Flow 积分不足（仅剩 ${cr} 点，最低需 10 点）`, cookieCount: gCookies.length
             };
           }
           return {
@@ -1594,6 +1794,185 @@ async function extractElevenLabsBearerFromPartition(partitionName) {
   }
   return '';
 }
+
+// ==================== 📧 软件主邮箱 & 多邮箱 Google 云端/表格绑定引擎 (v0.16.82) ====================
+const GOOGLE_COOKIE_DOMAIN_RE = /(^|\.)(google\.com|googleapis\.com|googleusercontent\.com|gstatic\.com)$/i;
+
+async function syncGoogleCookiesBetweenPartitions(sourcePartition, targetPartition) {
+  const srcPart = String(sourcePartition || '').trim();
+  const dstPart = String(targetPartition || '').trim();
+  if (!srcPart || !dstPart) return { ok: false, error: '缺少源分区或目标分区' };
+  if (srcPart === dstPart) return { ok: true, copied: 0, samePartition: true };
+  try {
+    const srcSes = session.fromPartition(srcPart);
+    const dstSes = session.fromPartition(dstPart);
+    const allSrc = await srcSes.cookies.get({});
+    const googleCookies = allSrc.filter((c) => GOOGLE_COOKIE_DOMAIN_RE.test(String(c.domain || '').replace(/^\.+/, '')));
+    if (googleCookies.length === 0) {
+      return { ok: false, error: '所选 Google 邮箱尚未登录（请先点「🌐 登录邮箱」完成登录）' };
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const hasAuth = googleCookies.some((c) => /^(SID|__Secure-1PSID|__Secure-3PSID|SAPISID|HSID|SSID)$/i.test(c.name) && (!c.expirationDate || Number(c.expirationDate) > nowSec + 30));
+    if (!hasAuth) {
+      return { ok: false, error: '所选 Google 邮箱登录态已过期，请先重新登录该邮箱' };
+    }
+
+    // 仅清理目标分区旧的 Google 域 Cookie（100% 保留 Muse AI 等其他站点登录态，绝不掉 Muse 登录！）
+    const dstExisting = await dstSes.cookies.get({});
+    for (const oc of dstExisting) {
+      const host = String(oc.domain || '').replace(/^\.+/, '');
+      if (!host || !GOOGLE_COOKIE_DOMAIN_RE.test(host)) continue;
+      const u = `${oc.secure ? 'https' : 'http'}://${host}${oc.path || '/'}`;
+      await dstSes.cookies.remove(u, oc.name).catch(() => {});
+    }
+
+    let copied = 0;
+    for (const c of googleCookies) {
+      const name = String(c.name || '').trim();
+      if (!name) continue;
+      const rawDomain = String(c.domain || '').trim();
+      const cleanHost = rawDomain.replace(/^\.+/, '');
+      if (!cleanHost) continue;
+      const isHostPrefix = name.startsWith('__Host-');
+      const isSecurePrefix = name.startsWith('__Secure-');
+      const cookiePath = isHostPrefix ? '/' : (c.path || '/');
+      const secureFlag = isHostPrefix || isSecurePrefix ? true : Boolean(c.secure ?? true);
+      const scheme = secureFlag ? 'https' : 'http';
+      const details = {
+        url: `${scheme}://${cleanHost}${cookiePath}`,
+        name,
+        value: String(c.value ?? ''),
+        path: cookiePath,
+        secure: secureFlag,
+        httpOnly: Boolean(c.httpOnly ?? false)
+      };
+      if (c.sameSite && ['no_restriction', 'lax', 'strict'].includes(String(c.sameSite).toLowerCase())) {
+        details.sameSite = String(c.sameSite).toLowerCase();
+      }
+      if (!isHostPrefix && !c.hostOnly && rawDomain.startsWith('.')) {
+        details.domain = rawDomain;
+      }
+      if (!c.session && c.expirationDate && Number.isFinite(Number(c.expirationDate))) {
+        details.expirationDate = Number(c.expirationDate);
+      }
+      try {
+        await dstSes.cookies.set(details);
+        copied += 1;
+      } catch (_) {}
+    }
+    if (dstSes.cookies && typeof dstSes.cookies.flushStore === 'function') {
+      await dstSes.cookies.flushStore().catch(() => {});
+    }
+    return { ok: copied > 0, copied };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+}
+
+ipcMain.handle('googleCloud:checkStatus', async (_e, payload = {}) => {
+  try {
+    const part = String(payload.partition || '').trim();
+    if (!part) return { ok: true, loggedIn: false };
+    const ses = session.fromPartition(part);
+    const all = await ses.cookies.get({});
+    const nowSec = Math.floor(Date.now() / 1000);
+    const loggedIn = all.some((c) =>
+      GOOGLE_COOKIE_DOMAIN_RE.test(String(c.domain || '').replace(/^\.+/, '')) &&
+      /^(SID|__Secure-1PSID|__Secure-3PSID|SAPISID)$/i.test(c.name) &&
+      (!c.expirationDate || Number(c.expirationDate) > nowSec + 30)
+    );
+    return { ok: true, loggedIn };
+  } catch (err) {
+    return { ok: false, loggedIn: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('googleCloud:openLoginWindow', async (_e, payload = {}) => {
+  try {
+    const part = String(payload.partition || 'persist:velox_google_primary').trim();
+    const accId = String(payload.accountId || '').trim();
+    const label = String(payload.label || 'Google 主邮箱').trim();
+    const startUrl = String(payload.startUrl || 'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fdrive.google.com%2Fdrive%2Fmy-drive').trim();
+    const win = new BrowserWindow({
+      width: 1120,
+      height: 780,
+      title: `📧 Google 邮箱登录与云端授权（${label}）`,
+      webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
+    });
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (url && /^https?:\/\//i.test(url)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 620, height: 740,
+            webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
+          }
+        };
+      }
+      return { action: 'deny' };
+    });
+
+    let detectedEmail = '';
+    const tryDetectEmail = async () => {
+      if (win.isDestroyed()) return;
+      try {
+        const em = await win.webContents.executeJavaScript(`(() => {
+          try {
+            const re = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/;
+            const G = window.WIZ_global_data;
+            if (G && typeof G.oPEP7c === 'string' && re.test(G.oPEP7c)) return G.oPEP7c.match(re)[0];
+            const ariaEls = Array.from(document.querySelectorAll('a[aria-label*="@"], button[aria-label*="@"], [data-email]'));
+            for (const el of ariaEls) {
+              const s = (el.getAttribute('data-email') || el.getAttribute('aria-label') || '');
+              const m = s.match(re);
+              if (m) return m[0];
+            }
+          } catch (_) {}
+          return '';
+        })()`, true).catch(() => '');
+        if (em && em.includes('@')) detectedEmail = em;
+      } catch (_) {}
+    };
+
+    win.webContents.on('did-finish-load', () => { setTimeout(tryDetectEmail, 900); });
+    win.webContents.on('did-navigate', () => { setTimeout(tryDetectEmail, 900); });
+    win.loadURL(startUrl);
+
+    win.on('closed', async () => {
+      let loggedIn = false;
+      try {
+        const ses = session.fromPartition(part);
+        if (ses.cookies && typeof ses.cookies.flushStore === 'function') {
+          await ses.cookies.flushStore().catch(() => {});
+        }
+        const all = await ses.cookies.get({});
+        const nowSec = Math.floor(Date.now() / 1000);
+        loggedIn = all.some((c) =>
+          GOOGLE_COOKIE_DOMAIN_RE.test(String(c.domain || '').replace(/^\.+/, '')) &&
+          /^(SID|__Secure-1PSID|__Secure-3PSID|SAPISID)$/i.test(c.name) &&
+          (!c.expirationDate || Number(c.expirationDate) > nowSec + 30)
+        );
+      } catch (_) {}
+      try {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('googleCloud:loginWindowClosed', {
+            accountId: accId,
+            partition: part,
+            email: detectedEmail,
+            loggedIn
+          });
+        }
+      } catch (_) {}
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('googleCloud:syncToMember', async (_e, payload = {}) => {
+  return await syncGoogleCookiesBetweenPartitions(payload.sourcePartition, payload.targetPartition);
+});
 
 ipcMain.handle('elevenlabs:openLoginWindow', async (_e, payload = {}) => {
   try {
@@ -1943,7 +2322,7 @@ ipcMain.handle('vault:exportKeePassFile', async (_e, payload = {}) => {
 });
 
 
-// ===== ⚡ GPU 硬件编码探测 & 🐛 用户问题反馈后台提交 IPC (v0.16.73) =====
+// ===== ⚡ GPU 硬件编码探测 & 🐛 用户问题反馈后台提交 IPC (v0.16.82) =====
 const BUILTIN_FEEDBACK_ENDPOINT = 'https://script.google.com/macros/s/AKfycbwNqZT32StyluSXQYsRda6ohPit2dq11Sv8xAp5ADDfV9czkNqRCp8o5V_OiDSdfyE4cg/exec';
 const BUILTIN_FEEDBACK_SECRET = 'VELOX_FB_2026';
 
@@ -2103,6 +2482,39 @@ ipcMain.handle('viewer:openUrl', (_event, payload) => {
   }
   return { ok: true };
 });
+ipcMain.handle('viewer:openSubtitleCloud', (_event, payload) => {
+  if (payload && payload.url) {
+    openInSubtitleCloudWindow(payload.url, payload.title);
+  }
+  return { ok: true };
+});
+ipcMain.handle('muse:openMemberWindow', (_event, payload) => {
+  return openMemberPopoutWindow(payload || {});
+});
+ipcMain.handle('muse:closeMemberWindow', (_event, payload = {}) => {
+  const id = String(payload.id || '').trim();
+  const win = memberPopoutWindows.get(id);
+  if (win && !win.isDestroyed()) win.close();
+  memberPopoutWindows.delete(id);
+  broadcastMusePopoutState();
+  return { ok: true };
+});
+ipcMain.handle('muse:listPopoutWindows', () => {
+  const openIds = [];
+  for (const [id, win] of memberPopoutWindows.entries()) {
+    if (win && !win.isDestroyed()) openIds.push(id);
+    else memberPopoutWindows.delete(id);
+  }
+  return { ok: true, openIds };
+});
+ipcMain.handle('muse:togglePopoutAlwaysOnTop', (_event, payload = {}) => {
+  const id = String(payload.id || '').trim();
+  const win = memberPopoutWindows.get(id);
+  if (!win || win.isDestroyed()) return { ok: false, alwaysOnTop: false };
+  const next = !win.isAlwaysOnTop();
+  win.setAlwaysOnTop(next);
+  return { ok: true, alwaysOnTop: next };
+});
 
 ipcMain.handle('viewer:pickCloudStyle', async (_event, payload = {}) => {
   const code = String(payload.code || '').trim().toUpperCase();
@@ -2147,8 +2559,29 @@ ipcMain.handle('viewer:pickCloudStyle', async (_event, payload = {}) => {
         info.name = `云端方案 ${code}`;
       } catch (_) {}
     } else if (/^(?:[SOEPMR]-\d+|C-[A-Z0-9]+)/i.test(code)) {
+      const hasCustomMod = Boolean(
+        (payload.customOverride && typeof payload.customOverride === 'object' && Object.keys(payload.customOverride).length > 0) ||
+        (payload.customItem && typeof payload.customItem === 'object')
+      );
+      if (hasCustomMod && typeof cloudSvc.saveCloudSubtitleOverride === 'function') {
+        const ovToSave = {
+          ...(payload.customOverride && typeof payload.customOverride === 'object' ? payload.customOverride : {}),
+          ...(payload.customItem && typeof payload.customItem === 'object' ? { fullCustomItem: payload.customItem } : {})
+        };
+        cloudSvc.saveCloudSubtitleOverride(cacheDir, baseUrl, code, ovToSave);
+        info.customOverride = ovToSave;
+        info.hasCustomMod = true;
+      } else if (payload.clearOverride && typeof cloudSvc.saveCloudSubtitleOverride === 'function') {
+        cloudSvc.saveCloudSubtitleOverride(cacheDir, baseUrl, code, null);
+      } else if (typeof cloudSvc.loadCloudSubtitleOverride === 'function') {
+        const savedOv = cloudSvc.loadCloudSubtitleOverride(cacheDir, baseUrl, code);
+        if (savedOv) {
+          info.customOverride = savedOv;
+          info.hasCustomMod = true;
+        }
+      }
       try {
-        const itemRes = await cloudSvc.resolveCloudItem(baseUrl, code, cacheDir);
+        const itemRes = await cloudSvc.resolveCloudItem(baseUrl, code, cacheDir, { forceRefresh: Boolean(payload.forceRefresh) });
         info.slotType = itemRes.slotType;
         info.name = itemRes.item?.name || itemRes.item?.title || code;
         info.category = itemRes.item?.category || '';
@@ -4116,7 +4549,6 @@ ipcMain.handle('videokit:scanWatchNow', async (_event, payload = {}) => {
 });
 
 app.on('before-quit', () => {
-  stopCloudflaredTunnel();
   if (vkWatchTimer) clearInterval(vkWatchTimer);
   if (vkServerProc && !vkServerProc.killed) {
     try { vkServerProc.kill(); } catch (_) {}
@@ -4139,7 +4571,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.73)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.82)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -4163,16 +4595,6 @@ function loadStudioRuntimeSettings() {
     maxConcurrency: 2,
     encoderMode: 'auto',
     whisperAlign: { mode: 'offline', apiKey: '', baseUrl: '', model: '', apiPool: [] },
-    pushAlerts: {
-      enabled: false,
-      barkUrl: '',
-      tgBotToken: '',
-      tgChatId: '',
-      onLeaderMsg: true,
-      onPoolAuth: true,
-      onMemberStalled: true,
-      onStudioDone: true
-    },
     schedules: {
       batchEnabled: false,
       batchTime: '05:30',
@@ -4190,8 +4612,7 @@ function loadStudioRuntimeSettings() {
         maxConcurrency: mc,
         encoderMode: em,
         whisperAlign: { ...defaults.whisperAlign, ...(parsed?.whisperAlign || {}) },
-        pushAlerts: { ...defaults.pushAlerts, ...(parsed?.pushAlerts || {}) },
-        schedules: { ...defaults.schedules, ...(parsed?.schedules || {}) }
+          schedules: { ...defaults.schedules, ...(parsed?.schedules || {}) }
       };
     }
   } catch (_) {}
@@ -4209,11 +4630,7 @@ function saveStudioRuntimeSettings(patch = {}) {
       : (cur.encoderMode || 'auto'),
     whisperAlign: patch.whisperAlign
       ? { ...cur.whisperAlign, ...patch.whisperAlign }
-      : cur.whisperAlign,
-    pushAlerts: patch.pushAlerts
-      ? { ...cur.pushAlerts, ...patch.pushAlerts }
-      : cur.pushAlerts,
-    schedules: patch.schedules
+      : cur.whisperAlign,    schedules: patch.schedules
       ? { ...cur.schedules, ...patch.schedules }
       : cur.schedules
   };
@@ -4223,77 +4640,6 @@ function saveStudioRuntimeSettings(patch = {}) {
   return next;
 }
 
-// ===== 📱 手机锁屏主动推送（Bark / Telegram Bot v0.16.73） =====
-async function sendPushAlertNow(title, body, eventType = 'manual') {
-  return { ok: false, skipped: true, error: '当前为纯本地安全版，已移除手机推送模块' };
-  const cfg = loadStudioRuntimeSettings().pushAlerts || {};
-  if (eventType !== 'test') {
-    if (!cfg.enabled) return { ok: false, skipped: true };
-    if (eventType === 'leaderMsg' && !cfg.onLeaderMsg) return { ok: false, skipped: true };
-    if (eventType === 'poolAuth' && !cfg.onPoolAuth) return { ok: false, skipped: true };
-    if (eventType === 'memberStalled' && !cfg.onMemberStalled) return { ok: false, skipped: true };
-    if (eventType === 'studioDone' && !cfg.onStudioDone) return { ok: false, skipped: true };
-  }
-
-  const results = [];
-  const cleanTitle = String(title || 'Velo X 提醒').slice(0, 120);
-  const cleanBody = String(body || '').slice(0, 800);
-
-  // 1) Bark (iOS)
-  const barkRaw = String(cfg.barkUrl || '').trim();
-  if (barkRaw && /^https?:\/\//i.test(barkRaw)) {
-    try {
-      const base = barkRaw.replace(/\/+$/, '');
-      const resp = await fetch(`${base}/`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify({
-          title: cleanTitle,
-          body: cleanBody,
-          group: 'VeloX',
-          sound: 'minuet'
-        })
-      });
-      if (!resp.ok) {
-        // Fallback to Bark GET URL format
-        const getUrl = `${base}/${encodeURIComponent(cleanTitle)}/${encodeURIComponent(cleanBody)}?group=VeloX`;
-        const r2 = await fetch(getUrl);
-        results.push({ channel: 'bark', ok: r2.ok, status: r2.status });
-      } else {
-        results.push({ channel: 'bark', ok: true, status: resp.status });
-      }
-    } catch (e) {
-      results.push({ channel: 'bark', ok: false, error: e.message });
-    }
-  }
-
-  // 2) Telegram Bot
-  const tgToken = String(cfg.tgBotToken || '').trim();
-  const tgChat = String(cfg.tgChatId || '').trim();
-  if (tgToken && tgChat) {
-    try {
-      const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: tgChat,
-          text: `🔔 ${cleanTitle}
-${cleanBody}`
-        })
-      });
-      const j = await resp.json().catch(() => ({}));
-      results.push({ channel: 'telegram', ok: Boolean(resp.ok && j.ok), error: j?.description || '' });
-    } catch (e) {
-      results.push({ channel: 'telegram', ok: false, error: e.message });
-    }
-  }
-
-  if (results.length === 0) {
-    return { ok: false, error: '尚未配置 Bark URL 或 Telegram Bot Token/Chat ID' };
-  }
-  const anyOk = results.some((r) => r.ok);
-  return { ok: anyOk, results, error: anyOk ? '' : (results.map((r) => `${r.channel}:${r.error || r.status}`).join('; ')) };
-}
 
 function persistStudioQueueToDisk() {
   try {
@@ -4526,7 +4872,7 @@ function runFfmpegLoudnessAndFadeCheck(videoPath, autoFix = false) {
   });
 }
 
-// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.73) =====
+// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.82) =====
 const activeSubRenderJobs = new Map(); // jobId -> { ffmpeg, resolve, reject, win, outPath, totalFrames, pushedFrames }
 
 function resolveLocalFfmpegBinForSubRender() {
@@ -5187,7 +5533,43 @@ async function runStudioJobWorker(nextJob) {
     nextJob.outputPath = outputPath;
 
     // 🎨 Route A: 优先用 Electron 隐藏 Chromium 透明 Canvas + 网站原生引擎 1:1 渲染动态字幕
-    if (task.show_subtitle !== false && ((Array.isArray(task.segments) && task.segments.length > 0) || (task.srtPath && fs.existsSync(task.srtPath)))) {
+    // 压制前统一清洗字幕时间轴（自动修复任何重叠或回跳时间，彻底消除 SEGMENT_OVERLAP 报错）
+    if (Array.isArray(task.segments) && task.segments.length > 0) {
+      const cleanedTaskSegs = [];
+      for (const s of task.segments) {
+        if (!s || !String(s.text || '').trim()) continue;
+        let st = Number(s.start);
+        let en = Number(s.end);
+        if (!Number.isFinite(st) || st < 0) st = cleanedTaskSegs.length > 0 ? cleanedTaskSegs[cleanedTaskSegs.length - 1].end + 0.02 : 0;
+        if (!Number.isFinite(en) || en <= st) en = st + 0.6;
+        let words = Array.isArray(s.words) ? s.words.map((w) => ({ ...w })) : undefined;
+        if (cleanedTaskSegs.length > 0) {
+          const prev = cleanedTaskSegs[cleanedTaskSegs.length - 1];
+          if (st < prev.end - 0.001) {
+            const ov = prev.end - st;
+            const d = Math.max(0.35, Math.min(6.0, en - st));
+            if (ov <= 1.5 && (st - prev.start) >= 0.25) {
+              prev.end = Number(st.toFixed(3));
+            } else {
+              const sh = (prev.end + 0.02) - st;
+              st = prev.end + 0.02;
+              en = Math.max(st + 0.25, en > st ? en : st + d);
+              if (Array.isArray(words)) {
+                words = words.map((w) => {
+                  const ws = Number.isFinite(Number(w.start)) ? Number(w.start) + sh : st;
+                  const we = Number.isFinite(Number(w.end)) ? Number(w.end) + sh : ws + 0.1;
+                  return { ...w, start: Number(Math.max(st, Math.min(en, ws)).toFixed(3)), end: Number(Math.max(st, Math.min(en, Math.max(ws + 0.04, we))).toFixed(3)) };
+                });
+              }
+            }
+          }
+        }
+        cleanedTaskSegs.push({ ...s, start: Number(st.toFixed(3)), end: Number(Math.max(st + 0.15, en).toFixed(3)), text: String(s.text).trim(), ...(words ? { words } : {}) });
+      }
+      task.segments = cleanedTaskSegs;
+    }
+
+        if (task.show_subtitle !== false && ((Array.isArray(task.segments) && task.segments.length > 0) || (task.srtPath && fs.existsSync(task.srtPath)))) {
       try {
         const svc = getCloudWorkbenchService();
         const segsForCanvas = (Array.isArray(task.segments) && task.segments.length > 0)
@@ -5327,27 +5709,10 @@ async function runStudioJobWorker(nextJob) {
     nextJob.status = 'done';
     nextJob.progress = 100;
     nextJob.finishedAt = new Date().toISOString();
-
-    // 若整批压制队列已全部收官，发送手机锁屏主动推送通知
-    const remaining = studioQueue.filter((j) => j.id !== nextJob.id && (j.status === 'queued' || j.status === 'running')).length;
-    if (remaining === 0) {
-      const doneCnt = studioQueue.filter((j) => j.status === 'done').length;
-      const errCnt = studioQueue.filter((j) => j.status === 'error').length;
-      sendPushAlertNow(
-        '🎬 压制批次已完成',
-        `最新成品：${path.basename(outputPath)}（当前队列已完成 ${doneCnt} 条${errCnt ? `，失败 ${errCnt} 条` : ''}）`,
-        'studioDone'
-      ).catch(() => {});
-    }
   } catch (err) {
     nextJob.status = 'error';
     nextJob.error = err.message || String(err);
     nextJob.finishedAt = new Date().toISOString();
-    sendPushAlertNow(
-      '❌ 压制任务失败',
-      `${nextJob.title || nextJob.id}：${String(nextJob.error).slice(0, 120)}`,
-      'studioDone'
-    ).catch(() => {});
   } finally {
     if (reservedOutKey) reservedStudioOutputPaths.delete(reservedOutKey);
     try { if (fs.existsSync(taskJsonPath)) fs.unlinkSync(taskJsonPath); } catch (_) {}
@@ -6220,31 +6585,49 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
     const subCode = String(recipe.subtitleCode || '').trim().toUpperCase();
     const subtitleAdj = (recipe.subtitleAdj && typeof recipe.subtitleAdj === 'object') ? recipe.subtitleAdj : null;
     let cloudRenderMeta = { subCode, rawCloudItem: null, slotType: 'subtitle', localFontFiles: [], subtitleAdj };
+    const explicitSubOv = (recipe.subtitleStyleOverride && typeof recipe.subtitleStyleOverride === 'object' && Object.keys(recipe.subtitleStyleOverride).length > 0)
+      ? recipe.subtitleStyleOverride
+      : null;
     if (subCode) {
       const subRes = await svc.resolveCloudItem(recipe.subtitleUrl || baseUrl, subCode, cacheDir);
+      const savedDiskOv = (!explicitSubOv && typeof svc.loadCloudSubtitleOverride === 'function')
+        ? svc.loadCloudSubtitleOverride(cacheDir, subRes.baseUrl || recipe.subtitleUrl || baseUrl, subCode)
+        : null;
+      const effSubOv = explicitSubOv || savedDiskOv || null;
+      const effectiveRawItem = (effSubOv && typeof svc.applySubtitleStyleOverrideToItem === 'function')
+        ? svc.applySubtitleStyleOverrideToItem(subRes.item || {}, effSubOv)
+        : (subRes.item || null);
       cloudRenderMeta = {
         subCode,
         baseUrl: subRes.baseUrl || recipe.subtitleUrl || baseUrl,
-        rawCloudItem: subRes.item || null,
+        rawCloudItem: effectiveRawItem,
         slotType: subRes.slotType || 'subtitle',
         localFontFiles: subRes.localFontFiles || [],
         subtitleAdj
       };
-      taskData.subtitle = svc.convertCloudStyleToSubtitleConfig(subRes.item, {
+      taskData.subtitle = svc.convertCloudStyleToSubtitleConfig(effectiveRawItem || subRes.item, {
         scriptText: rawScriptHint,
         localFontFiles: subRes.localFontFiles || [],
         forceFont,
         preferCyrillic: true
       });
+      if (effSubOv) {
+        if (effSubOv.color_text) taskData.subtitle.color_text = effSubOv.color_text;
+        if (effSubOv.color_outline) taskData.subtitle.color_outline = effSubOv.color_outline;
+        if (effSubOv.bg_color) { taskData.subtitle.bg_color = effSubOv.bg_color; taskData.subtitle.box_enabled = true; }
+        if (Number(effSubOv.fontsize) >= 24) taskData.subtitle.fontsize = Number(effSubOv.fontsize);
+        if (Number.isFinite(Number(effSubOv.border_width))) taskData.subtitle.border_width = Number(effSubOv.border_width);
+      }
     } else {
       const defaultFont = (forceFont && forceFont !== 'auto') ? forceFont : 'Montserrat';
       taskData.subtitle = {
-        font_family: defaultFont,
-        fontsize: 72,
+        font_family: (explicitSubOv?.font_family) || defaultFont,
+        fontsize: (Number(explicitSubOv?.fontsize) >= 24) ? Number(explicitSubOv.fontsize) : 72,
         bold: true,
-        color_text: '#FFFFFF',
-        color_outline: '#000000',
-        border_width: 4,
+        color_text: explicitSubOv?.color_text || '#FFFFFF',
+        color_outline: explicitSubOv?.color_outline || '#000000',
+        border_width: Number.isFinite(Number(explicitSubOv?.border_width)) ? Number(explicitSubOv.border_width) : 4,
+        ...(explicitSubOv?.bg_color ? { bg_color: explicitSubOv.bg_color, box_enabled: true } : {}),
         shadow_blur: 4,
         pos_y: 0.72,
         anim_in_type: 'fade',
@@ -6522,7 +6905,7 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
   }
 });
 
-// ===== 👁 单帧即时预览 (v0.16.73) =====
+// ===== 👁 单帧即时预览 (v0.16.82) =====
 ipcMain.handle('cloud:pickMultipleFiles', async (_event, payload = {}) => {
   const kind = String(payload.kind || 'video');
   const filtersMap = {
@@ -6651,18 +7034,40 @@ ipcMain.handle('cloud:previewSingleFrame', async (_event, payload = {}) => {
         font_family: (payload.subtitleFontOverride && payload.subtitleFontOverride !== 'auto') ? payload.subtitleFontOverride : 'Montserrat',
         fontsize: 72, bold: true, color_text: '#FFFFFF', color_outline: '#000000', border_width: 4, pos_y: 0.72
       };
+      const explicitPfOv = (recipe.subtitleStyleOverride && typeof recipe.subtitleStyleOverride === 'object' && Object.keys(recipe.subtitleStyleOverride).length > 0)
+        ? recipe.subtitleStyleOverride
+        : null;
       if (subCode) {
         const subRes = await svc.resolveCloudItem(recipe.subtitleUrl || baseUrl, subCode, cacheDir);
-        rawCloudItem = subRes.item || null;
+        const savedDiskPfOv = (!explicitPfOv && typeof svc.loadCloudSubtitleOverride === 'function')
+          ? svc.loadCloudSubtitleOverride(cacheDir, subRes.baseUrl || recipe.subtitleUrl || baseUrl, subCode)
+          : null;
+        const effPfOv = explicitPfOv || savedDiskPfOv || null;
+        rawCloudItem = (effPfOv && typeof svc.applySubtitleStyleOverrideToItem === 'function')
+          ? svc.applySubtitleStyleOverrideToItem(subRes.item || {}, effPfOv)
+          : (subRes.item || null);
         slotType = subRes.slotType || 'subtitle';
         localFontFiles = subRes.localFontFiles || [];
         subBaseUrl = subRes.baseUrl || recipe.subtitleUrl || baseUrl;
-        subCfg = svc.convertCloudStyleToSubtitleConfig(subRes.item, {
+        subCfg = svc.convertCloudStyleToSubtitleConfig(rawCloudItem || subRes.item, {
           scriptText: sampleSegs[0].text,
           localFontFiles,
           forceFont: payload.subtitleFontOverride || 'auto',
           preferCyrillic: true
         });
+        if (effPfOv) {
+          if (effPfOv.color_text) subCfg.color_text = effPfOv.color_text;
+          if (effPfOv.color_outline) subCfg.color_outline = effPfOv.color_outline;
+          if (effPfOv.bg_color) { subCfg.bg_color = effPfOv.bg_color; subCfg.box_enabled = true; }
+          if (Number(effPfOv.fontsize) >= 24) subCfg.fontsize = Number(effPfOv.fontsize);
+          if (Number.isFinite(Number(effPfOv.border_width))) subCfg.border_width = Number(effPfOv.border_width);
+        }
+      } else if (explicitPfOv) {
+        if (explicitPfOv.color_text) subCfg.color_text = explicitPfOv.color_text;
+        if (explicitPfOv.color_outline) subCfg.color_outline = explicitPfOv.color_outline;
+        if (explicitPfOv.bg_color) { subCfg.bg_color = explicitPfOv.bg_color; subCfg.box_enabled = true; }
+        if (Number(explicitPfOv.fontsize) >= 24) subCfg.fontsize = Number(explicitPfOv.fontsize);
+        if (Number.isFinite(Number(explicitPfOv.border_width))) subCfg.border_width = Number(explicitPfOv.border_width);
       }
       let engineScripts = null;
       if (rawCloudItem && typeof svc.ensureCloudEngineScripts === 'function') {
@@ -6836,7 +7241,7 @@ ipcMain.handle('cloud:previewSingleFrame', async (_event, payload = {}) => {
   }
 });
 
-// ===== ⏱ 字幕时间轴预览与微调数据生成 (v0.16.73) =====
+// ===== ⏱ 字幕时间轴预览与微调数据生成 (v0.16.82) =====
 ipcMain.handle('cloud:detectLocalWhisper', async () => {
   try {
     const svc = getCloudWorkbenchService();
@@ -6953,186 +7358,6 @@ ipcMain.handle('cloud:previewAlignedSegments', async (_event, payload = {}) => {
   }
 });
 
-// ===== 🌐 内置一键公网穿透（托管 cloudflared 进程 v0.16.73） =====
-let cloudflaredProc = null;
-let cloudflaredState = { running: false, publicBaseUrl: '', error: '', startedAt: '' };
-
-function resolveCloudflaredBin() {
-  const isWin = process.platform === 'win32';
-  const candidates = isWin
-    ? ['cloudflared.exe', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'cloudflared', 'cloudflared.exe'), 'cloudflared']
-    : ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared', 'cloudflared'];
-  for (const c of candidates) {
-    if (c.includes('/') || c.includes('\\')) {
-      if (fs.existsSync(c)) return c;
-    } else {
-      return c;
-    }
-  }
-  return 'cloudflared';
-}
-
-function stopCloudflaredTunnel() {
-  if (cloudflaredProc && !cloudflaredProc.killed) {
-    try { cloudflaredProc.kill('SIGTERM'); } catch (_) {}
-  }
-  cloudflaredProc = null;
-  cloudflaredState = { running: false, publicBaseUrl: '', error: '', startedAt: '' };
-}
-
-function buildTunnelStatusPayload() {
-  const cfg = ensureLocalControlConfig();
-  const base = cloudflaredState.publicBaseUrl || '';
-  const publicUrl = base ? `${base}/m/${cfg.mobileSecretSlug}` : '';
-  const magicUrl = base ? `${base}/m/${cfg.mobileSecretSlug}?token=${encodeURIComponent(cfg.token)}` : '';
-  return {
-    ok: true,
-    ...cloudflaredState,
-    publicUrl,
-    magicUrl
-  };
-}
-
-ipcMain.handle('mobileTunnel:status', () => buildTunnelStatusPayload());
-
-ipcMain.handle('mobileTunnel:stop', () => {
-  stopCloudflaredTunnel();
-  return buildTunnelStatusPayload();
-});
-
-ipcMain.handle('mobileTunnel:start', async () => {
-  return { ok: false, running: false, error: '当前为纯本地安全版，已移除公网穿透与手机远程模块' };
-  // disabled below
-
-  const cfg = ensureLocalControlConfig();
-  // 自动开启移动端 H5 入口（若尚未启用）
-  if (!cfg.mobileEnabled) {
-    const st = loadState();
-    st.localControl = { ...cfg, mobileEnabled: true };
-    localControlConfig = { ...st.localControl };
-    writeLocalControlConfigFile(localControlConfig);
-    saveState(st);
-    startLocalControlServer();
-  }
-  if (cloudflaredProc && !cloudflaredProc.killed && cloudflaredState.publicBaseUrl) {
-    return buildTunnelStatusPayload();
-  }
-  stopCloudflaredTunnel();
-
-  const bin = resolveCloudflaredBin();
-  const { spawn } = require('child_process');
-  return await new Promise((resolve) => {
-    let resolved = false;
-    let errBuf = '';
-    const finish = (okOverride) => {
-      if (resolved) return;
-      resolved = true;
-      clearTimeout(timer);
-      const out = buildTunnelStatusPayload();
-      if (okOverride === false) out.ok = false;
-      resolve(out);
-    };
-
-    const timer = setTimeout(() => {
-      if (!cloudflaredState.publicBaseUrl) {
-        cloudflaredState.error = '启动公网隧道超时，请检查网络或确认已安装 cloudflared（Mac 可运行 brew install cloudflared）';
-        stopCloudflaredTunnel();
-        finish(false);
-      }
-    }, 25000);
-
-    try {
-      const proc = spawn(bin, ['tunnel', '--url', `http://127.0.0.1:${cfg.port}`], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true
-      });
-      cloudflaredProc = proc;
-      cloudflaredState = { running: true, publicBaseUrl: '', error: '', startedAt: new Date().toISOString() };
-
-      const handleChunk = (chunk) => {
-        const s = String(chunk || '');
-        errBuf = (errBuf + s).slice(-1200);
-        const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-        if (m && m[0] && !cloudflaredState.publicBaseUrl) {
-          cloudflaredState.publicBaseUrl = m[0].replace(/\/+$/, '');
-          cloudflaredState.error = '';
-          finish(true);
-        }
-      };
-
-      proc.stdout?.on('data', handleChunk);
-      proc.stderr?.on('data', handleChunk);
-      proc.on('error', (err) => {
-        cloudflaredState.error = err.code === 'ENOENT'
-          ? '未检测到 cloudflared，请先在终端运行 brew install cloudflared 安装一次'
-          : (err.message || String(err));
-        cloudflaredState.running = false;
-        finish(false);
-      });
-      proc.on('exit', (code) => {
-        if (cloudflaredProc === proc) {
-          cloudflaredProc = null;
-          cloudflaredState.running = false;
-          if (!cloudflaredState.publicBaseUrl) {
-            cloudflaredState.error = `cloudflared 已退出 (code=${code}): ${errBuf.slice(-180)}`;
-            finish(false);
-          }
-        }
-      });
-    } catch (e) {
-      cloudflaredState.error = e.message || String(e);
-      finish(false);
-    }
-  });
-});
-
-// ===== 🔔 手机锁屏主动推送告警 IPC (Bark / Telegram) =====
-ipcMain.handle('push:getConfig', () => ({ ok: true, config: loadStudioRuntimeSettings().pushAlerts }));
-ipcMain.handle('push:saveConfig', (_event, payload = {}) => {
-  const saved = saveStudioRuntimeSettings({ pushAlerts: payload || {} });
-  return { ok: true, config: saved.pushAlerts };
-});
-ipcMain.handle('push:test', async () => {
-  return await sendPushAlertNow('Velo X 测试告警', `连接成功！当前时间：${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`, 'test');
-});
-ipcMain.handle('push:notify', async (_event, payload = {}) => {
-  return await sendPushAlertNow(payload.title || 'Velo X 提醒', payload.body || '', payload.eventType || 'manual');
-});
-
-// ===== 🧹 缓存与磁盘空间一键管家 (v0.16.73) =====
-function getCacheBucketDirs() {
-  const ud = app.getPath('userData');
-  const cs = CLOUD_STYLE_CACHE_DIR();
-  return [
-    { key: 'cloudMedia', label: '云端下载的素材缓存（视频/图/人声）', dir: path.join(ud, 'cloud-media-cache') },
-    { key: 'cloudWebm', label: '云端粒子/边框透明视频 (.webm)', dir: path.join(cs, 'webm') },
-    { key: 'adventAssets', label: '云端字幕贴图与星芒资源', dir: path.join(cs, 'advent-assets') },
-    { key: 'tempStudio', label: '临时压制工作文件', dir: path.join(app.getPath('temp'), 'velox-studio-jobs') }
-  ];
-}
-
-function scanDirBytesAndCount(dirPath) {
-  let bytes = 0;
-  let files = 0;
-  const walk = (d) => {
-    if (!d || !fs.existsSync(d)) return;
-    let ents = [];
-    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch (_) { return; }
-    for (const ent of ents) {
-      const full = path.join(d, ent.name);
-      try {
-        if (ent.isDirectory()) walk(full);
-        else if (ent.isFile()) {
-          bytes += fs.statSync(full).size || 0;
-          files += 1;
-        }
-      } catch (_) {}
-    }
-  };
-  walk(dirPath);
-  return { bytes, files };
-}
-
 ipcMain.handle('cache:getStats', () => {
   const buckets = getCacheBucketDirs().map((b) => {
     const stat = scanDirBytesAndCount(b.dir);
@@ -7176,7 +7401,7 @@ ipcMain.handle('cache:clean', (_event, payload = {}) => {
   return { ok: true, removedFiles, freedBytes };
 });
 
-// ===== 💾 配置与收藏全量一键同步备份 / 恢复 (v0.16.73) =====
+// ===== 💾 配置与收藏全量一键同步备份 / 恢复 (v0.16.82) =====
 ipcMain.handle('configBackup:exportAll', async () => {
   try {
     const res = await dialog.showSaveDialog(mainWindow, {
@@ -7408,7 +7633,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.73 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.82 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -7471,7 +7696,7 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.73: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 🤖 Velo X v0.16.82: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
  * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
@@ -7489,7 +7714,6 @@ const DEFAULT_LOCAL_CONTROL_PERMISSIONS = {
   poolAction: false,       // 管理共享号池状态/冷却（高风险·默认关闭）
   studioRender: true,      // 启动压制任务、重试与续跑 (/api/studio/render, /retry, /resume)
   studioClear: false,      // 清空压制队列（高风险·默认关闭）
-  mobileControl: true,     // 移动端扩展接口（/api/mobile/*）
   readMuseMedia: true,     // 扫描组员/组长对话框中的视频与图片列表
   downloadMuseMedia: true, // 下载组员/组长对话框中制作完成的视频与图片
   elevenlabsTts: true,     // 调用 ElevenLabs 配音预设、查额度与生成音频
@@ -7512,7 +7736,6 @@ let localControlConfig = {
   token: '',
   paused: false,
   rateLimitPer5Min: 3,
-  bypassPermsForMobileH5: true,
   permissions: { ...DEFAULT_LOCAL_CONTROL_PERMISSIONS }
 };
 let localControlServerStatus = {
@@ -7570,44 +7793,9 @@ function writeLocalControlConfigFile(cfgObj) {
   } catch (_) {}
 }
 
-function sanitizeSecretSlug(raw) {
-  const cleaned = String(raw || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
-  return cleaned.length >= 4 ? cleaned.slice(0, 32) : ('m_' + cryptoRandomHex(4));
-}
-
-function getNetworkHints(port, slug) {
-  const tailscaleIps = [];
-  const lanIps = [];
-  try {
-    const nets = os.networkInterfaces();
-    for (const ifName of Object.keys(nets)) {
-      for (const net of nets[ifName] || []) {
-        if (net.family !== 'IPv4' || net.internal) continue;
-        const ip = net.address;
-        const parts = ip.split('.').map(Number);
-        // Tailscale CGNAT range 100.64.0.0/10
-        if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) {
-          tailscaleIps.push(ip);
-        } else {
-          lanIps.push(ip);
-        }
-      }
-    }
-  } catch (_) {}
-  return {
-    tailscaleIps,
-    lanIps,
-    localUrl: `http://127.0.0.1:${port}/m/${slug}`,
-    tailscaleDirectUrls: tailscaleIps.map((ip) => `http://${ip}:${port}/m/${slug}`),
-    lanDirectUrls: lanIps.map((ip) => `http://${ip}:${port}/m/${slug}`),
-    tailscaleServeCmd: `tailscale serve --bg ${port}`,
-    cloudflareCmd: `cloudflared tunnel --url http://127.0.0.1:${port}`
-  };
-}
-
 function ensureLocalControlConfig() {
   try {
-    if (localControlConfig && localControlConfig.token && localControlConfig.mobileSecretSlug) {
+    if (localControlConfig && localControlConfig.token) {
       return localControlConfig;
     }
     let lc = null;
@@ -7626,26 +7814,18 @@ function ensureLocalControlConfig() {
     if (!token) {
       token = 'vx_' + cryptoRandomHex(16);
     }
-    const mobileSecretSlug = sanitizeSecretSlug(lc.mobileSecretSlug);
     localControlConfig = {
       enabled: lc.enabled !== false,
       port: Math.max(1024, Math.min(65535, Number(lc.port) || 17890)),
       token,
       paused: Boolean(lc.paused),
       rateLimitPer5Min: Math.max(1, Math.min(30, Number(lc.rateLimitPer5Min) || 3)),
-      mobileEnabled: Boolean(lc.mobileEnabled),
-      mobileSecretSlug,
-      allowLanBind: Boolean(lc.allowLanBind),
-      bypassPermsForMobileH5: lc.bypassPermsForMobileH5 !== false,
       permissions: normalizeLocalControlPermissions(lc.permissions)
     };
     writeLocalControlConfigFile(localControlConfig);
   } catch (_) {
     if (!localControlConfig.token) {
       localControlConfig.token = 'vx_' + cryptoRandomHex(16);
-    }
-    if (!localControlConfig.mobileSecretSlug) {
-      localControlConfig.mobileSecretSlug = 'm_' + cryptoRandomHex(4);
     }
   }
   return localControlConfig;
@@ -7796,21 +7976,7 @@ function startLocalControlServer() {
     const urlObj = new URL(req.url || '/', `http://127.0.0.1:${cfg.port}`);
     const pathname = urlObj.pathname;
 
-    // 📱 隐秘移动端 H5 控制台入口（仅当 mobileEnabled=true 且路径完全匹配随机隐秘 slug 时才返回页面壳，否则返回 404 隐身）
-    if (false && pathname === `/m/${localControlConfig.mobileSecretSlug}`) {
-      try {
-        const mobFile = path.join(__dirname, 'renderer', 'mobile-console.html');
-        const htmlStr = fs.readFileSync(mobFile, 'utf8');
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store'
-        });
-        res.end(htmlStr);
-      } catch (err) {
-        sendJsonRes(res, 500, { ok: false, error: '移动端页面加载失败' });
-      }
-      return;
-    }
+    
 
     const authHeader = String(req.headers['authorization'] || '');
     const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
@@ -7827,7 +7993,7 @@ function startLocalControlServer() {
     }
 
     // 暂停 AI 接管保护：拦截所有 POST 写操作，允许 GET 只读查询
-    if (req.method === 'POST' && localControlConfig.paused && pathname !== '/api/mobile/toggle-pause') {
+    if (req.method === 'POST' && localControlConfig.paused) {
       pushAuditEntry(req.method, pathname, '已拦截（AI接管暂停中）', false, 423, 'Paused by user');
       return sendJsonRes(res, 423, {
         ok: false,
@@ -7838,10 +8004,7 @@ function startLocalControlServer() {
 
     try {
       const perms = normalizeLocalControlPermissions(localControlConfig.permissions);
-      const isMobileClient = String(req.headers['x-velo-client'] || '').toLowerCase() === 'mobile-h5';
-      const bypassPermCheck = false;
       const requirePerm = (permKey, permLabel) => {
-        if (bypassPermCheck) return true;
         if (perms[permKey]) return true;
         const msg = `权限未开启：用户未授权 Antigravity 执行「${permLabel}」，请在 Velo X「本地接口 / Antigravity」中手动开启该权限`;
         pushAuditEntry(req.method, pathname, `🚫 权限拦截 (${permLabel})`, false, 403, permKey);
@@ -7854,7 +8017,7 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           service: 'Velo X Local Control',
-          version: '0.16.73',
+          version: '0.16.82',
           port: cfg.port,
           paused: Boolean(localControlConfig.paused),
           permissions: perms
@@ -7865,7 +8028,6 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           paused: Boolean(localControlConfig.paused),
-          bypassPermsForMobileH5: localControlConfig.bypassPermsForMobileH5 !== false,
           permissions: perms
         });
       }
@@ -8054,74 +8216,6 @@ function startLocalControlServer() {
         return sendJsonRes(res, result?.ok ? 200 : 400, result);
       }
 
-      if (pathname.startsWith('/api/mobile/')) { return sendJsonRes(res, 404, { ok: false, error: '当前为纯本地版（不含手机远程功能）' }); }
-      // ===== 📱 移动端 H5 专属扩展接口（纯本地版已禁用） =====
-      if (req.method === 'POST' && pathname === '/api/mobile/toggle-pause') {
-        if (!requirePerm('mobileControl', '切换只读暂停开关')) return;
-        const body = await readJsonBody(req);
-        const nextPaused = body.paused !== undefined ? Boolean(body.paused) : !localControlConfig.paused;
-        localControlConfig.paused = nextPaused;
-        writeLocalControlConfigFile(localControlConfig);
-        const st = loadState();
-        st.localControl = { ...localControlConfig };
-        saveState(st);
-        notifyLocalControlStatusChanged();
-        pushAuditEntry('POST', pathname, nextPaused ? '手机端开启只读保护暂停' : '手机端恢复 AI 写操作', true, 200);
-        return sendJsonRes(res, 200, { ok: true, paused: nextPaused });
-      }
-
-      if (req.method === 'POST' && pathname === '/api/mobile/workbench-submit') {
-        if (!requirePerm('mobileControl', '提交垫图生图')) return;
-        const body = await readJsonBody(req, 25 * 1024 * 1024);
-        const result = await sendRendererBridgeCommand('mobileWorkbenchSubmit', body, 20000);
-        pushAuditEntry('POST', pathname, `手机垫图下单 (${Array.isArray(body.refImages) ? body.refImages.length : 0}图)`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
-        return sendJsonRes(res, result?.ok ? 200 : 400, result);
-      }
-
-      if (req.method === 'GET' && pathname === '/api/mobile/workbench-results') {
-        if (!requirePerm('mobileControl', '查看创作台成片')) return;
-        const result = await sendRendererBridgeCommand('mobileWorkbenchResults', {}, 8000);
-        return sendJsonRes(res, result?.ok ? 200 : 500, result);
-      }
-
-      if (req.method === 'GET' && pathname === '/api/mobile/file') {
-        if (!requirePerm('mobileControl', '读取本地成片文件')) return;
-        const reqFile = String(urlObj.searchParams.get('path') || '').trim();
-        const st = loadState();
-        ensureStudioQueueLoaded();
-        const studioOutFiles = new Set(studioQueue.map((j) => (j.outputPath ? path.resolve(j.outputPath) : '')).filter(Boolean));
-        const allowedDirs = [
-          st?.chatgptBridge?.saveDir,
-          st?.flowBridge?.saveDir,
-          path.join(app.getPath('downloads'), 'VeloX-Studio-Out')
-        ]
-          .filter(Boolean)
-          .map((d) => path.resolve(d));
-        const resolved = reqFile ? path.resolve(reqFile) : '';
-        const isAllowed = resolved && (studioOutFiles.has(resolved) || allowedDirs.some((dir) => resolved.startsWith(dir + path.sep)));
-        if (!isAllowed || !fs.existsSync(resolved)) {
-          return sendJsonRes(res, 403, { ok: false, error: '无权访问该文件路径' });
-        }
-        const ext = path.extname(resolved).toLowerCase();
-        const mimeMap = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.mp4': 'video/mp4', '.webm': 'video/webm' };
-        res.writeHead(200, { 'Content-Type': mimeMap[ext] || 'application/octet-stream' });
-        fs.createReadStream(resolved).pipe(res);
-        return;
-      }
-
-      if (req.method === 'GET' && pathname === '/api/mobile/batch') {
-        if (!requirePerm('mobileControl', '读取批量云表队列')) return;
-        return sendJsonRes(res, 200, { ok: true, ...loadBatchEngineData() });
-      }
-
-      if (req.method === 'POST' && pathname === '/api/mobile/batch/action') {
-        if (!requirePerm('mobileControl', '操作批量云表队列')) return;
-        const body = await readJsonBody(req);
-        const result = await sendRendererBridgeCommand('mobileBatchAction', body, 20000);
-        pushAuditEntry('POST', pathname, `手机批量操作 ${body.action || ''}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
-        return sendJsonRes(res, result?.ok ? 200 : 400, result);
-      }
-
       if (req.method === 'POST' && pathname === '/api/studio/retry') {
         if (!requirePerm('studioRender', '重试压制任务')) return;
         ensureStudioQueueLoaded();
@@ -8136,7 +8230,7 @@ function startLocalControlServer() {
         job.finishedAt = null;
         broadcastStudioQueue();
         processStudioQueue();
-        pushAuditEntry('POST', pathname, `手机重跑压制 ${job.title || jobId}`, true, 200);
+        pushAuditEntry('POST', pathname, `重跑压制 ${job.title || jobId}`, true, 200);
         return sendJsonRes(res, 200, { ok: true, jobId });
       }
 
@@ -8200,7 +8294,7 @@ function startLocalControlServer() {
       if (req.method === 'POST' && pathname === '/api/batch/action') {
         if (!requirePerm('batchEngineControl', '控制批量云端流水线')) return;
         const body = await readJsonBody(req);
-        const result = await sendRendererBridgeCommand('mobileBatchAction', body, 45000);
+        const result = await sendRendererBridgeCommand('batchEngineAction', body, 45000);
         pushAuditEntry('POST', pathname, `批量引擎 ${body.op || ''}`, Boolean(result?.ok), result?.ok ? 200 : 400, result?.error);
         return sendJsonRes(res, result?.ok ? 200 : 400, result);
       }
@@ -8277,7 +8371,6 @@ ipcMain.handle('localControl:getConfig', () => {
   return {
     ok: true,
     ...cfg,
-    networkHints: getNetworkHints(cfg.port, cfg.mobileSecretSlug),
     serverStatus: localControlServerStatus,
     mcpScriptPath: getMcpScriptPath()
   };
@@ -8293,14 +8386,6 @@ ipcMain.handle('localControl:updateConfig', (_event, payload = {}) => {
     ? Math.max(1, Math.min(30, Number(payload.rateLimitPer5Min) || 3))
     : cur.rateLimitPer5Min;
   const nextToken = payload.regenerateToken ? ('vx_' + cryptoRandomHex(16)) : cur.token;
-  const nextMobileEnabled = payload.mobileEnabled !== undefined ? Boolean(payload.mobileEnabled) : Boolean(cur.mobileEnabled);
-  const nextAllowLanBind = payload.allowLanBind !== undefined ? Boolean(payload.allowLanBind) : Boolean(cur.allowLanBind);
-  const nextSlug = payload.regenerateMobileSlug
-    ? ('m_' + cryptoRandomHex(4))
-    : (payload.mobileSecretSlug !== undefined ? sanitizeSecretSlug(payload.mobileSecretSlug) : sanitizeSecretSlug(cur.mobileSecretSlug));
-  const nextBypassMob = payload.bypassPermsForMobileH5 !== undefined
-    ? Boolean(payload.bypassPermsForMobileH5)
-    : (cur.bypassPermsForMobileH5 !== false);
   const nextPerms = payload.permissions
     ? normalizeLocalControlPermissions({ ...(cur.permissions || DEFAULT_LOCAL_CONTROL_PERMISSIONS), ...payload.permissions })
     : normalizeLocalControlPermissions(cur.permissions);
@@ -8308,9 +8393,7 @@ ipcMain.handle('localControl:updateConfig', (_event, payload = {}) => {
   const needRestart =
     nextEnabled !== cur.enabled ||
     nextPort !== cur.port ||
-    nextToken !== cur.token ||
-    nextMobileEnabled !== Boolean(cur.mobileEnabled) ||
-    nextAllowLanBind !== Boolean(cur.allowLanBind);
+    nextToken !== cur.token;
 
   st.localControl = {
     enabled: nextEnabled,
@@ -8318,10 +8401,6 @@ ipcMain.handle('localControl:updateConfig', (_event, payload = {}) => {
     token: nextToken,
     paused: nextPaused,
     rateLimitPer5Min: nextRate,
-    mobileEnabled: nextMobileEnabled,
-    mobileSecretSlug: nextSlug,
-    allowLanBind: nextAllowLanBind,
-    bypassPermsForMobileH5: nextBypassMob,
     permissions: nextPerms
   };
   localControlConfig = { ...st.localControl };
@@ -8336,7 +8415,6 @@ ipcMain.handle('localControl:updateConfig', (_event, payload = {}) => {
   return {
     ok: true,
     ...localControlConfig,
-    networkHints: getNetworkHints(localControlConfig.port, localControlConfig.mobileSecretSlug),
     serverStatus: localControlServerStatus,
     mcpScriptPath: getMcpScriptPath()
   };
@@ -8356,7 +8434,7 @@ app.whenReady().then(() => {
 });
 
 /* ============================================================================
- * 🖼️ Velo X v0.16.73: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
+ * 🖼️ Velo X v0.16.82: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
  * ============================================================================ */
 ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
   try {
@@ -8424,7 +8502,7 @@ ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
 });
 
 /* ============================================================================
- * 🔄 Velo X v0.16.73: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
+ * 🔄 Velo X v0.16.82: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
  * ============================================================================ */
 const BUILTIN_UPDATER_REPO = 'wangming19910213-sudo/velo-x';
 
@@ -8659,7 +8737,7 @@ ipcMain.handle('updater:revealFile', (_event, filePath) => {
 });
 
 /* ============================================================================
- * 🧩 Velo X v0.16.73: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
+ * 🧩 Velo X v0.16.82: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
  * ============================================================================ */
 const loadedExtBySession = new WeakMap(); // Session -> Set<extPath>
 
@@ -8796,7 +8874,7 @@ ipcMain.handle('extensions:remove', (_event, id) => {
 });
 
 /* ============================================================================
- * 📦 Velo X v0.16.73: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
+ * 📦 Velo X v0.16.82: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
  *    + 云端垫图抓取 + 按日期/需求者分类上传至指定 Google Drive 链接 + 外接网页剪辑器管理
  * ============================================================================ */
 let cachedGoogleAccessToken = { token: '', exp: 0, keyEmail: '' };
