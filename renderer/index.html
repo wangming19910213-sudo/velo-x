@@ -2,9 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: file:; media-src 'self' data: blob: https: file:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Velo X v0.16.63 (纯本地版)</title>
+  <title>Velo X v0.16.73 (纯本地版)</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -19,7 +19,7 @@
     <div id="veloBrandStealthTrigger" class="top-menubar-brand">
       <img src="vx-icon.png" class="top-menubar-logo" alt="Velo X" />
       <span class="top-menubar-name">Velo X</span>
-      <span class="top-menubar-ver">v0.16.63</span>
+      <span class="top-menubar-ver">v0.16.73</span>
     </div>
     <div class="top-menubar-actions">
       <button id="keepAwakeBtn" type="button" class="btn-ghost top-menu-btn keep-awake-btn" title="开启后防止电脑锁屏休眠，保障后台轮询与自动生图不中断">☕ 防休眠: 关</button>
@@ -384,7 +384,7 @@
       </section>
     
     <section id="viewStudio" class="view-pane hidden">
-      <!-- 顶部主栏 (v0.16.63) -->
+      <!-- 顶部主栏 (v0.16.73) -->
       <div class="studio-topbar" style="padding:7px 14px;gap:8px;flex-wrap:wrap;border-bottom:1px solid rgba(148,163,184,0.16);">
         <div class="studio-title-wrap" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <h2 style="margin:0;font-size:16px;">🎬 智能压制工作台</h2>
@@ -717,7 +717,7 @@
                     <span>🎬 背景素材 / 轮播</span>
                     <span style="display:inline-flex;gap:2px;">
                       <button id="swBatchFillMediaSeqBtn" type="button" class="btn-ghost xs-btn" style="padding:1px 4px;font-size:11px;" title="打开文件夹批量导入背景素材">📁</button>
-                      <button id="swBatchFillMediaRndBtn" type="button" class="btn-ghost xs-btn" style="padding:1px 4px;font-size:11px;" title="打开文件夹随机分配背景素材">🎲</button>
+                      
                     </span>
                   </div>
                 </th>
@@ -726,7 +726,7 @@
                     <span>🎙️ 人声配音</span>
                     <span style="display:inline-flex;gap:2px;">
                       <button id="swBatchFillAudioSeqBtn" type="button" class="btn-ghost xs-btn" style="padding:1px 4px;font-size:11px;" title="打开人声文件夹批量导入（支持同名配对）">📁</button>
-                      <button id="swBatchFillAudioRndBtn" type="button" class="btn-ghost xs-btn" style="padding:1px 4px;font-size:11px;" title="打开人声文件夹随机分配">🎲</button>
+                      
                     </span>
                   </div>
                 </th>
@@ -798,7 +798,7 @@
       </div>
     </section>
     
-      <!-- 🎨 AI 创作中心（合并：自由创作台 | 表格批量与云端流水线 | 账号算力池 v0.16.63） -->
+      <!-- 🎨 AI 创作中心（合并：自由创作台 | 表格批量与云端流水线 | 账号算力池 v0.16.73） -->
       <section id="viewCreativeHub" class="view-pane hidden" style="padding:14px 20px;overflow-y:auto;">
         <div style="max-width:1200px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
           <!-- 顶部统一导航标签条 -->
@@ -903,7 +903,7 @@
                   <input id="beCsvSheetUrlInput" type="text" placeholder="https://docs.google.com/spreadsheets/d/..." style="font-size:12px;" />
                 </div>
 
-                <!-- 🎛️ 号池与生成类型路由控制 (v0.16.63) -->
+                <!-- 🎛️ 号池与生成类型路由控制 (v0.16.73) -->
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.18);">
                   <span style="font-size:12px;font-weight:600;">🎛️ 号池调度规则：</span>
                   <select id="bePoolRouteModeSelect" style="flex:1;min-width:220px;font-size:12px;">
@@ -1009,80 +1009,162 @@
           </div>
 
           <!-- ==================== 子页 2：🎨 自由创作台（多图垫图） ==================== -->
-          <div id="paneChWorkbench" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
-            <div style="display:grid;grid-template-columns:1.15fr 0.85fr;gap:14px;align-items:start;">
-              <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:12px;">
-                <div>
-                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-                    <label class="field-label" style="margin:0;">🖼️ 参考垫图（支持多张拖拽或点击选择，最多 8 张）</label>
-                    <div style="display:flex;gap:6px;">
-                      <button id="wbPickRefBtn" type="button" class="btn-secondary xs-btn">＋ 选择本地图片</button>
-                      <button id="wbClearRefBtn" type="button" class="btn-ghost xs-btn">清空垫图</button>
-                    </div>
-                  </div>
-                  <input id="wbRefFileInput" type="file" accept="image/*" multiple style="display:none;" />
-                  <div id="wbRefDropZone" style="min-height:84px;border:1.5px dashed rgba(148,163,184,0.35);border-radius:10px;padding:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;cursor:pointer;background:rgba(15,23,42,0.35);">
-                    <span class="muted" style="font-size:12px;">点击或将多张参考图拖入此处（不选则走纯提示词生图）</span>
-                  </div>
-                </div>
-                <div>
-                  <label class="field-label">✍️ 提示词（Prompt）</label>
-                  <textarea id="wbPromptInput" rows="5" placeholder="输入生图或视频提示词（支持中/英文）..." style="width:100%;resize:vertical;"></textarea>
-                </div>
-                <div class="two-col-grid">
-                  <div>
-                    <label class="field-label">⚙️ 执行引擎</label>
-                    <select id="wbEngineSelect">
-                      <option value="chatgpt">🤖 ChatGPT 共享号池（图片）</option>
-                      <option value="flow_image">🌊 Google Flow 号池（图片）</option>
-                      <option value="flow_video">🎬 Google Flow 号池（视频）</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label class="field-label">📐 画面比例</label>
-                    <select id="wbRatioSelect">
-                      <option value="9:16">9:16 竖屏（短视频）</option>
-                      <option value="4:5">4:5 竖图（社媒图文）</option>
-                      <option value="16:9">16:9 横屏</option>
-                      <option value="1:1">1:1 方形</option>
-                      <option value="">不自动附加比例</option>
-                    </select>
+          <div id="paneChWorkbench" class="hidden" style="display:flex;flex-direction:column;gap:12px;min-width:0;max-width:100%;overflow-x:hidden;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 12px;border-radius:10px;background:rgba(15,23,42,0.62);border:1px solid rgba(148,163,184,0.2);">
+              <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;">
+                <button id="wbTabGptBtn" type="button" class="btn-primary xs-btn" style="padding:6px 14px;font-weight:600;">🤖 ChatGPT 生图台</button>
+                <button id="wbTabFlowBtn" type="button" class="btn-ghost xs-btn" style="padding:6px 14px;font-weight:600;">🌊 Google Flow 视频 / 生图台</button>
+              </div>
+              <span id="wbQueueHint" class="badge" style="font-size:11px;color:#7dd3fc;background:rgba(56,189,248,0.12);">算力池就绪 · 提交后实时状态与成片统一显示在下方</span>
+            </div>
+
+            <div id="wbSecGpt" style="background:rgba(15,23,42,0.58);border:1px solid rgba(56,189,248,0.24);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:11px;min-width:0;">
+              <div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:6px;flex-wrap:wrap;">
+                  <label class="field-label" style="margin:0;">🖼️ 参考垫图（支持多张拖拽或点击选择，最多 8 张）</label>
+                  <div style="display:flex;gap:6px;">
+                    <button id="wbPickRefBtn" type="button" class="btn-secondary xs-btn">＋ 选择本地图片</button>
+                    <button id="wbClearRefBtn" type="button" class="btn-ghost xs-btn">清空垫图</button>
                   </div>
                 </div>
-                <div class="two-col-grid">
-                  <div>
-                    <label class="field-label">📁 输出文件名前缀（可选）</label>
-                    <input id="wbFilenameInput" type="text" placeholder="例如：poster_01（留空自动按时间命名）" />
-                  </div>
-                  <div>
-                    <label class="field-label">🔢 连续生成张数（抽卡并发）</label>
-                    <input id="wbBatchCountInput" type="number" min="1" max="8" value="1" />
-                  </div>
-                </div>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:4px;">
-                  <span id="wbQueueHint" class="muted" style="font-size:12px;">提交后立即进入共享等待区排队</span>
-                  <button id="wbSubmitBtn" type="button" class="btn-primary" style="padding:8px 20px;font-weight:600;">🚀 提交至算力池生成</button>
+                <input id="wbRefFileInput" type="file" accept="image/*" multiple style="display:none;" />
+                <div id="wbRefDropZone" style="min-height:74px;border:1.5px dashed rgba(148,163,184,0.35);border-radius:10px;padding:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;cursor:pointer;background:rgba(15,23,42,0.35);">
+                  <span class="muted" style="font-size:12px;">点击或将多张参考图拖入此处（不选则纯提示词生图）</span>
                 </div>
               </div>
+              <div>
+                <label class="field-label">✍️ ChatGPT 生图提示词（Prompt）</label>
+                <textarea id="wbPromptInput" rows="4" placeholder="输入 ChatGPT 生图提示词（支持中/英文）..." style="width:100%;resize:vertical;"></textarea>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;">
+                <div>
+                  <label class="field-label">📐 画面尺寸 / 比例</label>
+                  <select id="wbRatioSelect">
+                    <option value="9:16" selected>9:16 竖屏</option>
+                    <option value="4:5">4:5 竖图</option>
+                    <option value="1:1">1:1 方形</option>
+                    <option value="16:9">16:9 横屏</option>
+                    <option value="custom">✏️ 自行设定尺寸...</option>
+                    <option value="">不自动附加比例</option>
+                  </select>
+                </div>
+                <div id="wbGptCustomSizeWrap" class="hidden">
+                  <label class="field-label">✏️ 自定义尺寸（如 3:4 或 1080x1440）</label>
+                  <input id="wbGptCustomSizeInput" type="text" placeholder="例如 3:4 或 1080x1440" />
+                </div>
+                <div>
+                  <label class="field-label">📁 输出文件名前缀（可选）</label>
+                  <input id="wbFilenameInput" type="text" placeholder="留空自动按时间命名" />
+                </div>
+                <div>
+                  <label class="field-label">🔢 连续生成张数（抽卡并发）</label>
+                  <input id="wbBatchCountInput" type="number" min="1" max="8" value="1" />
+                </div>
+              </div>
+              <div style="display:flex;justify-content:flex-end;align-items:center;gap:10px;">
+                <button id="wbSubmitBtn" type="button" class="btn-primary" style="padding:8px 22px;font-weight:600;">🚀 提交至 ChatGPT 算力池生成</button>
+              </div>
+            </div>
 
-              <div style="background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px;">
+            <div id="wbSecFlow" class="hidden" style="background:rgba(15,23,42,0.58);border:1px solid rgba(167,139,250,0.28);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:11px;min-width:0;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <button id="wbFlowModeVideoBtn" type="button" class="btn-primary xs-btn">🎬 生成视频</button>
+                  <button id="wbFlowModeImageBtn" type="button" class="btn-ghost xs-btn">🖼️ 生成图片</button>
+                  <span style="width:1px;height:14px;background:rgba(148,163,184,0.22);"></span>
+                  <select id="wbFlowModelSelect" style="font-size:11.5px;padding:3px 7px;">
+                    <option value="Omni 1.2 Flash" selected>Omni 1.2 Flash（推荐 · 3~15秒）</option>
+                    <option value="Veo 3.1 - Lite">Veo 3.1 - Lite（固定 8 秒）</option>
+                  </select>
+                  <select id="wbFlowFootageSelect" style="font-size:11.5px;padding:3px 7px;">
+                    <option value="帧" selected>首尾帧模式（图1~图2）</option>
+                    <option value="素材">参考素材模式（最多 4 张图）</option>
+                  </select>
+                  <select id="wbFlowDurationSelect" style="font-size:11.5px;padding:3px 7px;">
+                    <option value="5秒">5秒</option>
+                    <option value="6秒">6秒</option>
+                    <option value="8秒" selected>8秒（默认）</option>
+                    <option value="10秒">10秒</option>
+                  </select>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button id="wbFlowPickRefBtn" type="button" class="btn-secondary xs-btn">＋ 选参考图 (最多4张)</button>
+                  <button id="wbFlowClearRefBtn" type="button" class="btn-ghost xs-btn">清空图</button>
+                </div>
+              </div>
+              <input id="wbFlowRefFileInput" type="file" accept="image/*" multiple style="display:none;" />
+              <div id="wbFlowRefDropZone" style="min-height:68px;border:1.5px dashed rgba(167,139,250,0.38);border-radius:10px;padding:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;cursor:pointer;background:rgba(15,23,42,0.35);">
+                <span class="muted" style="font-size:12px;">点击或拖入 1~4 张参考图/首尾帧（不选则纯文生视频/文生图）</span>
+              </div>
+
+              <div id="wbFlowVideoPresetBox" style="padding:8px 10px;border-radius:9px;background:rgba(30,41,59,0.58);border:1px solid rgba(167,139,250,0.22);display:flex;flex-direction:column;gap:6px;">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
-                  <span style="font-weight:600;font-size:13.5px;">📸 自由创作台成片记录</span>
-                  <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
-                    <label class="switch-label" style="font-size:11.5px;"><input id="wbSelectAllChk" type="checkbox" /> <span>全选</span></label>
-                    <button id="wbSendSelectedToPressBtn" type="button" class="btn-secondary xs-btn" style="color:#86efac;border-color:rgba(74,222,128,0.38);">🎬 送压制 (0)</button>
-                    <button id="wbSendSelectedAsPoolBtn" type="button" class="btn-ghost xs-btn" style="color:#7dd3fc;" title="把勾选的多张图/多段视频合并为压制工作台同一行的多段轮播素材">🎞️ 合并轮播</button>
-                    <button id="wbClearHistoryBtn" type="button" class="btn-ghost xs-btn">清空记录</button>
+                  <strong style="font-size:11.5px;color:#c4b5fd;">🎥 视频描述 / 运镜预设（点标签自动追加到下方提示词，可自定义保存）</strong>
+                  <div style="display:flex;gap:5px;align-items:center;">
+                    <input id="wbFlowNewPresetName" type="text" placeholder="新预设名..." style="width:110px;font-size:11px;padding:2px 6px;" />
+                    <button id="wbFlowSavePresetBtn" type="button" class="btn-secondary xs-btn" style="font-size:11px;color:#86efac;">💾 存当前词为预设</button>
                   </div>
                 </div>
-                <div id="wbResultList" style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow-y:auto;">
-                  <div class="muted" style="font-size:12px;padding:16px 0;text-align:center;">暂无成片记录，在左侧提交任务后将实时显示在这里</div>
+                <div id="wbFlowPresetChips" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
+              </div>
+
+              <div>
+                <label id="wbFlowPromptLabel" class="field-label">✍️ Flow 视频画面描述（Prompt）</label>
+                <textarea id="wbFlowPromptInput" rows="4" placeholder="输入画面动作、镜头运镜、光影与纯环境音描述（点上方预设可一键追加）..." style="width:100%;resize:vertical;"></textarea>
+              </div>
+
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;">
+                <div>
+                  <label class="field-label">📐 画面尺寸 / 比例</label>
+                  <select id="wbFlowRatioSelect">
+                    <option value="9:16" selected>9:16 竖屏</option>
+                    <option value="4:5">4:5 竖图</option>
+                    <option value="1:1">1:1 方形</option>
+                    <option value="16:9">16:9 横屏</option>
+                    <option value="custom">✏️ 自行设定尺寸...</option>
+                    <option value="">不自动附加比例</option>
+                  </select>
                 </div>
+                <div id="wbFlowCustomSizeWrap" class="hidden">
+                  <label class="field-label">✏️ 自定义尺寸（如 3:4 或 1080x1350）</label>
+                  <input id="wbFlowCustomSizeInput" type="text" placeholder="例如 3:4 或 1080x1350" />
+                </div>
+                <div>
+                  <label class="field-label">📁 输出文件名前缀（可选）</label>
+                  <input id="wbFlowFilenameInput" type="text" placeholder="留空自动按时间命名" />
+                </div>
+                <div>
+                  <label class="field-label">🔢 连续生成条数</label>
+                  <input id="wbFlowBatchCountInput" type="number" min="1" max="8" value="1" />
+                </div>
+              </div>
+              <div style="display:flex;justify-content:flex-end;align-items:center;gap:10px;">
+                <button id="wbFlowSubmitBtn" type="button" class="btn-primary" style="padding:8px 22px;font-weight:600;background:linear-gradient(135deg,#7c3aed,#2563eb);">🌊 提交至 Flow 算力池生成</button>
+              </div>
+            </div>
+
+            <select id="wbEngineSelect" class="hidden" aria-hidden="true"><option value="chatgpt">chatgpt</option><option value="flow_image">flow_image</option><option value="flow_video">flow_video</option></select>
+
+            <div style="background:rgba(15,23,42,0.62);border:1px solid rgba(148,163,184,0.22);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:10px;min-width:0;max-width:100%;overflow:hidden;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <strong style="font-size:13.5px;">📡 生成状态 & 成片记录</strong>
+                  <span id="wbLiveJobStatBadge" class="badge" style="font-size:11px;color:#38bdf8;background:rgba(56,189,248,0.12);">进行中 0 · 已完成 0</span>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <label class="switch-label" style="font-size:11.5px;"><input id="wbSelectAllChk" type="checkbox" /> <span>全选成片</span></label>
+                  <button id="wbSendSelectedToPressBtn" type="button" class="btn-secondary xs-btn" style="color:#86efac;border-color:rgba(74,222,128,0.38);">🎬 送压制 (0)</button>
+                  <button id="wbSendSelectedAsPoolBtn" type="button" class="btn-ghost xs-btn" style="color:#7dd3fc;">🎞️ 合并轮播</button>
+                  <button id="wbClearHistoryBtn" type="button" class="btn-ghost xs-btn">清空记录</button>
+                </div>
+              </div>
+              <div id="wbResultList" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:10px;max-height:460px;overflow-y:auto;min-width:0;">
+                <div class="muted" style="font-size:12px;padding:18px 0;text-align:center;grid-column:1/-1;">暂无生成任务或成片记录，在上方提交后将在此实时显示进度、缩略图预览与操作</div>
               </div>
             </div>
           </div>
 
-          <!-- ==================== 子页 3：⚡ 账号算力池大屏（支持账密+2FA / KeePass / Cookie 三轨共存 v0.16.63） ==================== -->
+          <!-- ==================== 子页 3：⚡ 账号算力池大屏（支持账密+2FA / KeePass / Cookie 三轨共存 v0.16.73） ==================== -->
           <div id="paneChPool" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1139,13 +1221,14 @@
             </div>
           </div>
 
-          <!-- ==================== 子页 4：🎙️ ElevenLabs 外语配音工作台 (v0.16.63) ==================== -->
-          <div id="paneChEleven" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+          <!-- ==================== 子页 4：🎙️ ElevenLabs 外语配音工作台 (v0.16.73) ==================== -->
+          <div id="paneChEleven" class="hidden" style="display:flex;flex-direction:column;gap:12px;min-width:0;max-width:100%;overflow-x:hidden;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.62);border:1px solid rgba(56,189,248,0.25);font-size:12px;">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:280px;">
                 <span style="font-weight:600;color:#7dd3fc;">📁 本地云端同步目录：</span>
                 <input id="elOutputDirInput" type="text" placeholder="选择你的 Google Drive 本地同步目录（下载到此并同步云端单文件链接）" style="flex:1;min-width:200px;font-size:11.5px;padding:4px 8px;" />
                 <button id="elPickOutputDirBtn" type="button" class="btn-secondary xs-btn">选择目录</button>
+                <label class="switch-label" style="font-size:11.5px;color:#86efac;white-space:nowrap;" title="开启后配音完成自动保存到本地目录/Google Drive同步目录；关闭则仅暂存软件内试听，需手动点「⬇️ 另存」"><input id="elAutoDownloadChk" type="checkbox" checked /> <span>自动下载</span></label>
                 <input id="elDriveFolderUrlInput" type="text" placeholder="可选：Google Drive 目标文件夹链接（直传拿直链）" style="width:220px;font-size:11.5px;padding:4px 8px;" />
               </div>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1153,19 +1236,23 @@
                   <option value="auto">🤖 智能按字数挑谷歌母号（推荐）</option>
                 </select>
                 <input id="elApiKeyInput" type="password" placeholder="可选：ElevenLabs API Key" style="width:145px;font-size:11.5px;padding:4px 7px;" />
+                <button id="elOpenWebLoginBtn" type="button" class="btn-secondary xs-btn" style="color:#7dd3fc;border-color:rgba(56,189,248,0.38);" title="直接打开当前选中账号的 ElevenLabs 网页登录窗（支持一键通过谷歌登录/过验证码）">🌐 网页登录</button>
                 <button id="elRefreshQuotaBtn" type="button" class="btn-ghost xs-btn">🔄 查额度</button>
               </div>
             </div>
 
-            <div style="display:grid;grid-template-columns:minmax(310px,420px) 1fr;gap:12px;align-items:start;">
+            <div style="display:grid;grid-template-columns:minmax(300px,380px) minmax(0,1fr);gap:12px;align-items:start;min-width:0;max-width:100%;">
               <div style="display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:10px;background:rgba(15,23,42,0.58);border:1px solid rgba(148,163,184,0.2);">
                 <strong style="font-size:13px;color:#fde68a;">⭐ 我的配音预设库（本地无限存 · 自动绕过免费号 3 声线限制）</strong>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                   <select id="elPresetSelect" style="flex:1;min-width:150px;font-size:12px;padding:5px 7px;">
                     <option value="">-- 选择已保存的配音预设 --</option>
                   </select>
-                  <button id="elSavePresetBtn" type="button" class="btn-primary xs-btn">💾 存为预设</button>
                   <button id="elDeletePresetBtn" type="button" class="btn-ghost xs-btn" style="color:#fca5a5;">删</button>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input id="elPresetNameInput" type="text" placeholder="输入预设名称（留空自动按当前声线命名）..." style="flex:1;min-width:120px;font-size:11.5px;padding:4px 7px;" />
+                  <button id="elSavePresetBtn" type="button" class="btn-primary xs-btn" style="white-space:nowrap;">💾 存为预设</button>
                 </div>
 
                 <div style="padding:8px 10px;border-radius:8px;background:rgba(30,41,59,0.58);border:1px solid rgba(56,189,248,0.22);font-size:11.5px;display:flex;flex-direction:column;gap:7px;">
@@ -1177,8 +1264,11 @@
                     <label style="display:flex;flex-direction:column;gap:2px;">
                       <span class="muted">模型版本</span>
                       <select id="elModelSelect" style="font-size:11.5px;padding:3px 5px;">
-                        <option value="eleven_multilingual_v2" selected>Multilingual v2（多语质感最佳）</option>
-                        <option value="eleven_flash_v2_5">Flash v2.5（省一半额度·极速）</option>
+                        <option value="eleven_v4">Eleven v4（最新旗舰 · 最高品质与表现力）</option>
+                        <option value="eleven_v4_turbo">Eleven v4 Turbo（旗舰极速低延迟）</option>
+                        <option value="eleven_v3">Eleven v3（多语情感增强 · 支持音频标签）</option>
+                        <option value="eleven_multilingual_v2" selected>Multilingual v2（经典多语质感 · 稳定）</option>
+                        <option value="eleven_flash_v2_5">Flash v2.5（省一半额度 · 极速）</option>
                         <option value="eleven_turbo_v2_5">Turbo v2.5（均衡低延迟）</option>
                       </select>
                     </label>
@@ -1197,9 +1287,15 @@
                   </div>
                 </div>
 
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
                   <strong style="font-size:12.5px;">🎧 原站声音库筛选</strong>
                   <button id="elFetchVoicesBtn" type="button" class="btn-secondary xs-btn">🔍 拉取原站声线</button>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;padding:5px 8px;border-radius:7px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.25);font-size:11px;">
+                  <span style="color:#7dd3fc;font-weight:600;white-space:nowrap;">🎙️ 试听专用号：</span>
+                  <select id="elPreviewAccountSelect" style="flex:1;min-width:120px;font-size:11px;padding:3px 5px;" title="专门指定一个已登录的账号用于拉取声音库和试听样本，不占用生产配音号">
+                    <option value="follow">🤖 跟随顶部配音账号</option>
+                  </select>
                 </div>
                 <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;font-size:11.5px;">
                   <select id="elFilterLang" style="font-size:11.5px;padding:4px 5px;">
@@ -1343,7 +1439,7 @@
                       <button id="elClearDoneBtn" type="button" class="btn-ghost xs-btn">清理已完成</button>
                     </div>
                   </div>
-                  <div id="elTaskList" style="display:flex;flex-direction:column;gap:7px;max-height:360px;overflow-y:auto;">
+                  <div id="elTaskList" style="display:flex;flex-direction:column;gap:7px;max-height:360px;overflow-y:auto;overflow-x:hidden;min-width:0;max-width:100%;">
                     <div class="muted" style="font-size:12px;padding:24px;text-align:center;">暂无配音任务，在上方粘贴文案或扫描共用云端表格即可开始</div>
                   </div>
                 </div>
@@ -1357,7 +1453,7 @@
 
   <!-- 后台保活 webview 池 -->
   
-    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.63） -->
+    <!-- 🎬 预设与压制中心（全屏独立工作台 v0.16.73） -->
     
 
     <!-- 📥 选择性导入工程/预设弹窗 -->
@@ -2318,7 +2414,7 @@
     <div id="videokitModal" class="modal hidden">
       <div class="modal-card" style="max-width: 780px; width: 94vw; max-height: 90vh; overflow-y: auto;">
         <div class="modal-header">
-          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.63 · 自动对齐人声与文案）</h3>
+          <h3>🎬 VideoKit 本地剪辑桥接（v0.16.73 · 自动对齐人声与文案）</h3>
           <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
         </div>
         <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
@@ -2535,12 +2631,12 @@
   </div>
 
 
-  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.63) -->
+  <!-- 🤖 本地控制接口 / Antigravity MCP 接入与审计弹窗 (v0.16.73) -->
   <div id="localControlModal" class="modal hidden" style="z-index:10020;">
     <div class="modal-card" style="width:92vw;max-width:700px;height:auto;max-height:88vh;overflow-y:auto;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <h3>🤖 Antigravity 自动化接入与审计（v0.16.63）</h3>
+          <h3>🤖 Antigravity 自动化接入与审计（v0.16.73）</h3>
           <span id="lcServerStatusBadge" class="badge" style="font-size:11px;">检测中...</span>
         </div>
         <button id="lcCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
@@ -2574,7 +2670,7 @@
           <button id="lcCopyTokenBtn" type="button" class="btn-secondary xs-btn">📋 复制密钥</button>
           <button id="lcRegenTokenBtn" type="button" class="btn-ghost xs-btn">🔄 重置密钥</button>
         </div>
-        <!-- 🔐 Antigravity 精细化权限控制矩阵（全部 14 项权限均可由用户逐项自由开关 v0.16.63） -->
+        <!-- 🔐 Antigravity 精细化权限控制矩阵（全部 14 项权限均可由用户逐项自由开关 v0.16.73） -->
         <div id="lcPermissionsBox" style="background:rgba(15,23,42,0.58);border:1px solid rgba(56,189,248,0.26);border-radius:9px;padding:10px 12px;font-size:12px;display:flex;flex-direction:column;gap:9px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <div style="display:flex;align-items:center;gap:8px;">
@@ -2652,13 +2748,13 @@
     </div>
   </div>
 
-  <!-- 🔄 软件版本更新弹窗（已隐藏 GitHub 信息，启动发现新版本主动弹窗提醒 v0.16.63） -->
+  <!-- 🔄 软件版本更新弹窗（已隐藏 GitHub 信息，启动发现新版本主动弹窗提醒 v0.16.73） -->
   <div id="updaterModal" class="modal hidden" style="z-index:10055;">
     <div class="modal-card" style="width:92vw;max-width:560px;height:auto;max-height:86vh;overflow-y:auto;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <h3>🔄 软件版本更新</h3>
-          <span id="updaterCurrentVerBadge" class="badge" style="font-size:11px;">当前 v0.16.63</span>
+          <span id="updaterCurrentVerBadge" class="badge" style="font-size:11px;">当前 v0.16.73</span>
         </div>
         <button id="updaterCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
       </div>
@@ -2708,7 +2804,7 @@
   </div>
 
 
-  <!-- 🧩 本地 Chrome 插件管理弹窗 (v0.16.63) -->
+  <!-- 🧩 本地 Chrome 插件管理弹窗 (v0.16.73) -->
   <div id="extensionsModal" class="modal hidden" style="z-index:10026;">
     <div class="modal-card" style="width:92vw;max-width:640px;height:auto;max-height:86vh;overflow-y:auto;">
       <div class="modal-header">
@@ -2737,7 +2833,7 @@
   </div>
 
 
-    <!-- 📋 智能压制工作台 · 批量导入中/外语文案弹窗（兼容谷歌表格带断行单元格，1格=1行 v0.16.63） -->
+    <!-- 📋 智能压制工作台 · 批量导入中/外语文案弹窗（兼容谷歌表格带断行单元格，1格=1行 v0.16.73） -->
   <div id="swBulkScriptModal" class="modal hidden" style="z-index:10030;">
     <div class="modal-card" style="width:92vw;max-width:800px;height:auto;max-height:86vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -2778,7 +2874,7 @@
     </div>
   </div>
 
-  <!-- 📊 智能压制工作台 · 表格批量导入 & 一键建模板弹窗 (v0.16.63) -->
+  <!-- 📊 智能压制工作台 · 表格批量导入 & 一键建模板弹窗 (v0.16.73) -->
   <div id="swTableImportModal" class="modal hidden" style="z-index:10031;">
     <div class="modal-card" style="width:92vw;max-width:680px;height:auto;max-height:86vh;overflow-y:auto;">
       <div class="modal-header">
@@ -2860,7 +2956,7 @@
     </div>
   </div>
 
-  <!-- 📚 智能压制工作台 · 收藏预设库管理弹窗 (可搜索/分组/置顶/改名/一键套用 v0.16.63) -->
+  <!-- 📚 智能压制工作台 · 收藏预设库管理弹窗 (可搜索/分组/置顶/改名/一键套用 v0.16.73) -->
   <div id="swPresetManagerModal" class="modal hidden" style="z-index:10032;">
     <div class="modal-card" style="width:92vw;max-width:780px;height:auto;max-height:86vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -2880,7 +2976,7 @@
     </div>
   </div>
 
-  <!-- ⭐ 保存/编辑收藏预设小弹窗 (v0.16.63) -->
+  <!-- ⭐ 保存/编辑收藏预设小弹窗 (v0.16.73) -->
   <div id="swSaveFavModal" class="modal hidden" style="z-index:10033;">
     <div class="modal-card" style="width:90vw;max-width:460px;height:auto;">
       <div class="modal-header">
@@ -2920,7 +3016,7 @@
     </div>
   </div>
 
-  <!-- 📁 智能压制工作台 · 文件夹批量导入行数确认弹窗 (v0.16.63) -->
+  <!-- 📁 智能压制工作台 · 文件夹批量导入行数确认弹窗 (v0.16.73) -->
   <div id="swFolderBatchModal" class="modal hidden" style="z-index:10034;">
     <div class="modal-card" style="width:90vw;max-width:480px;height:auto;">
       <div class="modal-header">
@@ -2968,7 +3064,7 @@
     </div>
   </div>
 
-      <!-- 👁 智能压制工作台 · 实时预览 & 可视化拖拽定位小窗 (v0.16.63 无虚框/后台静默刷新/文字大小/一键存预设) -->
+      <!-- 👁 智能压制工作台 · 实时预览 & 可视化拖拽定位小窗 (v0.16.73 无虚框/后台静默刷新/文字大小/一键存预设) -->
   <div id="swFramePreviewModal" class="modal hidden" style="z-index:10035;">
     <div class="modal-card" style="width:94vw;max-width:860px;height:auto;max-height:92vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -2998,6 +3094,13 @@
               <button type="button" class="btn-ghost xs-btn" data-fp-layer="particle">✨ 粒子</button>
               <button type="button" class="btn-ghost xs-btn" data-fp-layer="border">🖼️ 边框</button>
               <button type="button" class="btn-ghost xs-btn" data-fp-layer="element">🎀 元素</button>
+              <button type="button" class="btn-ghost xs-btn" data-fp-layer="custom" style="color:#f9a8d4;">🧩 自定义元素</button>
+            </div>
+            <div id="swFpCustomPickWrap" class="hidden" style="display:flex;align-items:center;gap:6px;margin-top:6px;padding:6px 8px;border-radius:7px;background:rgba(244,114,182,0.1);border:1px solid rgba(244,114,182,0.32);font-size:11.5px;flex-wrap:wrap;">
+              <span style="color:#f9a8d4;font-weight:600;">当前自定义元素：</span>
+              <select id="swFpCustomIdxSelect" style="flex:1;min-width:130px;font-size:11px;padding:2px 5px;"></select>
+              <label class="switch-label" style="font-size:11px;color:#fde68a;"><input id="swFpCustomRemoveBlackChk" type="checkbox" /> <span>去黑底</span></label>
+              <button id="swFpCustomSyncLibBtn" type="button" class="btn-ghost xs-btn" style="font-size:10.5px;color:#86efac;" title="把当前位置/大小同步保存回自定义元素库，并应用到所有打勾行">💾 同步到库&打勾行</button>
             </div>
           </div>
 
@@ -3063,7 +3166,7 @@
     </div>
   </div>
 
-  <!-- ⏱ 智能压制工作台 · 字幕时间轴微调弹窗 (v0.16.63) -->
+  <!-- ⏱ 智能压制工作台 · 字幕时间轴微调弹窗 (v0.16.73) -->
   <div id="swTimelineModal" class="modal hidden" style="z-index:10036;">
     <div class="modal-card" style="width:92vw;max-width:740px;height:auto;max-height:86vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -3094,7 +3197,7 @@
 
   
 
-  <!-- 🧹 缓存与磁盘空间一键管家弹窗 (v0.16.63) -->
+  <!-- 🧹 缓存与磁盘空间一键管家弹窗 (v0.16.73) -->
   <div id="cacheManagerModal" class="modal hidden" style="z-index:10038;">
     <div class="modal-card" style="width:90vw;max-width:560px;height:auto;max-height:84vh;overflow-y:auto;">
       <div class="modal-header">
@@ -3118,7 +3221,7 @@
     </div>
   </div>
 
-  <!-- ⚙ 智能压制工作台 · 字幕 / 粒子 / 边框 / 元素 位置大小透明度微调弹窗 (v0.16.63) -->
+  <!-- ⚙ 智能压制工作台 · 字幕 / 粒子 / 边框 / 元素 位置大小透明度微调弹窗 (v0.16.73) -->
   <div id="swSlotTuneModal" class="modal hidden" style="z-index:10039;">
     <div class="modal-card" style="width:90vw;max-width:480px;height:auto;">
       <div class="modal-header">
@@ -3189,7 +3292,7 @@
     </div>
   </div>
 
-  <!-- ✨ 智能压制工作台 · 统一视觉特效（粒子 / 边框 / 动画元素）管理弹窗 (v0.16.63) -->
+  <!-- ✨ 智能压制工作台 · 统一视觉特效（粒子 / 边框 / 动画元素）管理弹窗 (v0.16.73) -->
   <div id="swEffectsDrawerModal" class="modal hidden" style="z-index:10040;">
     <div class="modal-card" style="width:92vw;max-width:560px;height:auto;">
       <div class="modal-header">
@@ -3220,6 +3323,19 @@
           <button id="swFxElementClrBtn" type="button" class="btn-ghost xs-btn" style="color:#f87171;">×</button>
         </div>
 
+        <div style="padding:9px 10px;border-radius:8px;background:rgba(30,41,59,0.62);border:1px solid rgba(244,114,182,0.34);display:flex;flex-direction:column;gap:7px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-weight:600;color:#f9a8d4;">🧩 自定义上传元素（独立库 · 支持多选叠加 & 可视化拖拽）</span>
+            <div style="display:flex;gap:5px;">
+              <button id="swFxUploadCustomBtn" type="button" class="btn-secondary xs-btn" style="color:#f9a8d4;">＋ 上传元素</button>
+              <button id="swFxOpenCustomVisualBtn" type="button" class="btn-primary xs-btn" style="background:linear-gradient(135deg,#db2777,#9333ea);">👁 画面拖拽调整</button>
+            </div>
+          </div>
+          <div id="swFxCustomElemChips" style="display:flex;flex-direction:column;gap:5px;max-height:140px;overflow-y:auto;">
+            <div class="muted" style="font-size:11px;">本行尚未叠加自定义元素（可点「＋ 上传元素」或勾选自定义元素库条目）</div>
+          </div>
+        </div>
+
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px;">
           <div style="display:flex;gap:6px;">
             <button id="swFxSyncCheckedBtn" type="button" class="btn-secondary xs-btn">✨ 同步特效到勾选行</button>
@@ -3234,7 +3350,7 @@
     </div>
   </div>
 
-  <!-- 🛡️ 智能压制工作台 · 批量压制预检（Pre-flight Check）异常行跳过弹窗 (v0.16.63) -->
+  <!-- 🛡️ 智能压制工作台 · 批量压制预检（Pre-flight Check）异常行跳过弹窗 (v0.16.73) -->
   <div id="swPreflightModal" class="modal hidden" style="z-index:10041;">
     <div class="modal-card" style="width:92vw;max-width:600px;height:auto;max-height:84vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -3252,7 +3368,7 @@
     </div>
   </div>
 
-  <!-- 📥 智能压制工作台 · 全窗口拖入素材/音频操作选择弹窗 (v0.16.63) -->
+  <!-- 📥 智能压制工作台 · 全窗口拖入素材/音频操作选择弹窗 (v0.16.73) -->
   <div id="swDropActionModal" class="modal hidden" style="z-index:10042;">
     <div class="modal-card" style="width:90vw;max-width:480px;height:auto;">
       <div class="modal-header">
@@ -3278,7 +3394,7 @@
     </div>
   </div>
 
-  <!-- 🎞️ 智能压制工作台 · 多段背景素材轮播编排 & 转场配置弹窗 (v0.16.63) -->
+  <!-- 🎞️ 智能压制工作台 · 多段背景素材轮播编排 & 转场配置弹窗 (v0.16.73) -->
   <div id="swClipPoolModal" class="modal hidden" style="z-index:10043;">
     <div class="modal-card" style="width:92vw;max-width:680px;height:auto;max-height:86vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -3302,6 +3418,7 @@
             <input id="swCpDefaultSecInput" type="number" min="1" max="300" step="0.5" value="10" style="width:54px;font-size:11.5px;padding:2px 5px;text-align:center;color:#38bdf8;" />
             <span>秒</span>
             <button id="swCpApplySecAllBtn" type="button" class="btn-ghost xs-btn" style="font-size:11px;">应用全部</button>
+            <button id="swCpUseFullAllBtn" type="button" class="btn-secondary xs-btn" style="font-size:11px;color:#86efac;border-color:rgba(74,222,128,0.4);" title="让每个视频素材都按原视频完整时长播放（不截断为10秒）">⏱ 全部原时长</button>
           </label>
           <label style="display:inline-flex;align-items:center;gap:5px;">
             <span>✨ 转场：</span>
@@ -3315,7 +3432,7 @@
         </div>
 
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <span class="muted" style="font-size:11.5px;">支持<b>直接将多个视频/图片拖进此窗口</b>（自动按文件名排序循环至匹配人声时长）；点 ↑ / ↓ 可调顺序。</span>
+          <span class="muted" style="font-size:11.5px;">支持<b>直接拖入多个视频/图片</b>，也支持<b>按住列表行上下自由拖拽排序</b>（最上面=第1个画面）；可勾选「全部时长」使用原片完整长度。</span>
           <div style="display:flex;gap:6px;">
             <button id="swCpAddFilesBtn" type="button" class="btn-secondary xs-btn">＋ 添加视频/图片</button>
             <button id="swCpClearAllBtn" type="button" class="btn-ghost xs-btn" style="color:#fca5a5;">清空</button>
@@ -3332,7 +3449,7 @@
     </div>
   </div>
 
-  <!-- 🔐 本地加密密码库安全中心 & KeePass .kdbx 导出弹窗 (v0.16.63) -->
+  <!-- 🔐 本地加密密码库安全中心 & KeePass .kdbx 导出弹窗 (v0.16.73) -->
   <div id="vaultSecurityModal" class="modal hidden" style="z-index:10045;">
     <div class="modal-card" style="width:92vw;max-width:520px;height:auto;">
       <div class="modal-header">
@@ -3385,7 +3502,7 @@
     </div>
   </div>
 
-  <!-- ✏️ 单槽位账密 & 2FA 密钥编辑弹窗 (v0.16.63) -->
+  <!-- ✏️ 单槽位账密 & 2FA 密钥编辑弹窗 (v0.16.73) -->
   <div id="slotCredEditModal" class="modal hidden" style="z-index:10046;">
     <div class="modal-card" style="width:92vw;max-width:480px;height:auto;">
       <div class="modal-header">
@@ -3438,7 +3555,7 @@
     </div>
   </div>
 
-  <!-- 🗑️ 异常 / 问题账号一键清理确认弹窗 (v0.16.63) -->
+  <!-- 🗑️ 异常 / 问题账号一键清理确认弹窗 (v0.16.73) -->
   <div id="cpBadCleanupModal" class="modal hidden" style="z-index:10047;">
     <div class="modal-card" style="width:92vw;max-width:600px;height:auto;max-height:84vh;display:flex;flex-direction:column;">
       <div class="modal-header">
@@ -3466,20 +3583,20 @@
     </div>
   </div>
 
-  <!-- 🖼️ 智能压制工作台 · 鼠标悬停素材实时自动播放预览浮窗 (v0.16.63) -->
+  <!-- 🖼️ 智能压制工作台 · 鼠标悬停素材实时自动播放预览浮窗 (v0.16.73) -->
   <div id="swHoverMediaPreview" class="hidden" style="position:fixed;z-index:10090;pointer-events:none;width:230px;max-height:340px;border-radius:10px;overflow:hidden;background:#020617;border:1.5px solid rgba(56,189,248,0.65);box-shadow:0 16px 40px rgba(0,0,0,0.65);padding:4px;display:flex;flex-direction:column;gap:4px;">
     <img id="swHoverPreviewImg" class="hidden" style="width:100%;max-height:290px;object-fit:contain;border-radius:6px;background:#000;" />
     <video id="swHoverPreviewVid" class="hidden" muted loop playsinline style="width:100%;max-height:290px;object-fit:contain;border-radius:6px;background:#000;"></video>
     <div id="swHoverPreviewTitle" style="font-size:11px;color:#cbd5e1;padding:2px 5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
   </div>
 
-  <!-- 🐛 问题反馈 / 修改建议 / 新增功能提交弹窗 (v0.16.63) -->
+  <!-- 🐛 问题反馈 / 修改建议 / 新增功能提交弹窗 (v0.16.73) -->
   <div id="feedbackModal" class="modal hidden" style="z-index:10060;">
     <div class="modal-card" style="width:92vw;max-width:580px;height:auto;max-height:88vh;overflow-y:auto;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:8px;">
           <h3>🐛 问题反馈 / 修改建议 / 功能需求</h3>
-          <span id="fbEnvBadge" class="badge" style="font-size:10.5px;color:#7dd3fc;">v0.16.63</span>
+          <span id="fbEnvBadge" class="badge" style="font-size:10.5px;color:#7dd3fc;">v0.16.73</span>
         </div>
         <button id="fbCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
       </div>
@@ -3530,6 +3647,20 @@
           <button id="fbCancelBtn" type="button" class="btn-ghost">取消</button>
           <button id="fbSubmitBtn" type="button" class="btn-primary">🚀 提交反馈</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="wbLightboxModal" class="modal hidden" style="z-index:10085;">
+    <div class="modal-card" style="width:90vw;max-width:780px;max-height:90vh;display:flex;flex-direction:column;">
+      <div class="modal-header">
+        <h3 id="wbLbTitle" style="margin:0;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">👁 成片预览</h3>
+        <button id="wbLbCloseBtn" type="button" class="btn-ghost xs-btn">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:center;gap:10px;overflow:auto;">
+        <img id="wbLbImg" class="hidden" style="max-width:100%;max-height:66vh;border-radius:8px;object-fit:contain;background:#020617;" />
+        <video id="wbLbVid" class="hidden" controls autoplay loop style="max-width:100%;max-height:66vh;border-radius:8px;background:#020617;"></video>
+        <div id="wbLbPrompt" class="muted" style="font-size:11.5px;width:100%;word-break:break-word;max-height:70px;overflow-y:auto;"></div>
       </div>
     </div>
   </div>

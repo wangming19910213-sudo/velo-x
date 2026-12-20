@@ -1699,12 +1699,21 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null, overrideCodecArgs 
 
     if (bgClipPool && bgClipPool.length > 0) {
         const defSec = Math.max(1, Math.min(300, Number(clipDefaultSec) || 10));
+        const probeClipDurSync = (fp) => {
+            if (!fp || isImagePath(fp)) return defSec;
+            try {
+                const ffprobeCmd = (binaries && binaries.ffprobe) || 'ffprobe';
+                const pr = spawnSync(ffprobeCmd, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', fp], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+                const d = parseFloat(String(pr.stdout || '').trim());
+                if (Number.isFinite(d) && d >= 0.8 && d <= 1800) return Number(d.toFixed(2));
+            } catch (_) {}
+            return defSec;
+        };
         const poolItems = bgClipPool.map((c) => {
             if (typeof c === 'string') return { path: c, durationSec: defSec };
-            return {
-                path: c.path,
-                durationSec: Math.max(1, Math.min(300, Number(c.durationSec) || defSec))
-            };
+            const wantFull = Boolean(c.useFullDuration) || Number(c.durationSec) === 0;
+            const dSec = wantFull ? probeClipDurSync(c.path) : Math.max(1, Math.min(300, Number(c.durationSec) || defSec));
+            return { path: c.path, durationSec: dSec };
         });
 
         const trMode = String(clipTransition || 'fade').toLowerCase();
@@ -1919,15 +1928,14 @@ function buildFFmpegArgs(plan, tmpOutputPath, tempDir = null, overrideCodecArgs 
 
             if (blendMap[bm]) {
                 const ffMode = blendMap[bm];
+                // 关键修复：透明 GIF/PNG 的透明像素底层 RGB 常为纯白 (255,255,255,0)，必须先 premultiply=inplace=1 把透明像素归零为纯黑再转 rgb24/gbrp，否则滤色(screen)会出现巨型白底方块！
                 if (tw >= width || th >= height) {
                     filterParts.push(
-                        `[${ovIdx}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps}${flipStr},format=gbrp[ovf${ovCounter}]`
+                        `[${ovIdx}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps}${flipStr},format=rgba,premultiply=inplace=1,format=rgb24,format=gbrp[ovf${ovCounter}]`
                     );
                 } else {
-                    const px = Math.max(0, Math.min(width - tw, Math.round(cx - tw / 2)));
-                    const py = Math.max(0, Math.min(height - th, Math.round(cy - th / 2)));
                     filterParts.push(
-                        `[${ovIdx}:v]scale=${tw}:${th}:force_original_aspect_ratio=decrease,setsar=1,fps=${fps}${flipStr},pad=${width}:${height}:${px}:${py}:color=black,format=gbrp[ovf${ovCounter}]`
+                        `[${ovIdx}:v]scale=${tw}:${th}:force_original_aspect_ratio=decrease,setsar=1,fps=${fps}${flipStr},format=rgba,premultiply=inplace=1,format=rgb24,pad=${width}:${height}:max(0\\,min(${width}-iw\\,${cx}-iw/2)):max(0\\,min(${height}-ih\\,${cy}-ih/2)):color=black,format=gbrp[ovf${ovCounter}]`
                     );
                 }
                 filterParts.push(`[${curVLabel}]format=gbrp[bgrp${ovCounter}]`);

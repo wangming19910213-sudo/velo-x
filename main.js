@@ -502,8 +502,9 @@ async function importCookiesJson({ partitionName, cookiesJson }) {
 
   const isChatGptPart = String(partitionName).includes('chatgpt');
 
-  // 导入前先清理该分区残留的旧 Cookie 与本地缓存，避免旧匿名会话/过期 token 与新 Cookie 冲突导致「登录会话已过期」
-  try {
+  const isSharedMasterPart = String(partitionName).includes('google_master');
+  // 共享母号分区不可清空全部分区缓存（否则会冲掉其他站点的登录态/IndexedDB）；独立分区才清空旧缓存
+  if (!isSharedMasterPart) try {
     await ses.clearStorageData({
       storages: ['cookies', 'localstorage', 'sessionstorage', 'serviceworkers', 'cachestorage']
     });
@@ -844,7 +845,7 @@ app.on('web-contents-created', (_event, contents) => {
         const isAuthPopup =
           /auth\.openai\.com|accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|chatgpt\.com\/auth/i.test(url);
         // ChatGPT / Flow 分区的登录授权弹窗必须保留在同一分区并允许原生弹窗（保持 window.opener 回调），绝不能切去组长分区
-        if (isAuthPopup && (currentPart.includes('chatgpt') || currentPart.includes('flow'))) {
+        if (isAuthPopup && (currentPart.includes('chatgpt') || currentPart.includes('flow') || currentPart.includes('google_master') || currentPart.includes('elevenlabs'))) {
           return {
             action: 'allow',
             overrideBrowserWindowOptions: {
@@ -964,27 +965,63 @@ async function saveChatGptImage({ saveDir, subPath, filename, dataUrl, imageUrl,
           return { ok: false, message: '安全拦截：禁止从内网或本机地址下载图片' };
         }
         const ses = partitionName ? session.fromPartition(partitionName) : session.defaultSession;
-        const isGoogle = imageUrl.includes('labs.google') || imageUrl.includes('googleusercontent.com') || imageUrl.includes('google');
-        const resp = await ses.fetch(imageUrl, {
-          credentials: 'include',
-          headers: {
-            Referer: isGoogle ? 'https://labs.google/' : 'https://chatgpt.com/',
-            Origin: isGoogle ? 'https://labs.google' : 'https://chatgpt.com',
-            Accept: 'image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8',
-            'User-Agent': CLEAN_CHROME_UA
+        const isGoogle = imageUrl.includes('labs.google') || imageUrl.includes('googleusercontent.com') || imageUrl.includes('google') || imageUrl.includes('gstatic');
+        // 读取分区 Cookie 并做严格 ASCII 清洗，优先用 Node 原生 fetch 绕过 Chromium CORS net::ERR_FAILED！
+        let cookieStr = '';
+        try {
+          const [cUrl, cDom] = await Promise.all([
+            ses.cookies.get({ url: imageUrl }).catch(() => []),
+            isGoogle ? ses.cookies.get({ domain: 'google.com' }).catch(() => []) : Promise.resolve([])
+          ]);
+          const cmap = new Map();
+          for (const c of [...cDom, ...cUrl]) {
+            if (!c || !c.name) continue;
+            const nm = String(c.name).trim();
+            if (!/^[\x21-\x7e]+$/.test(nm)) continue;
+            const rv = String(c.value ?? '');
+            cmap.set(nm, /^[\x20-\x7e]*$/.test(rv) ? rv : encodeURIComponent(rv));
           }
-        });
-        if (resp.ok) {
+          cookieStr = Array.from(cmap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+        } catch (_) {}
+
+        const dlHeaders = {
+          Referer: isGoogle ? 'https://flow.google.com/' : 'https://chatgpt.com/',
+          Accept: 'image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8',
+          'User-Agent': CLEAN_CHROME_UA,
+          ...(cookieStr ? { Cookie: cookieStr } : {})
+        };
+
+        let resp = null;
+        try {
+          resp = await fetch(imageUrl, { method: 'GET', redirect: 'follow', headers: dlHeaders });
+        } catch (nodeErr) {
+          fetchErrMsg = `Node拉取异常: ${nodeErr.message || nodeErr}`;
+        }
+        if (!resp || !resp.ok) {
+          try {
+            const sesHeaders = {
+              Referer: isGoogle ? 'https://flow.google.com/' : 'https://chatgpt.com/',
+              Accept: 'image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8',
+              'User-Agent': CLEAN_CHROME_UA
+            };
+            const resp2 = await ses.fetch(imageUrl, { method: 'GET', redirect: 'follow', credentials: 'include', headers: sesHeaders });
+            if (resp2 && resp2.ok) resp = resp2;
+            else if (!resp) resp = resp2;
+          } catch (sesErr) {
+            if (!fetchErrMsg) fetchErrMsg = `主进程下载异常: ${sesErr.message || sesErr}`;
+          }
+        }
+        if (resp && resp.ok) {
           const ct = resp.headers?.get?.('content-type') || '';
           const arrBuf = await resp.arrayBuffer();
           const cand = Buffer.from(arrBuf);
           if (isValidDownloadedMediaBuf(cand, ct)) {
             buf = cand;
-            downloadSource = 'session-fetch';
+            downloadSource = 'node-or-session-fetch';
           } else {
-            fetchErrMsg = `主进程拉取返回非图片数据 (${ct || 'unknown'}, ${cand.length}B)`;
+            fetchErrMsg = `主进程拉取返回非媒体数据 (${ct || 'unknown'}, ${cand.length}B)`;
           }
-        } else {
+        } else if (resp) {
           fetchErrMsg = `主进程下载失败 (HTTP ${resp.status})`;
         }
       } catch (fe) {
@@ -1128,7 +1165,7 @@ ipcMain.handle('vault:loginWithRealChrome', async (_e, payload = {}) => {
     const slotId = String(payload.id || '').trim();
     const platform = payload.platform === 'flow' ? 'flow' : (payload.platform === 'elevenlabs' ? 'elevenlabs' : 'chatgpt');
     const partitionName = String(payload.partitionName || '').trim();
-    const startUrl = String(payload.startUrl || (platform === 'flow' ? 'https://labs.google/fx/tools/flow' : (platform === 'elevenlabs' ? 'https://elevenlabs.io/app/sign-in' : 'https://chatgpt.com/'))).trim();
+    const startUrl = String(payload.startUrl || (platform === 'flow' ? 'https://flow.google.com/' : (platform === 'elevenlabs' ? 'https://elevenlabs.io/app/sign-in' : 'https://chatgpt.com/'))).trim();
     if (!slotId || !partitionName) return { ok: false, error: '缺少槽位 ID 或会话分区' };
 
     const rec = accountVault.decryptRecord(slotId);
@@ -1152,6 +1189,7 @@ ipcMain.handle('vault:loginWithRealChrome', async (_e, payload = {}) => {
       visibleWindow: Boolean(payload.visibleWindow),
       getTotpFn: (sec) => accountVault.generateTotp(sec),
       importCookiesFn: importCookiesJson,
+      syncElevenStorageFn: syncElevenLabsStorageToPartition,
       partitionName,
       onProgress: (stepMsg) => {
         try {
@@ -1170,16 +1208,20 @@ ipcMain.handle('vault:checkSlotHealth', async (_e, payload = {}) => {
   try {
     const platform = payload.platform === 'flow' ? 'flow' : (payload.platform === 'elevenlabs' ? 'elevenlabs' : 'chatgpt');
     if (platform === 'elevenlabs') {
-      const sesEl = session.fromPartition(String(payload.partitionName || '').trim());
-      const sub = await elevenLabsService.getAccountSubscription(sesEl, { apiKey: payload.apiKey || '', ua: CLEAN_CHROME_UA });
+      const partStr = String(payload.partitionName || '').trim();
+      const sesEl = partStr ? session.fromPartition(partStr) : null;
+      const bearerToken = (!payload.apiKey && partStr) ? await extractElevenLabsBearerFromPartition(partStr) : '';
+      const sub = await elevenLabsService.getAccountSubscription(sesEl, { apiKey: payload.apiKey || '', bearerToken, ua: CLEAN_CHROME_UA });
       if (sub && sub.ok) {
         return {
           ok: true, healthy: sub.remaining > 0, code: sub.remaining > 0 ? 'ok' : 'quota_exceeded',
-          remainingChars: sub.remaining, charLimit: sub.limit, tier: sub.tier,
+          remainingChars: sub.remaining, charLimit: sub.limit, nextResetUnix: sub.nextResetUnix || 0, tier: sub.tier,
           reason: `ElevenLabs 在线 · 剩余 ${sub.remaining.toLocaleString()} / ${sub.limit.toLocaleString()} 字`
         };
       }
-      return { ok: true, healthy: false, code: 'not_logged_in', reason: `ElevenLabs 未登录 (${sub?.error || '无会话'})` };
+      const errStr = String(sub?.error || '无会话');
+      const isBan = /unusual_activity|detected_unusual_activity|banned|suspended|disabled/i.test(errStr);
+      return { ok: true, healthy: false, code: isBan ? 'banned' : 'not_logged_in', isBanned: isBan, reason: isBan ? `ElevenLabs 账号被风控/封禁 (${errStr})` : `ElevenLabs 未登录 (${errStr})` };
     }
     const partitionName = String(payload.partitionName || '').trim();
     if (!partitionName) return { ok: false, healthy: false, code: 'no_partition', reason: '缺少独立会话分区' };
@@ -1263,40 +1305,91 @@ ipcMain.handle('vault:checkSlotHealth', async (_e, payload = {}) => {
           cookieCount: gCookies.length
         };
       }
+      // 真实静默探测 flow.google.com 登录态、权限与 nzlxg 真实剩余点数 + 下次刷新时间（绝不假报「Cookie 有效」！）
+      let probeWin = null;
       try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 7500);
-        const resp = await ses.fetch('https://labs.google/fx/api/auth/session', {
-          method: 'GET',
-          credentials: 'include',
-          signal: ctrl.signal,
-          headers: {
-            'User-Agent': CLEAN_CHROME_UA,
-            Accept: 'application/json'
-          }
+        probeWin = new BrowserWindow({
+          show: false, width: 640, height: 480, skipTaskbar: true,
+          webPreferences: { partition: partitionName, contextIsolation: true, nodeIntegration: false }
         });
-        clearTimeout(timer);
-        if (resp.ok) {
-          const j = await resp.json().catch(() => null);
-          if (j && (j.user?.email || j.access_token || j.accessToken)) {
+        probeWin.webContents.setUserAgent(CLEAN_CHROME_UA);
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 14000);
+          probeWin.webContents.once('did-finish-load', () => { setTimeout(() => { clearTimeout(t); resolve(); }, 1800); });
+          probeWin.loadURL('https://flow.google.com/').catch(() => { clearTimeout(t); resolve(); });
+        });
+        const probeRes = await probeWin.webContents.executeJavaScript(`(async () => {
+          try {
+            const href = String(location.href || '');
+            const path = String(location.pathname || '');
+            const txt = String((document.body && document.body.innerText) || '');
+            if (href.includes('accounts.google.com') || /^\\/about(\\/|$)/i.test(path)) {
+              return { kind: 'signedOut', reason: 'Flow 未登录（停在 /about 或登录页）' };
+            }
+            if (/(must be (?:at least )?18|必须年满\\s*18|don['’]?t (?:seem to )?have access|not available in your country|无权.{0,4}访问|账号受限|suspended)/i.test(txt)) {
+              return { kind: 'banned', reason: '该谷歌号无 Flow 权限或受限' };
+            }
+            let credits = null;
+            let nextRefreshAt = 0;
+            let email = '';
+            const G = window.WIZ_global_data;
+            if (G && typeof G.oPEP7c === 'string' && G.oPEP7c.includes('@')) email = G.oPEP7c;
+            if (G && G.SNlM0e) {
+              try {
+                const rpcUrl = '/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=nzlxg&source-path=' + encodeURIComponent(path || '/') + '&bl=' + encodeURIComponent(G.cfb2h || '') + '&f.sid=' + encodeURIComponent(G.FdrFJe || '') + '&hl=en&_reqid=' + (100000 + Math.floor(Math.random() * 800000)) + '&rt=c';
+                const body = 'f.req=' + encodeURIComponent(JSON.stringify([[['nzlxg', '[]', null, 'generic']]])) + '&at=' + encodeURIComponent(G.SNlM0e) + '&';
+                const resp = await fetch(rpcUrl, { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/x-www-form-urlencoded;charset=utf-8', 'x-same-domain': '1' }, body });
+                const rtxt = await resp.text();
+                const m = rtxt.match(/"nzlxg","\\[(\\d+),(?:\\\\.|[^"\\\\])*?\\[(\\d{9,11}),\\d+\\]\\]"/) || rtxt.match(/"nzlxg","\\[(\\d+),/);
+                if (m) {
+                  credits = Number(m[1]);
+                  if (m[2]) nextRefreshAt = Number(m[2]) * 1000;
+                }
+              } catch (_) {}
+            }
+            if (credits === null) {
+              const cm = txt.match(/(\\d+)\\s*(?:Google\\s*Flow\\s*)?(?:AI\\s*)?(?:credits?|点数|點數|积分|積分)/i);
+              if (cm) credits = Number(cm[1]);
+            }
+            const hasSignedInUI = Boolean(document.querySelector('flow-header-user-icon, div.header-user-button, img[src*="googleusercontent.com"], flow-rich-text-editor, textarea, [contenteditable="true"]')) || (G && G.SNlM0e);
+            if (!hasSignedInUI) return { kind: 'signedOut', reason: 'Flow 未登录（无有效用户会话）' };
+            return { kind: 'ok', credits, nextRefreshAt, email };
+          } catch (e) {
+            return { kind: 'error', reason: e.message || String(e) };
+          }
+        })()`, true).catch(() => ({ kind: 'error', reason: '页面脚本检测异常' }));
+
+        if (probeRes && probeRes.kind === 'signedOut') {
+          return { ok: true, healthy: false, code: 'not_logged_in', reason: probeRes.reason || 'Flow 未登录', cookieCount: gCookies.length };
+        }
+        if (probeRes && probeRes.kind === 'banned') {
+          return { ok: true, healthy: false, code: 'banned', isBanned: true, reason: probeRes.reason || '无 Flow 权限/受限', cookieCount: gCookies.length };
+        }
+        if (probeRes && probeRes.kind === 'ok') {
+          const cr = Number.isFinite(Number(probeRes.credits)) ? Number(probeRes.credits) : null;
+          const nr = Number(probeRes.nextRefreshAt) > Date.now() ? Number(probeRes.nextRefreshAt) : 0;
+          if (cr !== null && cr < 3) {
             return {
-              ok: true,
-              healthy: true,
-              code: 'ok',
-              email: j.user?.email || '',
-              reason: j.user?.email ? `Flow 在线验证通过 (${j.user.email})` : 'Flow 在线验证通过',
-              cookieCount: gCookies.length
+              ok: true, healthy: false, code: 'quota_exceeded',
+              flowCredits: cr, nextRefreshAt: nr, email: probeRes.email || '',
+              reason: `Flow 积分不足（仅剩 ${cr} 点）`, cookieCount: gCookies.length
             };
           }
-        } else if (resp.status === 401 || resp.status === 403) {
-          return { ok: true, healthy: false, code: 'no_access', reason: `Flow 会话失效或无权访问 (${resp.status})`, cookieCount: gCookies.length };
+          return {
+            ok: true, healthy: true, code: 'ok',
+            flowCredits: cr, nextRefreshAt: nr, email: probeRes.email || '',
+            reason: cr !== null ? `Flow 在线 · 剩余 ${cr} 点` : 'Flow 在线可用', cookieCount: gCookies.length
+          };
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        try { if (probeWin && !probeWin.isDestroyed()) probeWin.destroy(); } catch (_) {}
+      }
       return {
         ok: true,
-        healthy: true,
-        code: 'cookie_valid',
-        reason: 'Google 登录态 Cookie 有效',
+        healthy: false,
+        code: 'not_logged_in',
+        reason: 'Flow 实测未确认登录态（请点「🌐 唤醒」确认或重新登录）',
         cookieCount: gCookies.length
       };
     }
@@ -1338,22 +1431,122 @@ function resolveAnyFfmpegBin() {
 // 自动从已登录的 ElevenLabs 独立会话分区提取 Firebase Bearer Token（免 API Key 直连原站 5000+ 声线库与合成接口！）
 const elevenBearerCache = new Map();
 
+function attachElevenBearerSniffer(part) {
+  try {
+    const ses = session.fromPartition(part);
+    if (!ses || ses.__veloxElevenSnifferAttached) return;
+    ses.__veloxElevenSnifferAttached = true;
+    ses.webRequest.onBeforeSendHeaders(
+      { urls: ['https://api.elevenlabs.io/*', 'https://api.us.elevenlabs.io/*', 'https://elevenlabs.io/*'] },
+      (details, callback) => {
+        try {
+          const h = details.requestHeaders || {};
+          const auth = h.Authorization || h.authorization || '';
+          if (typeof auth === 'string' && /^Bearer\s+([A-Za-z0-9._-]{40,})$/i.test(auth.trim())) {
+            const tok = auth.trim().replace(/^Bearer\s+/i, '').trim();
+            elevenBearerCache.set(part, { token: tok, expAt: Date.now() + 45 * 60 * 1000 });
+          }
+        } catch (_) {}
+        callback({ requestHeaders: details.requestHeaders });
+      }
+    );
+  } catch (_) {}
+}
+
+async function syncElevenLabsStorageToPartition({ partitionName, storageDump } = {}) {
+  const part = String(partitionName || '').trim();
+  if (!part || !storageDump || typeof storageDump !== 'object') return { ok: false };
+  const tok = String(storageDump.accessToken || '').trim();
+  if (tok && tok.length > 40) {
+    elevenBearerCache.set(part, { token: tok, expAt: Date.now() + 45 * 60 * 1000 });
+  }
+  const lsEntries = (storageDump.localStorage && typeof storageDump.localStorage === 'object') ? storageDump.localStorage : {};
+  const idbRecords = Array.isArray(storageDump.idbRecords) ? storageDump.idbRecords : [];
+  if (Object.keys(lsEntries).length === 0 && idbRecords.length === 0) {
+    return { ok: Boolean(tok), hasToken: Boolean(tok) };
+  }
+  let win = null;
+  try {
+    attachElevenBearerSniffer(part);
+    win = new BrowserWindow({
+      show: false, width: 420, height: 320, skipTaskbar: true,
+      webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
+    });
+    win.webContents.setUserAgent(CLEAN_CHROME_UA);
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 12000);
+      win.webContents.once('did-finish-load', () => { clearTimeout(t); resolve(); });
+      win.loadURL('https://elevenlabs.io/app/sign-in').catch(() => { clearTimeout(t); resolve(); });
+    });
+    const payloadStr = JSON.stringify({ lsEntries, idbRecords });
+    await win.webContents.executeJavaScript(`(async () => {
+      const data = ${payloadStr};
+      try {
+        for (const [k, v] of Object.entries(data.lsEntries || {})) {
+          try { localStorage.setItem(k, String(v)); } catch (_) {}
+        }
+      } catch (_) {}
+      try {
+        const recs = Array.isArray(data.idbRecords) ? data.idbRecords : [];
+        if (recs.length > 0) {
+          await new Promise((res) => {
+            const req = indexedDB.open('firebaseLocalStorageDb', 1);
+            req.onupgradeneeded = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains('firebaseLocalStorage')) {
+                db.createObjectStore('firebaseLocalStorage', { keyPath: 'fbase_key' });
+              }
+            };
+            req.onerror = () => res(false);
+            req.onsuccess = () => {
+              try {
+                const db = req.result;
+                if (!db.objectStoreNames.contains('firebaseLocalStorage')) return res(false);
+                const tx = db.transaction('firebaseLocalStorage', 'readwrite');
+                const store = tx.objectStore('firebaseLocalStorage');
+                for (const r of recs) {
+                  try { if (r && r.fbase_key) store.put(r); } catch (_) {}
+                }
+                tx.oncomplete = () => res(true);
+                tx.onerror = () => res(false);
+              } catch (_) { res(false); }
+            };
+          });
+        }
+      } catch (_) {}
+      return true;
+    })()`, true).catch(() => false);
+    const ses = session.fromPartition(part);
+    if (ses && ses.cookies && typeof ses.cookies.flushStore === 'function') {
+      await ses.cookies.flushStore().catch(() => {});
+    }
+    return { ok: true, hasToken: Boolean(tok), syncedRecords: idbRecords.length };
+  } catch (err) {
+    return { ok: Boolean(tok), error: err.message || String(err) };
+  } finally {
+    try { if (win && !win.isDestroyed()) win.destroy(); } catch (_) {}
+  }
+}
+
 async function extractElevenLabsBearerFromPartition(partitionName) {
   const part = String(partitionName || '').trim();
   if (!part) return '';
+  attachElevenBearerSniffer(part);
   const cached = elevenBearerCache.get(part);
   if (cached && cached.token && cached.expAt > Date.now() + 60000) return cached.token;
   let win = null;
   try {
     win = new BrowserWindow({
-      show: false, width: 400, height: 300, skipTaskbar: true,
+      show: false, width: 460, height: 360, skipTaskbar: true,
       webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
     });
     await new Promise((resolve) => {
-      const t = setTimeout(resolve, 10000);
-      win.webContents.once('did-finish-load', () => { clearTimeout(t); resolve(); });
+      const t = setTimeout(resolve, 12000);
+      win.webContents.once('did-finish-load', () => { setTimeout(() => { clearTimeout(t); resolve(); }, 1800); });
       win.loadURL('https://elevenlabs.io/app/voice-library').catch(() => { clearTimeout(t); resolve(); });
     });
+    const sniffed = elevenBearerCache.get(part);
+    if (sniffed && sniffed.token && sniffed.token.length > 40) return sniffed.token;
     const tok = await win.webContents.executeJavaScript(`(async () => {
       try {
         const readIdb = () => new Promise((res) => {
@@ -1402,10 +1595,59 @@ async function extractElevenLabsBearerFromPartition(partitionName) {
   return '';
 }
 
+ipcMain.handle('elevenlabs:openLoginWindow', async (_e, payload = {}) => {
+  try {
+    const part = String(payload.partitionName || 'persist:elevenlabs_manual').trim();
+    attachElevenBearerSniffer(part);
+    const win = new BrowserWindow({
+      width: 1140, height: 800, title: `ElevenLabs 登录与声线页 (${payload.label || '账号'})`,
+      webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
+    });
+    win.webContents.setUserAgent(CLEAN_CHROME_UA);
+    // 确保在 ElevenLabs 窗口里点「Continue with Google」弹窗保持在同一独立分区，防止 Cookie 丢失需要重复授权！
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      if (url && /^https?:\/\//i.test(url)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 620, height: 740,
+            webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
+          }
+        };
+      }
+      return { action: 'deny' };
+    });
+    win.loadURL(String(payload.url || 'https://elevenlabs.io/app/voice-library'));
+    win.on('closed', async () => {
+      try {
+        const ses = session.fromPartition(part);
+        if (ses && ses.cookies && typeof ses.cookies.flushStore === 'function') {
+          await ses.cookies.flushStore().catch(() => {});
+        }
+      } catch (_) {}
+      try {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('elevenlabs:loginWindowClosed', { partitionName: part, hasToken: Boolean(elevenBearerCache.get(part)?.token) });
+        }
+      } catch (_) {}
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+});
+
 ipcMain.handle('elevenlabs:fetchPreviewAudio', async (_e, payload = {}) => {
   try {
     const ses = payload.partitionName ? session.fromPartition(String(payload.partitionName)) : null;
-    return await elevenLabsService.fetchPreviewAudioDataUrl(ses, payload.previewUrl || '', { ua: CLEAN_CHROME_UA });
+    let url = String(payload.previewUrl || '').trim();
+    if (!url && payload.voiceId) {
+      const bearerToken = (!payload.apiKey && payload.partitionName) ? await extractElevenLabsBearerFromPartition(payload.partitionName) : '';
+      const cat = await elevenLabsService.fetchVoiceCatalog(ses, { search: String(payload.voiceName || payload.voiceId || '') }, { apiKey: payload.apiKey || '', bearerToken, ua: CLEAN_CHROME_UA }).catch(() => null);
+      const hit = (cat?.voices || []).find((v) => v.voice_id === payload.voiceId && v.preview_url);
+      if (hit) url = hit.preview_url;
+    }
+    return await elevenLabsService.fetchPreviewAudioDataUrl(ses, url, { ua: CLEAN_CHROME_UA });
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }
@@ -1439,11 +1681,25 @@ ipcMain.handle('elevenlabs:checkQuota', async (_e, payload = {}) => {
     return await elevenLabsService.getAccountSubscription(ses, { apiKey: payload.apiKey || '', bearerToken, ua: CLEAN_CHROME_UA });
   } catch (err) { return { ok: false, error: err.message || String(err) }; }
 });
+ipcMain.handle('elevenlabs:listModels', async (_e, payload = {}) => {
+  try {
+    const ses = payload.partitionName ? session.fromPartition(String(payload.partitionName)) : null;
+    const bearerToken = (!payload.apiKey && payload.partitionName) ? await extractElevenLabsBearerFromPartition(payload.partitionName) : '';
+    return await elevenLabsService.fetchModelsList(ses, { apiKey: payload.apiKey || '', bearerToken, ua: CLEAN_CHROME_UA });
+  } catch (err) {
+    return { ok: true, models: elevenLabsService.BUILTIN_MODELS || [] };
+  }
+});
+
 ipcMain.handle('elevenlabs:generate', async (_e, payload = {}) => {
   try {
     const ses = payload.partitionName ? session.fromPartition(String(payload.partitionName)) : null;
     const bearerToken = (!payload.apiKey && payload.partitionName) ? await extractElevenLabsBearerFromPartition(payload.partitionName) : '';
-    const outputDir = String(payload.outputDir || path.join(app.getPath('downloads'), 'VeloX-ElevenLabs-Audio')).trim();
+    const autoDownload = payload.autoDownload !== false;
+    const cacheDir = path.join(app.getPath('temp'), 'velox-elevenlabs-cache');
+    const outputDir = autoDownload
+      ? String(payload.outputDir || path.join(app.getPath('downloads'), 'VeloX-ElevenLabs-Audio')).trim()
+      : cacheDir;
     const res = await elevenLabsService.generateVoiceoverMp3(ses, { ...payload, outputDir, ffmpegBin: resolveAnyFfmpegBin() }, { apiKey: payload.apiKey || '', bearerToken, ua: CLEAN_CHROME_UA });
     if (!res || !res.ok) return res;
     let driveLink = '';
@@ -1458,6 +1714,8 @@ ipcMain.handle('elevenlabs:generate', async (_e, payload = {}) => {
       try { const macUrl = await resolveMacGoogleDriveFileLink(res.filePath, 14000); if (macUrl) driveLink = macUrl; } catch (_) {}
     }
     res.driveLink = driveLink;
+    res.autoDownloaded = autoDownload;
+    res.savedDir = outputDir;
     return res;
   } catch (err) { return { ok: false, error: err.message || String(err) }; }
 });
@@ -1685,7 +1943,7 @@ ipcMain.handle('vault:exportKeePassFile', async (_e, payload = {}) => {
 });
 
 
-// ===== ⚡ GPU 硬件编码探测 & 🐛 用户问题反馈后台提交 IPC (v0.16.63) =====
+// ===== ⚡ GPU 硬件编码探测 & 🐛 用户问题反馈后台提交 IPC (v0.16.73) =====
 const BUILTIN_FEEDBACK_ENDPOINT = 'https://script.google.com/macros/s/AKfycbwNqZT32StyluSXQYsRda6ohPit2dq11Sv8xAp5ADDfV9czkNqRCp8o5V_OiDSdfyE4cg/exec';
 const BUILTIN_FEEDBACK_SECRET = 'VELOX_FB_2026';
 
@@ -3881,7 +4139,7 @@ app.on('window-all-closed', () => {
 
 
 /* ============================================================================
- * 🎬 Velo X 预设与压制中心 (Studio v0.16.63)
+ * 🎬 Velo X 预设与压制中心 (Studio v0.16.73)
  * 内嵌 VideoKit 无头渲染内核 (videokit-engine/bin/videokit-cli.cjs)
  * - 默认空预设库（由用户自主选择导入，不预塞个人预设）
  * - 路径自动清洗 (file:// / local-media:// / URL 编码) + 素材库根目录映射
@@ -3965,7 +4223,7 @@ function saveStudioRuntimeSettings(patch = {}) {
   return next;
 }
 
-// ===== 📱 手机锁屏主动推送（Bark / Telegram Bot v0.16.63） =====
+// ===== 📱 手机锁屏主动推送（Bark / Telegram Bot v0.16.73） =====
 async function sendPushAlertNow(title, body, eventType = 'manual') {
   return { ok: false, skipped: true, error: '当前为纯本地安全版，已移除手机推送模块' };
   const cfg = loadStudioRuntimeSettings().pushAlerts || {};
@@ -4268,7 +4526,7 @@ function runFfmpegLoudnessAndFadeCheck(videoPath, autoFix = false) {
   });
 }
 
-// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.63) =====
+// ===== 🎨 Route A: Electron 隐藏 Chromium 透明 Canvas 1:1 字幕渲染引擎 (v0.16.73) =====
 const activeSubRenderJobs = new Map(); // jobId -> { ffmpeg, resolve, reject, win, outPath, totalFrames, pushedFrames }
 
 function resolveLocalFfmpegBinForSubRender() {
@@ -6264,7 +6522,7 @@ ipcMain.handle('cloud:enqueueSmartJob', async (_event, payload = {}) => {
   }
 });
 
-// ===== 👁 单帧即时预览 (v0.16.63) =====
+// ===== 👁 单帧即时预览 (v0.16.73) =====
 ipcMain.handle('cloud:pickMultipleFiles', async (_event, payload = {}) => {
   const kind = String(payload.kind || 'video');
   const filtersMap = {
@@ -6455,6 +6713,28 @@ ipcMain.handle('cloud:previewSingleFrame', async (_event, payload = {}) => {
       } catch (_) {}
     }
 
+    // 2.5) Also include user-uploaded custom overlays in real-time single-frame preview!
+    const previewCustomOvs = Array.isArray(payload.customOverlays) ? payload.customOverlays : [];
+    for (const co of previewCustomOvs) {
+      if (!co || !co.path || !fs.existsSync(co.path)) continue;
+      const baseW = Math.max(40, Math.min(pDim.w, Number(co.w) || Math.round(pDim.w * 0.45)));
+      const baseH = Math.max(40, Math.min(pDim.h, Number(co.h) || baseW));
+      const sc = Math.max(0.1, Math.min(3, Number(co.scale) || 1));
+      const xPos = Number.isFinite(Number(co.x)) ? Number(co.x) : Math.round((pDim.w - baseW) / 2);
+      const yPos = Number.isFinite(Number(co.y)) ? Number(co.y) : Math.round((pDim.h - baseH) / 2);
+      const opVal = Math.max(10, Math.min(255, Math.round((co.opacity !== undefined ? Number(co.opacity) : 100) * 2.55)));
+      resolvedOvs.push({
+        content: co.path,
+        x: xPos,
+        y: yPos,
+        w: baseW,
+        h: baseH,
+        scale: sc,
+        opacity: opVal,
+        blend_mode: co.removeBlack ? 'screen' : 'source-over'
+      });
+    }
+
     // 3) Composite 1080x1920 single frame via FFmpeg
     const inputs = ['-y', '-hide_banner', '-loglevel', 'error'];
     const filters = [];
@@ -6493,9 +6773,21 @@ ipcMain.handle('cloud:previewSingleFrame', async (_event, payload = {}) => {
       const cy = Math.round((Number(ov.y) || 0) + (Number(ov.h) || 1920) / 2);
       step++;
       const ovAlpha = Math.max(0.05, Math.min(1, (ov.opacity !== undefined ? Number(ov.opacity) : 255) / 255));
-      const alphaF = ovAlpha < 0.999 ? `,colorchannelmixer=aa=${ovAlpha.toFixed(3)}` : '';
-      filters.push(`[${idx}:v]scale=${ow}:${oh}:force_original_aspect_ratio=decrease,setsar=1,format=rgba${alphaF}[ov${step}]`);
-      filters.push(`[${cur}][ov${step}]overlay=x=${cx}-w/2:y=${cy}-h/2:format=auto[vc${step}]`);
+      const ovBm = String(ov.blend_mode || 'source-over').toLowerCase();
+      if (ovBm === 'screen' || ovBm === 'lighter' || ovBm === 'add') {
+        const ffMode = ovBm === 'screen' ? 'screen' : 'addition';
+        if (ow >= pDim.w || oh >= pDim.h) {
+          filters.push(`[${idx}:v]scale=${pDim.w}:${pDim.h}:force_original_aspect_ratio=increase,crop=${pDim.w}:${pDim.h},setsar=1,format=rgba,premultiply=inplace=1,format=rgb24,format=gbrp[ov${step}]`);
+        } else {
+          filters.push(`[${idx}:v]scale=${ow}:${oh}:force_original_aspect_ratio=decrease,setsar=1,format=rgba,premultiply=inplace=1,format=rgb24,pad=${pDim.w}:${pDim.h}:max(0\\,min(${pDim.w}-iw\\,${cx}-iw/2)):max(0\\,min(${pDim.h}-ih\\,${cy}-ih/2)):color=black,format=gbrp[ov${step}]`);
+        }
+        filters.push(`[${cur}]format=gbrp[bg${step}]`);
+        filters.push(`[bg${step}][ov${step}]blend=all_mode=${ffMode}:all_opacity=${ovAlpha.toFixed(3)},format=rgba[vc${step}]`);
+      } else {
+        const alphaF = ovAlpha < 0.999 ? `,colorchannelmixer=aa=${ovAlpha.toFixed(3)}` : '';
+        filters.push(`[${idx}:v]scale=${ow}:${oh}:force_original_aspect_ratio=decrease,setsar=1,format=rgba${alphaF}[ov${step}]`);
+        filters.push(`[${cur}][ov${step}]overlay=x=${cx}-w/2:y=${cy}-h/2:format=auto[vc${step}]`);
+      }
       cur = `vc${step}`;
       idx++;
     }
@@ -6544,7 +6836,7 @@ ipcMain.handle('cloud:previewSingleFrame', async (_event, payload = {}) => {
   }
 });
 
-// ===== ⏱ 字幕时间轴预览与微调数据生成 (v0.16.63) =====
+// ===== ⏱ 字幕时间轴预览与微调数据生成 (v0.16.73) =====
 ipcMain.handle('cloud:detectLocalWhisper', async () => {
   try {
     const svc = getCloudWorkbenchService();
@@ -6661,7 +6953,7 @@ ipcMain.handle('cloud:previewAlignedSegments', async (_event, payload = {}) => {
   }
 });
 
-// ===== 🌐 内置一键公网穿透（托管 cloudflared 进程 v0.16.63） =====
+// ===== 🌐 内置一键公网穿透（托管 cloudflared 进程 v0.16.73） =====
 let cloudflaredProc = null;
 let cloudflaredState = { running: false, publicBaseUrl: '', error: '', startedAt: '' };
 
@@ -6807,7 +7099,7 @@ ipcMain.handle('push:notify', async (_event, payload = {}) => {
   return await sendPushAlertNow(payload.title || 'Velo X 提醒', payload.body || '', payload.eventType || 'manual');
 });
 
-// ===== 🧹 缓存与磁盘空间一键管家 (v0.16.63) =====
+// ===== 🧹 缓存与磁盘空间一键管家 (v0.16.73) =====
 function getCacheBucketDirs() {
   const ud = app.getPath('userData');
   const cs = CLOUD_STYLE_CACHE_DIR();
@@ -6884,7 +7176,7 @@ ipcMain.handle('cache:clean', (_event, payload = {}) => {
   return { ok: true, removedFiles, freedBytes };
 });
 
-// ===== 💾 配置与收藏全量一键同步备份 / 恢复 (v0.16.63) =====
+// ===== 💾 配置与收藏全量一键同步备份 / 恢复 (v0.16.73) =====
 ipcMain.handle('configBackup:exportAll', async () => {
   try {
     const res = await dialog.showSaveDialog(mainWindow, {
@@ -7116,7 +7408,7 @@ ipcMain.handle('studio:pollDropbox', async (_event, payload) => {
 
 
 /* ============================================================================
- * 🚀 Velo X v0.16.63 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
+ * 🚀 Velo X v0.16.73 原生辅助接口（Mac Dock 红点 / Win 任务栏提醒 / 播放定位 / 选图试压）
  * ============================================================================ */
 ipcMain.handle('app:setBadgeCount', (_event, count) => {
   try {
@@ -7179,7 +7471,7 @@ ipcMain.handle('studio:pickMediaFile', async () => {
 
 
 /* ============================================================================
- * 🤖 Velo X v0.16.63: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
+ * 🤖 Velo X v0.16.73: 全闭环本地自动化控制引擎（127.0.0.1 HTTP API + 审计 + 限流 + 异步任务）
  * 供 Antigravity（MCP / HTTP）与本地定时脚本安全、实时接管团队任务
  * ============================================================================ */
 let localControlServer = null;
@@ -7562,7 +7854,7 @@ function startLocalControlServer() {
         return sendJsonRes(res, 200, {
           ok: true,
           service: 'Velo X Local Control',
-          version: '0.16.63',
+          version: '0.16.73',
           port: cfg.port,
           paused: Boolean(localControlConfig.paused),
           permissions: perms
@@ -8064,7 +8356,7 @@ app.whenReady().then(() => {
 });
 
 /* ============================================================================
- * 🖼️ Velo X v0.16.63: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
+ * 🖼️ Velo X v0.16.73: 聊天框垫图抓取接口（支持带 Muse 分区 Cookie 下载参考图）
  * ============================================================================ */
 ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
   try {
@@ -8132,7 +8424,7 @@ ipcMain.handle('bridge:fetchRefImages', async (_event, payload = {}) => {
 });
 
 /* ============================================================================
- * 🔄 Velo X v0.16.63: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
+ * 🔄 Velo X v0.16.73: GitHub Releases 联网检查更新与一键下载（方案 A，Mac/Win 通用）
  * ============================================================================ */
 const BUILTIN_UPDATER_REPO = 'wangming19910213-sudo/velo-x';
 
@@ -8367,7 +8659,7 @@ ipcMain.handle('updater:revealFile', (_event, filePath) => {
 });
 
 /* ============================================================================
- * 🧩 Velo X v0.16.63: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
+ * 🧩 Velo X v0.16.73: 本地 Chrome 解压版插件加载引擎（支持按分区挂载）
  * ============================================================================ */
 const loadedExtBySession = new WeakMap(); // Session -> Set<extPath>
 
@@ -8504,7 +8796,7 @@ ipcMain.handle('extensions:remove', (_event, id) => {
 });
 
 /* ============================================================================
- * 📦 Velo X v0.16.63: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
+ * 📦 Velo X v0.16.73: 免脚本双模式表格流水线（方案A 同步盘Excel + 方案B Google服务账号直连）
  *    + 云端垫图抓取 + 按日期/需求者分类上传至指定 Google Drive 链接 + 外接网页剪辑器管理
  * ============================================================================ */
 let cachedGoogleAccessToken = { token: '', exp: 0, keyEmail: '' };
